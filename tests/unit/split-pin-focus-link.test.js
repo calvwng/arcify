@@ -82,11 +82,12 @@ test('same URL unsplit twin is never chosen or focused',async()=>{
  const f=await ready(); f.tabs.push({...f.tabs[0],id:3,index:2,splitViewId:-1});f.store.spaces[0].temporaryTabs.push(3);
  await link(f); await f.action('activate'); assert.equal(f.tabs[2].active,undefined); noCreates(f);
 });
-test('stale linked receipt blocks fallback; explicit unlink allows a separate open',async()=>{
+test('stale linked receipt blocks fallback; partial native group after unlink requires explicit Open new',async()=>{
  const f=await ready(); await link(f);f.tabs[1].splitViewId=-1;
  await assert.rejects(f.action('activate'));noCreates(f);
  const c=await f.action('attachCandidates');assert.ok(c.unlinkToken);await f.action('unlinkFocus',{candidateToken:c.unlinkToken});noCreates(f);
- await f.action('activate');assert.equal(f.effects.filter(e=>e[0]==='create').length,2);
+ const pending=await f.action('activate');assert.equal(pending.openReview,true);noCreates(f);
+ await f.action('openNew',{candidateToken:pending.openNewToken});assert.equal(f.effects.filter(e=>e[0]==='create').length,2);
 });
 test('old chooser cannot survive worker replacement',async()=>{
  const f=await ready(), c=await f.action('attachCandidates');f.store={...f.store};
@@ -170,9 +171,10 @@ test('same pin links distinct pairs in different windows without cross-window fo
  const c=await f.action('attachCandidates',{windowId:20});assert.equal(c.candidates.length,1);await f.action('attach',{windowId:20,candidateToken:c.candidates[0].candidateToken});
  await f.action('activate',{windowId:20});assert.equal(f.tabs.find(t=>t.id===11).active,true);assert.equal(f.tabs.find(t=>t.id===1).active,undefined);noCreates(f);
 });
-test('missing link never auto-associates existing same-URL pair; ordinary explicit open remains fresh',async()=>{
+test('missing link never auto-associates existing same-URL pair; opening fresh is explicit',async()=>{
  const f=await ready();assert.deepEqual((await f.action('list')).pins[0].tabIds,[]);assert.equal(f.session[SPLIT_PIN_FOCUS_LINKS_KEY],undefined);
- await f.action('activate');assert.equal(f.effects.filter(e=>e[0]==='create').length,2);assert.equal(f.session[SPLIT_PIN_FOCUS_LINKS_KEY],undefined);
+ const pending=await f.action('activate');assert.equal(pending.openReview,true);noCreates(f);
+ await f.action('openNew',{candidateToken:pending.openNewToken});assert.equal(f.effects.filter(e=>e[0]==='create').length,2);assert.equal(f.session[SPLIT_PIN_FOCUS_LINKS_KEY],undefined);
 });
 test('semantic equality ignores only object key ordering recursively, not values/presence/array order',()=>{
  const a={windowId:10,entries:[{tabId:1,url:'https://a.test'},{tabId:2,url:'https://b.test'}],target:{space:{id:'s',bookmarkFolderId:'root'}}};
@@ -463,4 +465,74 @@ for(const kind of ['cosmetic','structural','inactive'])test(`late post-focus rea
  if(kind==='cosmetic')assert.equal((await f.action('activate')).focused,true);
  else await assert.rejects(f.action('activate'),e=>e.message.startsWith('Focus may have changed, but the result could not be confirmed. No fresh pair was opened.'));
  noCreates(f);assert.equal(f.effects.filter(e=>e[0]==='update').length,1);
+});
+
+// Cold restart: the browser gives new tab/window IDs, but Arcify has a durable
+// recipe/marker and no session receipt. Equal URLs are only a prompt hint.
+async function coldReview(selected=2) {
+ const f=await ready(), recipe=f.data[SAVED_SPLITS_KEY][0],url=recipe.pages[0].url;
+ recipe.pages.forEach(p=>p.url=url);
+ f.tabs.push({...f.tabs[0],id:3,index:2,splitViewId:-1});f.store.spaces[0].temporaryTabs.push(3);
+ f.tabs.forEach((t,i)=>Object.assign(t,{id:t.id+100,windowId:20,url,status:'complete',active:i===selected,discarded:false}));
+ f.store.spaces[0].temporaryTabs=f.tabs.map(t=>t.id);f.store.active={20:'s'};
+ f.action=(action,extra={})=>runSplitPinAction(f.store,{type:'splitPinAction',action,windowId:20,spaceId:'s',bookmarkFolderId:'root',bookmarkId:f.bookmarkId,...extra});
+ return f;
+}
+for(const selected of [0,2])test('ordinary click requests review; explicit focus reuses original pair, not the same-URL decoy: selected '+selected,async()=>{
+ const f=await coldReview(selected),saved=structuredClone(f.data),session=structuredClone(f.session);
+ const r=await f.action('activate',{deferFocusConfirmation:true});assert.equal(r.openReview,true);assert.equal(r.unavailable,false);assert.equal(r.candidates.length,1);
+ assert.deepEqual(r.candidates[0].entries.map(e=>e.tabId),[101,102]);noCreates(f);assert.deepEqual(f.session,session);
+ const focused=await f.action('focusExisting',{deferFocusConfirmation:true,candidateToken:r.candidates[0].candidateToken});
+ assert.equal(focused.focused,true);assert.deepEqual(focused.tabIds,[101,102]);noCreates(f);
+ assert.deepEqual(f.effects.filter(e=>e[0]==='update').map(e=>e[1]),[101]);assert.deepEqual(f.data,saved);
+ assert.deepEqual((await f.action('list')).pins[0].tabIds,[]);assert.deepEqual(f.store.spaces[0].temporaryTabs,[101,102,103]);
+ await assert.rejects(f.action('openNew',{candidateToken:r.openNewToken}));noCreates(f);
+});
+test('two distinct native pairs with identical URLs require the explicitly chosen exact ID pair',async()=>{
+ const f=await coldReview();f.tabs.push(...f.tabs.slice(0,2).map(t=>({...t,id:t.id+10,index:t.index+3,splitViewId:71})));f.store.spaces[0].temporaryTabs.push(111,112);
+ const r=await f.action('activate');assert.equal(r.candidates.length,2);const result=await f.action('focusExisting',{candidateToken:r.candidates[1].candidateToken});assert.deepEqual(result.tabIds,[111,112]);noCreates(f);
+});
+test('Open new is one-use, never retargets existing tabs, and rejects the sibling focus token',async()=>{
+ const f=await coldReview(),r=await f.action('activate');await assert.rejects(f.action('openNew',{candidateToken:r.candidates[0].candidateToken}));
+ const result=await f.action('openNew',{candidateToken:r.openNewToken});assert.equal(f.effects.filter(e=>e[0]==='create').length,2);assert.deepEqual(result.tabIds,[104,105]);assert.deepEqual(f.tabs.slice(0,2).map(t=>t.splitViewId),[70,70]);
+ for(const [action,token] of [['openNew',r.openNewToken],['focusExisting',r.candidates[0].candidateToken]])await assert.rejects(f.action(action,{candidateToken:token}));
+ assert.equal(f.effects.filter(e=>e[0]==='create').length,2);
+});
+for(const mode of ['loading','unloaded','discarded','pending','missing URL','complete missing URL'])test('uncertain '+mode+' pair cannot silently create or offer unsafe focus',async()=>{
+ const f=await coldReview();Object.assign(f.tabs[0],mode==='pending'?{pendingUrl:f.tabs[0].url}:mode==='discarded'?{discarded:true}:mode==='missing URL'?{url:'',status:'loading'}:mode==='complete missing URL'?{url:undefined,status:'complete'}:{status:mode});
+ const r=await f.action('activate');assert.equal(r.openReview,true);assert.equal(r.unavailable,true);assert.deepEqual(r.candidates,[]);noCreates(f);
+});
+for(const action of ['openNew','focusExisting'])for(const change of ['space','pin','candidate','late load','worker'])test(action+' rejects stale '+change+' scope',async()=>{
+ const f=await coldReview(),r=await f.action('activate');if(change==='space')f.store.active[20]='other';
+ if(change==='pin')f.nodes.find(n=>n.id===f.bookmarkId).title='changed';if(change==='candidate')f.tabs[1].url='https://changed.test/';
+ if(change==='late load')f.tabs[1].status='unloaded';if(change==='worker')f.store={...f.store};
+ await assert.rejects(f.action(action,{candidateToken:action==='focusExisting'?r.candidates[0].candidateToken:r.openNewToken}));noCreates(f);assert.equal(f.session[SPLIT_PIN_FOCUS_LINKS_KEY],undefined);
+});
+test('failed activation after an accepted link never opens a fresh pair or claims ownership',async()=>{
+ const f=await coldReview(),r=await f.action('activate');chrome.tabs.update=async()=>{throw Error('focus refused');};
+ await assert.rejects(f.action('focusExisting',{candidateToken:r.candidates[0].candidateToken}),/focus-only link was saved/);
+ assert.equal(f.session[SPLIT_PIN_FOCUS_LINKS_KEY]['20:'+f.bookmarkId].phase,'linked');assert.equal(f.session[SPLIT_PIN_SESSION_KEY],undefined);noCreates(f);
+});
+test('unrelated split with different URLs does not interrupt ordinary reopen',async()=>{
+ const f=await coldReview();f.tabs[1].url='https://unrelated.test/';
+ const result=await f.action('activate');assert.deepEqual(result.tabIds,[104,105]);
+});
+test('pair appearing between empty inspection and first tab creation aborts fresh path',async()=>{
+ const f=await coldReview();f.tabs[1].url='https://unrelated.test/';const query=chrome.tabs.query;let afterRead=false;
+ chrome.tabs.query=async q=>{const tabs=await query(q);if(!afterRead&&q.windowId===20){f.tabs[1].url=f.tabs[0].url;afterRead=true;}return tabs;};
+ await assert.rejects(f.action('activate'));noCreates(f);
+});
+for(const mode of ['null','empty','nonarray','missing ID','unknown split ID','inconsistent owner'])test('unreadable native observation: '+mode+' never means no match',async()=>{
+ const f=await coldReview();
+ const original=chrome.tabs.query;
+ chrome.tabs.query=async q=>{const result=await original(q);if(q.windowId!==20)return result;
+  if(mode==='null')return null;if(mode==='empty')return [];if(mode==='nonarray')return {};
+  if(mode==='missing ID')delete result[0].id;if(mode==='unknown split ID')delete result[0].splitViewId;if(mode==='inconsistent owner')result[0].windowId=25;return result;};
+ await assert.rejects(f.action('activate'));noCreates(f);
+});
+test('newer same-route review invalidates older exact token, including its Open new choice',async()=>{
+ const f=await coldReview(),old=await f.action('activate'),fresh=await f.action('activate');
+ await assert.rejects(f.action('focusExisting',{candidateToken:old.candidates[0].candidateToken}));
+ await assert.rejects(f.action('openNew',{candidateToken:old.openNewToken}));noCreates(f);
+ assert.deepEqual((await f.action('focusExisting',{candidateToken:fresh.candidates[0].candidateToken})).tabIds,[101,102]);
 });

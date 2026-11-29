@@ -86,7 +86,7 @@ async function guard(store, request, proof, deps, expected, postFocus = false, s
     // A restored pane may report its exact committed URL as pending after activation.
     if (pair.some(t => (t.pendingUrl !== undefined && (!postFocus || t.pendingUrl !== t.url)) || !/^https?:/.test(t.url) || store.transientWindows?.isTransientTab?.(t.id))) throw changed();
     const loading = pair.some(t => t.status === 'loading');
-    if (loading && !postFocus) throw changed();
+    if (!postFocus && (loading || request.action === 'focusExisting' && !settled(pair))) throw changed();
     if (stillCurrent && !stillCurrent()) throw changed();
     const links = await read(), key = keyOf(request);
     if (expected ? !same(links[key], expected) : own(links,key) !== proof.priorPresent || !same(links[key],proof.prior)) throw changed();
@@ -133,7 +133,81 @@ export function linkedSplitIndicatorFromSnapshot({request, target, links, witnes
         return { bookmarkId:request.bookmarkId, paneIds:[...ids] };
     } catch { return null; }
 }
-export async function runSplitFocusAction(store, request, deps) {
+// URL resemblance triggers *review*, never authority to adopt, hide or mutate a pair.
+async function plausiblePairs(store, request, target) {
+    const groups = new Map(), tabs = await chrome.tabs.query({windowId:request.windowId});
+    if (!Array.isArray(tabs) || !tabs.length) throw changed();
+    const ids = new Set();
+    for (const tab of tabs) {
+        if (!tab || !Number.isSafeInteger(tab.id) || tab.id <= 0 || ids.has(tab.id) ||
+            tab.windowId !== request.windowId || tab.incognito !== false ||
+            !Number.isSafeInteger(tab.splitViewId) || tab.splitViewId < -1) throw changed();
+        ids.add(tab.id);
+        if (tab.splitViewId < 0) continue;
+        if (!groups.has(tab.splitViewId)) groups.set(tab.splitViewId, []);
+        groups.get(tab.splitViewId).push(tab);
+    }
+    const urls = target.recipe.pages.map(page => page.url);
+    const couldBe = (tab, url) => tab.url === url || tab.pendingUrl === url ||
+        !tab.url || tab.url === 'about:blank' && (tab.status !== 'complete' || tab.discarded === true);
+    return [...groups.values()].filter(group => {
+        // Don't surface another Space's private context in this pin's dialog.
+        // A not-yet-owned restored tab is uncertainty, not proof of absence.
+        if (group.some(t => t.pinned || store.isGlobalTab?.(t.id) || store.transientWindows?.isTransientTab?.(t.id) ||
+            store.spaces.some(s => (s.spaceBookmarks || []).includes(t.id) || s.id !== request.spaceId && (s.temporaryTabs || []).includes(t.id)))) return false;
+        return group.length === 2
+            ? [urls, [urls[1], urls[0]]].some(pair => group.every((t,i) => couldBe(t,pair[i])))
+            : group.some(t => urls.some(url => couldBe(t,url)));
+    }).map(group => group.sort((a,b) => a.index-b.index)).sort((a,b) => a[0].id-b[0].id);
+}
+const pairSnapshot = groups => groups.map(group => group.map(t => ({
+    ...entry(t), status:t.status, pendingUrl:t.pendingUrl, discarded:t.discarded === true
+})));
+const scopeOf = r => Object.fromEntries(['windowId','spaceId','bookmarkFolderId','bookmarkId'].map(k => [k,r[k]]));
+const settled = group => group.length === 2 && group.every(t => t.status === 'complete' && t.discarded !== true && t.pendingUrl === undefined);
+
+export async function prepareSplitPinOpen(store, request, deps, target) {
+    const baseline = focusTarget(target), groups = await plausiblePairs(store,request,target);
+    if (!groups.length) return { beforeFirstCreate:async() => {
+        if (!same(focusTarget(await deps.resolve()),baseline) || own(await read(),keyOf(request)) ||
+            await deps.live() || (await plausiblePairs(store,request,target)).length) throw changed();
+    } };
+    const m = manager(store), revision = m.revision, review = crypto.randomUUID();
+    m.choices.clear();
+    const base = { request:scopeOf(request), target:baseline, priorPresent:false, review };
+    const candidates = [];
+    for (const group of groups.slice(0,99)) {
+        if (!settled(group)) continue;
+        const proof = {...base, kind:'focusExisting', entries:group.map(entry)};
+        try { await guard(store,request,proof,deps); } catch { continue; }
+        fence(m,revision);
+        candidates.push({candidateToken:issue(m,proof),entries:group.map(t=>({...entry(t),title:t.title}))});
+    }
+    if (!same(focusTarget(await deps.resolve()),base.target) || own(await read(),keyOf(request)) || await deps.live()) throw changed();
+    const snapshot = pairSnapshot(groups);
+    if (!same(snapshot,pairSnapshot(await plausiblePairs(store,request,target)))) throw changed();
+    fence(m,revision);
+    return { openReview:true, candidates, unavailable:groups.length!==candidates.length,
+        openNewToken:issue(m,{...base,kind:'openNew',snapshot}) };
+}
+function consumeReview(m, proof) {
+    for (const [token, other] of m.choices) if (other.review === proof.review) m.choices.delete(token);
+}
+export async function acceptSplitPinOpenNew(store, request, deps) {
+    const m = manager(store), proof = choice(m,request.candidateToken,'openNew',request);
+    consumeReview(m,proof); // burn all sibling choices even on failure or a lost reply
+    const beforeFirstCreate = async () => {
+        fence(m,proof.revision);
+        const target = await deps.resolve();
+        if (!same(focusTarget(target),proof.target) || own(await read(),keyOf(request)) || await deps.live() ||
+            !same(proof.snapshot,pairSnapshot(await plausiblePairs(store,request,target)))) throw changed();
+        fence(m,proof.revision);
+        if (Date.now() >= proof.expires) throw changed();
+    };
+    await beforeFirstCreate();
+    return beforeFirstCreate;
+}
+export async function runSplitFocusAction(store, request, deps, currentIntent) {
     const m = manager(store), key = keyOf(request);
     if (request.action === 'attachCandidates') {
         m.choices.clear(); const revision = m.revision;
@@ -151,7 +225,7 @@ export async function runSplitFocusAction(store, request, deps) {
         fence(m,revision);
         return { candidates, ...(base.priorPresent ? { unlinkToken:issue(m,{...base,kind:'unlink'}) } : {}) };
     }
-    const kind = request.action === 'unlinkFocus' ? 'unlink' : 'attach';
+    const kind = request.action === 'focusExisting' ? 'focusExisting' : request.action === 'unlinkFocus' ? 'unlink' : 'attach';
     const proof = choice(m,request.candidateToken,kind,request), revision = m.revision;
     if (kind === 'unlink') {
         if (!same(focusTarget(await deps.resolve()),proof.target)) throw changed();
@@ -161,6 +235,11 @@ export async function runSplitFocusAction(store, request, deps) {
         await chrome.storage.session.set({[SPLIT_PIN_FOCUS_LINKS_KEY]:links});
         if (own(await read(),key)) throw new Error('Link removal was not confirmed. Keep the panes and review again before opening fresh.');
         return { unlinked:true };
+    }
+    if (kind === 'focusExisting') {
+        consumeReview(m,proof);
+        const pair = await deps.exactPair({...request,entries:proof.entries});
+        if (!settled(pair)) throw changed();
     }
     await guard(store,request,proof,deps); fence(m,revision);
     m.choices.delete(request.candidateToken);
@@ -175,7 +254,7 @@ export async function runSplitFocusAction(store, request, deps) {
         if (!same(current[key],pending)) throw changed();
         await chrome.storage.session.set({[SPLIT_PIN_FOCUS_LINKS_KEY]:{...current,[key]:linked}});
         await guard(store,request,proof,deps,linked); fence(m,revision);
-        return { linked:true,focusOnly:true };
+        if (kind !== 'focusExisting') return { linked:true,focusOnly:true };
     } catch (error) {
         try {
             const current = await read();
@@ -186,6 +265,10 @@ export async function runSplitFocusAction(store, request, deps) {
         } catch { /* Advisory receipt may remain; never ownership or confirmed success. */ }
         throw new Error(`Link was not confirmed. Review before continuing; no tabs were opened or moved. ${error.message}`);
     }
+    // Attach succeeded. A later focus failure must not roll back that receipt or
+    // fall through to creating tabs, even if activation itself was dispatched.
+    try { return await focusLinkedPair(store,request,deps,linked,currentIntent); }
+    catch (error) { throw new Error(`The focus-only link was saved. ${error.message}`); }
 }
 export async function focusLinkedPair(store,request,deps,record,currentIntent=()=>false) {
     const key = keyOf(request);

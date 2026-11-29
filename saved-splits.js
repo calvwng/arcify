@@ -28,7 +28,7 @@ export function runSavedSplitAction(store, request) {
     return store.run(() => runSavedSplitActionCore(store, request));
 }
 
-export async function runSavedSplitActionCore(store, request) {
+export async function runSavedSplitActionCore(store, request, beforeFirstCreate) {
         if (!exactKeys(request, ['type', 'action', 'windowId', 'spaceId', 'bookmarkFolderId', 'entries', 'recipeId']) || request.type !== 'savedSplitAction' ||
             !['list', 'save', 'open', 'remove'].includes(request.action) || !Number.isSafeInteger(request.windowId) || request.windowId <= 0 ||
             typeof request.spaceId !== 'string' || typeof request.bookmarkFolderId !== 'string') throw changed();
@@ -87,6 +87,7 @@ export async function runSavedSplitActionCore(store, request) {
             // unrelated page authoritative during split creation. No old tab is reused.
             for (const page of recipe.pages) {
                 await context();
+                if (!created.length && beforeFirstCreate) await beforeFirstCreate();
                 const tab = await chrome.tabs.create({ windowId: request.windowId, url: 'about:blank', active: false });
                 if (!tab || !Number.isSafeInteger(tab.id) || created.includes(tab.id)) throw changed();
                 created.push(tab.id);

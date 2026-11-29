@@ -1,5 +1,5 @@
 import { captureFocusConfirmationIntent, confirmSplitFocus, invalidateFocusConfirmation } from './split-focus-confirmation.js';
-import { SPLIT_PIN_FOCUS_LINKS_KEY, linkedSplitIndicatorFromSnapshot, readSplitPinFocusLinks, runSplitFocusAction, focusLinkedPair } from './split-pin-focus-links.js';
+import { SPLIT_PIN_FOCUS_LINKS_KEY, linkedSplitIndicatorFromSnapshot, readSplitPinFocusLinks, runSplitFocusAction, focusLinkedPair, prepareSplitPinOpen, acceptSplitPinOpenNew } from './split-pin-focus-links.js';
 export { SPLIT_PIN_FOCUS_LINKS_KEY };
 import { enqueueBookmarkOperation } from './bookmark-writer.js';
 import { SAVED_SPLITS_KEY, readSavedSplitRecipes, runSavedSplitActionCore } from './saved-splits.js';
@@ -167,17 +167,17 @@ export function runSplitPinAction(store, request) {
             !id(request.confirmationToken)) return Promise.resolve({confirmed:false});
         return confirmSplitFocus(store,request);
     }
-    if (request?.type === 'splitPinAction' && ['activate','pin','close','recover','defer','release','attach','unlinkFocus','migrate'].includes(request.action)) invalidateFocusConfirmation(store);
+    if (request?.type === 'splitPinAction' && ['activate','focusExisting','openNew','pin','close','recover','defer','release','attach','unlinkFocus','migrate'].includes(request.action)) invalidateFocusConfirmation(store);
     const currentIntent = request?.deferFocusConfirmation === true ? captureFocusConfirmationIntent(store) : undefined;
     return store.run(async () => {
         if (!exact(request, ['type', 'action', 'windowId', 'spaceId', 'bookmarkFolderId', 'bookmarkId', 'entries', 'recipe', 'candidate', 'destination', 'bookmark', 'today', 'candidateToken', 'deferFocusConfirmation']) || request.type !== 'splitPinAction' ||
-            (request.deferFocusConfirmation !== undefined && (request.action !== 'activate' || request.deferFocusConfirmation !== true)) ||
-            !['migrate', 'list', 'pin', 'activate', 'close', 'recoveryList', 'recover', 'defer', 'release', 'attachCandidates', 'attach', 'unlinkFocus'].includes(request.action) || !Number.isSafeInteger(request.windowId) || request.windowId <= 0 || !id(request.spaceId) || !id(request.bookmarkFolderId)) throw stale();
+            (request.deferFocusConfirmation !== undefined && (!['activate','focusExisting'].includes(request.action) || request.deferFocusConfirmation !== true)) ||
+            !['migrate', 'list', 'pin', 'activate', 'close', 'recoveryList', 'recover', 'defer', 'release', 'attachCandidates', 'attach', 'focusExisting', 'openNew', 'unlinkFocus'].includes(request.action) || !Number.isSafeInteger(request.windowId) || request.windowId <= 0 || !id(request.spaceId) || !id(request.bookmarkFolderId)) throw stale();
         const space = await context(store, request);
         let state = await readState();
         let recipes = await readSavedSplitRecipes();
-        const focusDeps = { resolve: async () => resolve(store, request, await readState(), await readSavedSplitRecipes()), exactPair: r => exactPair(store, r) };
-        if (['attachCandidates','attach','unlinkFocus'].includes(request.action)) return runSplitFocusAction(store,request,focusDeps);
+        const focusDeps = { resolve: async () => resolve(store, request, await readState(), await readSavedSplitRecipes()), exactPair: r => exactPair(store, r), live: async () => witness(store,request,await focusDeps.resolve()) };
+        if (['attachCandidates','attach','focusExisting','unlinkFocus'].includes(request.action)) return runSplitFocusAction(store,request,focusDeps,currentIntent);
         // Recovery is an explicit association chosen in a review dialog, never
         // automatic adoption based on a matching marker URL. No tabs are reused.
         if (request.action === 'recoveryList') {
@@ -412,6 +412,7 @@ export function runSplitPinAction(store, request) {
             await chrome.tabs.remove(live.tabIds);
             return {};
         }
+        if (live && request.action === 'openNew') throw stale();
         if (live) {
             await resolve(store, request, await readState(), await readSavedSplitRecipes());
             if (!await witness(store, request, target)) throw stale();
@@ -419,8 +420,13 @@ export function runSplitPinAction(store, request) {
             return { tabIds: live.tabIds, reused: true };
         }
         const focusLinks = await readSplitPinFocusLinks(), focusKey = `${request.windowId}:${request.bookmarkId}`;
+        if (Object.prototype.hasOwnProperty.call(focusLinks,focusKey) && request.action === 'openNew') throw stale();
         if (Object.prototype.hasOwnProperty.call(focusLinks,focusKey)) return focusLinkedPair(store,request,focusDeps,focusLinks[focusKey],currentIntent);
-        const result = await runSavedSplitActionCore(store, { type: 'savedSplitAction', action: 'open', windowId: request.windowId, spaceId: request.spaceId, bookmarkFolderId: request.bookmarkFolderId, recipeId: target.recipe.id });
+        const decision = request.action === 'openNew'
+            ? {beforeFirstCreate:await acceptSplitPinOpenNew(store,request,focusDeps)}
+            : await prepareSplitPinOpen(store,request,focusDeps,target);
+        if (decision.openReview) return decision;
+        const result = await runSavedSplitActionCore(store, { type: 'savedSplitAction', action: 'open', windowId: request.windowId, spaceId: request.spaceId, bookmarkFolderId: request.bookmarkFolderId, recipeId: target.recipe.id }, decision.beforeFirstCreate);
         await resolve(store, request, await readState(), await readSavedSplitRecipes());
         await remember(store, request, target, result.tabIds, result.splitViewId);
         return result;
