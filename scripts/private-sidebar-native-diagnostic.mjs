@@ -31,11 +31,11 @@ try{
   stage='extension install';const settings=await browser.newPage();await settings.goto('chrome://extensions/');
   await enableDeveloperModeViaUi({read:()=>settings.evaluate(readDeveloperModeDomState),record:async()=>{},click:async()=>{assert(developerModeStateReady(await settings.evaluate(readDeveloperModeDomState)));const h=await settings.evaluateHandle(()=>document.querySelector('extensions-manager').shadowRoot.querySelector('extensions-toolbar').shadowRoot.querySelector('#devMode'));await h.asElement().click();await h.dispose();}});
   id=await browser.installExtension(resolve('dist'));assert.match(id,/^[a-p]{32}$/);await worker();
-  stage='private opt-in';await settings.goto('chrome://extensions/?id='+id);
+  stage='private opt-in';await settings.bringToFront();await settings.goto('chrome://extensions/?id='+id);
   await until('visible isolated Arcify toggle',async()=>{const s=await settings.evaluate(allowToggle);return s&&s.id===id&&s.width>0&&s});
   const s=await settings.evaluate(allowToggle);log('private toggle',{state:s});assert.equal(s.id,id);assert.match(s.label,/allow in incognito/i);assert.equal(s.checked,false);assert(!s.disabled&&!s.controlled);
-  const toggle=await settings.evaluateHandle(()=>document.querySelector('extensions-manager').shadowRoot.querySelector('extensions-detail-view').shadowRoot.querySelector('#allow-incognito'));await toggle.asElement().click();await toggle.dispose();
-  await until('visible toggle enabled',async()=>{const s=await settings.evaluate(allowToggle);return s?.id===id&&s?.checked===true});
+  const pt=await settings.evaluate(()=>{const row=document.querySelector('extensions-manager').shadowRoot.querySelector('extensions-detail-view').shadowRoot.querySelector('#allow-incognito');const elem=row.shadowRoot.querySelector('#crToggle');elem.scrollIntoView({block:'center'});const r=elem.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2,visible:r.width>0&&r.height>0,enabled:!elem.disabled,focused:document.hasFocus(),doc:document.visibilityState};});assert(pt.visible&&pt.enabled&&pt.focused&&pt.doc==='visible');log('visible private toggle verified',{pt});await settings.mouse.click(pt.x,pt.y);log('private toggle click returned');
+  await until('visible toggle enabled',async()=>{const s=await settings.evaluate(allowToggle);return s?.id===id&&s?.checked===true});log('private toggle visually enabled');
   await until('native private opt-in takes effect',async()=>{try{return await (await worker()).evaluate(()=>new Promise(r=>chrome.extension.isAllowedIncognitoAccess(r)))}catch{return false}});
   const w=await worker();const regular=await w.evaluate(async url=>{const t=await chrome.tabs.create({url});return{id:t.id,windowId:t.windowId}},base+normal);
   await snapshot('before private windows',w);
