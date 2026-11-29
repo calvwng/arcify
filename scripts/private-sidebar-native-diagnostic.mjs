@@ -36,8 +36,10 @@ try{
   const s=await settings.evaluate(allowToggle);log('private toggle',{state:s});assert.equal(s.id,id);assert.match(s.label,/allow in incognito/i);assert.equal(s.checked,false);assert(!s.disabled&&!s.controlled);
   const pt=await settings.evaluate(()=>{const row=document.querySelector('extensions-manager').shadowRoot.querySelector('extensions-detail-view').shadowRoot.querySelector('#allow-incognito');const elem=row.shadowRoot.querySelector('#crToggle');elem.scrollIntoView({block:'center'});const r=elem.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2,visible:r.width>0&&r.height>0,enabled:!elem.disabled,focused:document.hasFocus(),doc:document.visibilityState};});assert(pt.visible&&pt.enabled&&pt.focused&&pt.doc==='visible');log('visible private toggle verified',{pt});await settings.mouse.click(pt.x,pt.y);log('private toggle click returned');
   await until('visible toggle enabled',async()=>{const s=await settings.evaluate(allowToggle);return s?.id===id&&s?.checked===true});log('private toggle visually enabled');
-  await until('native private opt-in takes effect',async()=>{try{return await (await worker()).evaluate(()=>new Promise(r=>chrome.extension.isAllowedIncognitoAccess(r)))}catch{return false}});
-  const w=await worker();const regular=await w.evaluate(async url=>{const t=await chrome.tabs.create({url});return{id:t.id,windowId:t.windowId}},base+normal);
+  const controller=async()=>{const p=await browser.newPage();await p.goto('chrome-extension://'+id+'/options.html');assert.equal(await p.evaluate(()=>chrome.runtime.id),id);return p};
+  let w=await controller();const incog=()=>w.evaluate(async()=>({permitted:await chrome.extension.isAllowedIncognitoAccess(),inPrivate:chrome.extension.inIncognitoContext}));let cap=await incog();log('native opt-in state',{cap});if(!cap.permitted){const pending=await settings.evaluate(()=>{const d=document.querySelector('extensions-manager').shadowRoot.querySelector('extensions-detail-view');return {id:d.data.id,pending:d.data.incognitoAccessPendingChange===true,active:d.data.incognitoAccess.isActive,controlled:d.data.isolatedModeAccessControlledByPolicy===true};});log('native opt-in pending',{pending});assert.equal(pending.id,id);assert(!pending.controlled);assert(pending.pending,'Chrome did not confirm that restart is pending; stop');await browser.close();browser=await puppeteer.launch(opts);w=await controller();cap=await incog();}
+  assert.equal(cap.permitted,true);assert.equal(cap.inPrivate,false);log('confirmed native opt-in from normal Arcify options page');
+const regular=await w.evaluate(async url=>{const t=await chrome.tabs.create({url});return{id:t.id,windowId:t.windowId}},base+normal);
   await snapshot('before private windows',w);
   stage='seed two native private windows';const setup=await w.evaluate(async({base,markers})=>{
     const a=await chrome.windows.create({incognito:true,url:base+markers[0]});
@@ -64,7 +66,7 @@ try{
   await until('all private tabs closed',async()=>!(await getTabs()).some(t=>t.incognito));
   await pause(1500);await snapshot('after both private windows close',w);
   stage='fresh browser process';await browser.close();browser=await puppeteer.launch(opts);
-  const restart=await worker();await snapshot('after full browser restart',restart);
+  const restart=await controller();await snapshot('after full browser restart',restart);
   assert(!(await restart.evaluate(async()=> (await chrome.tabs.query({})).some(t=>t.incognito))));log('PASS',{tested:'real Linux Chrome side panel; synthetic windows/markers, activation/create/close, three extension stores and bookmark tree, full relaunch'});
 }catch(e){console.error('FAIL at '+stage, e.stack);if(browser){console.log('targets',browser.targets().map(t=>[t.type(),t.url().split('?')[0].slice(0,155)]));}process.exitCode=1;}
 finally{if(browser)await browser.close().catch(()=>{});await new Promise(r=>server.close(r));}
