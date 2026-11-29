@@ -1,0 +1,29 @@
+name: Disposable private sidebar verification
+on:
+  push:
+    branches: ['diag/private-sidebar-native-20261129']
+permissions:
+  contents: read
+jobs:
+  native:
+    if: github.repository == 'calvwng/arcify'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Verify unchanged product, build locked main package
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          test "$(git rev-parse 'HEAD:private-sidebar.js')" = 'd85b0e734aa9d94b354d4c56ced66a1593580511'
+          npm ci --no-audit --no-fund
+          npm ci --prefix scripts/paired-chrome-runtime --no-audit --no-fund
+          npm run build
+      - name: Test native private sidebar on sandboxed installed Chrome
+        run: xvfb-run -a node scripts/private-sidebar-native-diagnostic.mjs
