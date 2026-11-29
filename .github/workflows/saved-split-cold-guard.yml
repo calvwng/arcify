@@ -1,0 +1,113 @@
+name: 'Saved split guard: real restart and closed controls'
+on:
+  push:
+    branches: [diagnostic/saved-split-guard-native-20261129]
+permissions:
+  contents: read
+jobs:
+  native-cold-linked-split:
+    if: github.run_attempt == 1 && github.repository == 'calvwng/arcify' && github.event_name == 'push' && github.event.created == true && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {selection: left, control: guard}
+          - {selection: unrelated, control: guard}
+          - {selection: left, control: closed}
+    timeout-minutes: 25
+    env:
+      CI: 'true'
+      ARCIFY_GUARD_CONTROL: ${{ matrix.control }}
+      ARCIFY_CLOSE_SELECTION: ${{ matrix.selection }}
+      ARCIFY_PAIRED_RUN_MODE: split-cold-diagnostic
+      ARCIFY_TEST_HEAD: ${{ github.sha }}
+    steps:
+      - name: Check out exact authorized Arcify diagnostic commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          path: arcify
+      - name: Check out reviewed Spotlight companion
+        uses: actions/checkout@v4
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          persist-credentials: false
+          path: arcify-spotlight
+      - name: Verify approved product parent and only supplemental files
+        working-directory: arcify
+        run: |
+          set -euo pipefail
+          mkdir -p test-results/native-cold-linked-split
+          printf '%s %s %s\n' "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" > test-results/native-cold-linked-split/run-custody.txt
+          test "$GITHUB_REF" = refs/heads/diagnostic/saved-split-guard-native-20261129
+          jq -e --arg sha "$GITHUB_SHA" '.created == true and .deleted == false and .before == "0000000000000000000000000000000000000000" and .after == $sha' "$GITHUB_EVENT_PATH" >/dev/null
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD | wc -w)" = 2
+          test "$(git rev-parse HEAD^)" = a4bbd78f1e1ef00039a8232426c30656550fd7f8
+          test "$(git rev-parse HEAD^^{tree})" = 16f8b90dc8381071d5c3b4433d34967c005d422f
+          test "$(git -C ../arcify-spotlight rev-parse HEAD)" = c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          test "$(git diff --name-status --no-renames HEAD^ HEAD | cut -f1 | sort -u)" = A
+          git diff --name-only HEAD^ HEAD | LC_ALL=C sort > /tmp/native-cold-paths.txt
+          diff -u scripts/native-cold-allowed-paths.txt /tmp/native-cold-paths.txt
+          git diff --exit-code
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+          cache: npm
+          cache-dependency-path: |
+            arcify/package-lock.json
+            arcify/scripts/paired-chrome-runtime/package-lock.json
+            arcify-spotlight/package-lock.json
+      - name: Install only locked dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+      - name: Verify isolated runtime and generate supplemental runner
+        working-directory: arcify
+        run: |
+          npm test --prefix scripts/paired-chrome-runtime
+          node --check scripts/native-cold-link-tail.mjs
+          node scripts/build-native-cold-link-runner.mjs
+          node --check scripts/.native-cold-link-runner.mjs
+          git diff --exit-code
+      - name: Build exact unmodified production sources
+        run: |
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+          (
+            cd arcify/dist
+            find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > ../test-results/native-cold-linked-split/actual-arcify-dist.sha256
+          )
+      - name: Validate preinstalled native Split-capable Chrome
+        working-directory: arcify
+        run: |
+          set -o pipefail
+          mkdir -p test-results/native-cold-linked-split
+          node --input-type=module <<'NODE' | tee test-results/native-cold-linked-split/preinstalled-chrome.log
+          import assert from 'node:assert/strict';
+          import {CHROME_EXECUTABLE,inspectInstalledChromeRuntime,validateNamespaceLaunchEnvironment} from './scripts/paired-chrome-sandbox.mjs';
+          validateNamespaceLaunchEnvironment(process.env,process.getuid?.());
+          const runtime=await inspectInstalledChromeRuntime(CHROME_EXECUTABLE);
+          assert(Number(runtime.package.browserVersion.split('.')[0])>=155,'Preinstalled stable Chrome must support native split. No browser installation or policy changes.');
+          console.log('Compatible preinstalled stable Chrome', runtime.package.browserVersion);
+          NODE
+      - name: Verify restored pin review or genuinely closed one-click reopen
+        timeout-minutes: 10
+        working-directory: arcify
+        run: |
+          set -o pipefail
+          xvfb-run --auto-servernum node scripts/.native-cold-link-runner.mjs ../arcify-spotlight 2>&1 | tee test-results/native-cold-linked-split/runner.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-guard-${{ matrix.selection }}-${{ matrix.control }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: arcify/test-results/native-cold-linked-split/
+          if-no-files-found: warn
+          retention-days: 14
