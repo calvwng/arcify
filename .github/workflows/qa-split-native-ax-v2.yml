@@ -1,0 +1,73 @@
+name: Split View native accessibility observation
+on:
+  push:
+    branches: [qa/split-native-ax-baseline-20261130]
+permissions:
+  contents: read
+jobs:
+  observe:
+    if: >-
+      github.repository == 'calvwng/arcify' && github.ref == 'refs/heads/qa/split-native-ax-baseline-20261130' &&
+      github.event.deleted == false && github.event.forced == false && github.run_attempt == 1 &&
+      (github.event.created == true || github.event.before == 'a13f8e204484fb5dd557f66e39edf56957278142')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CI: 'true'
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - name: Check out exact diagnostic push and two ancestors
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify scope, then materialize the reviewed immutable input checkouts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git show -s --format=%P HEAD)" = a13f8e204484fb5dd557f66e39edf56957278142
+          test "$(git show -s --format=%T HEAD^)" = 1b0d43373be1632edb0a8e51662e53cbc4b7cc5a
+          test "$(git show -s --format=%P HEAD^)" = a4bbd78f1e1ef00039a8232426c30656550fd7f8
+          python3 - <<'PY'
+          import subprocess
+          files={'.github/workflows/qa-split-native-ax-v2.yml',*['qa/arc-ax/'+n for n in ('README.md','baseline-bracket.mjs','bracket.test.mjs','dom-trace.test.mjs','make-driver.py','verify-source-report.py')]}
+          raw=subprocess.check_output(['git','diff','--no-renames','--name-status','-z','HEAD^','HEAD']).rstrip(b'\0').decode().split('\0')
+          if len(raw)!=2*len(files) or set(raw[::2])!={'A'} or set(raw[1::2])!=files:raise SystemExit('Unexpected scope')
+          for p in files:
+              if subprocess.check_output(['git','ls-tree','HEAD','--',p],text=True).split()[:2]!=['100644','blob']:raise SystemExit('Unexpected mode')
+          PY
+          git worktree add --quiet --detach "$RUNNER_TEMP/verified-wrapper" HEAD^
+          python3 "$RUNNER_TEMP/verified-wrapper/qa/split-session/check-wrapper.py" "$RUNNER_TEMP/verified-wrapper"
+          python3 "$RUNNER_TEMP/verified-wrapper/qa/split-session/materialize.py" "$RUNNER_TEMP/verified-wrapper" "$RUNNER_TEMP/ax-input"
+      - name: Use same Node major and reviewed dependencies as the original observation
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Verify test-only reader, original baseline renderer, and driver generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/ax-input"
+          npm ci --prefix "$s/baseline"
+          npm ci --prefix "$s/candidate/scripts/paired-chrome-runtime"
+          npm test --prefix "$s/candidate/scripts/paired-chrome-runtime"
+          ARC_AX_BASELINE="$s/baseline" ARC_AX_LINKEDOM="$s/baseline/node_modules/linkedom/esm/index.js" node --test qa/arc-ax/*.test.mjs
+          python3 qa/arc-ax/make-driver.py "$s/candidate" "$RUNNER_TEMP/ax-driver.mjs"
+          node --check "$RUNNER_TEMP/ax-driver.mjs"
+      - name: Observe only the sandboxed native baseline via trusted UI
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run --auto-servernum node "$RUNNER_TEMP/ax-driver.mjs" "$RUNNER_TEMP/ax-input/baseline" "$RUNNER_TEMP/ax-result"
+      - name: Preserve scoped synthetic observations even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: baseline-native-ax-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ax-input/materialized.json
+            ${{ runner.temp }}/ax-result/report.json
+            ${{ runner.temp }}/ax-result/baseline-build.log
+          if-no-files-found: warn
+          retention-days: 7
