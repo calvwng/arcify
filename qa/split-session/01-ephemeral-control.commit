@@ -1,0 +1,6 @@
+tree b05c9410e0ff6d258c021bc127e5b64c78256203
+parent a4bbd78f1e1ef00039a8232426c30656550fd7f8
+author Arcify Local QA <arcify-qa@example.invalid> 1795999789 -0800
+committer Arcify Local QA <arcify-qa@example.invalid> 1795999821 -0800
+
+Prototype an explicit, temporary Split View pin display

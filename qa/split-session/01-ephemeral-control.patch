@@ -1,0 +1,805 @@
+diff --git a/docs/split-pin-presentation-prototype.md b/docs/split-pin-presentation-prototype.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..777e73d81f7569b512c5bdb2a3bcd471be85051c
+--- /dev/null
++++ b/docs/split-pin-presentation-prototype.md
+@@ -0,0 +1,14 @@
++# Split Pin: explicit, temporary presentation demonstrator
++
++Local prototype stacked on the exact #96 head. The guard in #96 is independent. Do not publish this demonstrator as a finished feature. It deliberately fails visible after a worker reset and does not promise an opt-in that lasts through browser idling.
++
++- **Focus existing** is the same advisory action as before. The extra **Show this pair under the pin** button only appears for an explicitly selectable, settled HTTP(S) native pair matching the saved recipe. It uses a different capability; consuming one chooser option consumes its siblings. Showing itself does not focus, activate, close, open, move, restore or bind a native tab. It saves the same advisory focus link as a deliberate Attach; the ordinary pin click may subsequently focus the linked pair as before. **Open new** is still separate; the chooser has no implicit selection when several pairs qualify, and Cancel remains the default.
++- **Display-only proof:** after exact rechecks and advisory-link readback, a separate worker-memory record ties one visual grouping per window to an exact route, pin, pair and unique link token. It has no durable copy. List projects it separately from normal pin records and only with a fresh, validated focus-link indicator and exact settled native pair. It never enters strong witness storage, live pin metadata, close/release/drag helpers or Today ownership.
++- **Rendering:** both original actionable Today nodes and their order remain in DOM and in the SpaceStore model. A dedicated attribute hides them from focus, hit-testing, and the accessibility tree only if the matching ordinary split pin is visible, with no focus/selection/drag conflict. A separate “Show both tabs in Today” action locally reveals the exact rows immediately and revokes presentation (not the link). Drag admission, invalid list/render, changed route/pin/pair, visibility or collapsed destination reveal the tabs. Native-style active coloring still comes only from the existing advisory indicator. Clearing or losing the presentation can leave the advisory focus link active; to explicitly regroup in this version, remove the advisory link and choose Show again from the ordinary pin chooser.
++- There is no auto-adoption, migration, opener permission, native split identity, or evidence of a persistent match from equal URLs. Native IDs remain session scoped. No device, browser source, or separate PR is part of the change.
++
++## Before moving past the demonstrator
++
++1. **Worker lifetime**: ordinary Chrome routinely suspends extension workers. This implementation deliberately has no rehydration. A product-ready follow-up must design session-only consent persistence tied to the immutable confirmed advisory receipt, with replay-safe and initialization-time lifecycle invalidation across worker suspension. Do not persist to local/sync or treat active title/URLs/native IDs as cross-restart provenance. A failed commit/readback or uncertain replay must stay visible in Today.
++2. **Hosted native gate**: launch the genuine paired Chrome side panel on a disposable profile. Use the two same-URL split pairs plus unrelated decoy; choose the second exact pair by trusted input. Collect real tab/Space snapshots, window context, and accessibility tree before/after. Show/Reveal must keep identical page document witnesses, exact counts/order/ownership, and zero tab/update/create/close/move. Focus remains active-only; ordinary click after Show can focus the same advisory pair. Introduce loading/Discard, native activation, route switch, collapse, tab move/split replacement and worker suspend/restart. Verify drag/release/Close Clean actions stay safely separate even if reveal/readback fails; check baseline and no-native capability cases. Measure observer cost with a large Sidebar. Report Windows Helium separately after actual device tests, never infer it from Linux fixtures.
++3. **Communication:** if this demonstrates enough value, explicitly tell the user that `Show under pin` is a reversible sidebar view, not recovery of ownership or automatic grouping on browser start. Do not ship experimental UI copy as a persistence guarantee.
+diff --git a/sidebar.js b/sidebar.js
+index a307dd003661109d6967688a6ea6609f13ab0fb5..18c8b389382608eef095bd87573fd10daf3d636a 100644
+--- a/sidebar.js
++++ b/sidebar.js
+@@ -1,3 +1,4 @@
++import { createSplitPinPresentationUI } from './split-pin-presentation-ui.js';
+ import { applyActiveLinkedSplitIndicator, linkedSplitBookmarkForPane, sameSplitDisplayMembership } from './split-active-indicator.js';
+ import { createSplitFocusConfirmationUI } from './split-focus-confirmation-ui.js';
+ import { createSplitPinAttachUI } from './split-pin-attach-ui.js';
+@@ -214,12 +215,13 @@ let splitFocusVisibilityRevision=0;
+ document.addEventListener('visibilitychange', () => {
+     splitFocusVisibilityRevision++;
+     splitFocusConfirmationUI.begin();
++    invalidateSplitPresentation();
+ });
+ const splitFocusNoticeFence=()=>`${splitFocusRouteFence()}:${splitFocusVisibilityRevision}`;
+ const splitFocusConfirmationUI=createSplitFocusConfirmationUI({
+     send:message=>chrome.runtime.sendMessage(message),showPending:showFavoritesStatus,getFence:splitFocusNoticeFence
+ });
+-window.addEventListener('pagehide',()=>splitFocusConfirmationUI.begin());
++window.addEventListener('pagehide',()=>{splitFocusConfirmationUI.begin(); invalidateSplitPresentation();});
+ const splitPinRecoveryUI = createSplitPinRecoveryUI({ document, sendRequest: message => chrome.runtime.sendMessage(message),
+     context: () => ({ windowId: currentWindow?.id, spaceId: activeSpaceId, bookmarkFolderId: spaces.find(s => s.id === activeSpaceId)?.bookmarkFolderId }),
+     refresh: () => refreshCoordinator.invalidateBookmarks(), showStatus: showFavoritesStatus });
+@@ -1024,6 +1026,7 @@ function createSpaceElement(space) {
+ 
+     chevronButton.addEventListener('click', (e) => {
+         e.stopPropagation(); // Prevent space name editing
++        if (space.id === activeSpaceId) invalidateSplitPresentation();
+         const isCollapsed = chevronButton.classList.contains('collapsed');
+ 
+         if (isCollapsed) {
+@@ -1331,6 +1334,7 @@ document.addEventListener('keydown', event => {
+ });
+ 
+ function setFolderCollapsed(folderElement, collapsed, persist = true) {
++    if (folderElement.isConnected) invalidateSplitPresentation();
+     folderElement.setAttribute('role', 'treeitem'); folderElement.setAttribute('aria-expanded', String(!collapsed));
+     folderElement.querySelector(':scope > .folder-content').setAttribute('role', 'group');
+     folderElement.querySelector(':scope > .folder-collapsed-tabs')?.setAttribute('role', 'group');
+@@ -2349,7 +2353,28 @@ const spaceRenderTasks = new Map();
+ const spaceRenderRequests = new Map();
+ const displayChanges = observeDisplayChanges();
+ let linkedSplitDisplay = null;
++let splitPresentationRevision = 0;
++const splitPresentation = createSplitPinPresentationUI({
++    document, root:document.getElementById('spacesList'),
++    getScope: () => pendingActiveSpaceId || document.visibilityState === 'hidden' ? null : ({
++        windowId:currentWindow?.id,spaceId:activeSpaceId,bookmarkFolderId:spaces.find(s => s.id === activeSpaceId)?.bookmarkFolderId
++    }),
++    isBusy: () => editorSessions.isActive() || isDraggingTab || isDraggingSpace || pendingMutationCount !== 0,
++    onReveal: async ({presentationToken,...scope}) => {
++        const result = await chrome.runtime.sendMessage({type:'splitPinAction',action:'showInToday',...scope,candidateToken:presentationToken});
++        if (!result?.success || !result.presentationCleared) throw new Error();
++    },
++    onRevealError: () => showFavoritesStatus('Both tabs are visible in Today. The previous display choice could not be confirmed.')
++});
++function invalidateSplitPresentation() { splitPresentationRevision++; splitPresentation.clear(); }
++// Reveal before computing drop geometry, including drags starting outside
++// this sidebar. Logical Today enumeration still retains both existing IDs.
++for (const type of ['dragstart','dragenter']) document.addEventListener(type,invalidateSplitPresentation,true);
+ function invalidateActiveLinkedSplitIndicator() {
++    invalidateSplitPresentation();
++    clearActiveLinkedSplitIndicator();
++}
++function clearActiveLinkedSplitIndicator() {
+     if (!linkedSplitDisplay) return;
+     linkedSplitDisplay = null;
+     applyActiveLinkedSplitIndicator(document, null);
+@@ -2411,6 +2436,8 @@ async function splitPinRequest(action, bookmarkId, space = spaces.find(s => s.id
+     return result;
+ }
+ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit) {
++    if (space.id === activeSpaceId) splitPresentation.clear();
++    const presentationRevision = splitPresentationRevision;
+     const folderGeneration = folderStateGeneration;
+     const savedRevision = savedSectionChanges.current();
+     Logger.log('Loading tabs for space:', space.id);
+@@ -2721,13 +2748,6 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
+         committedSavedSections.commit(pinnedContainer, savedSignature, representedPinnedTabIds, true);
+     }
+     tempContainer.appendChild(tempFragment);
+-    if (space.id === activeSpaceId) {
+-        invalidateActiveLinkedSplitIndicator();
+-        if (displayIsCurrent() && linkedSplitScope === splitFocusRouteFence() && Array.isArray(linkedSplitList?.linkedSplitIndicators)) {
+-            linkedSplitDisplay = { scope:linkedSplitScope, container:pinnedContainer, indicators:linkedSplitList.linkedSplitIndicators };
+-            paintLinkedSplitForPane(linkedSplitList.activePaneId);
+-        }
+-    }
+     committedDisplayIsCurrent = displayIsCurrent;
+     tempContainer.dataset.todayOrderInverted = String(todayOrderInverted);
+     pinnedContainer.dataset.savedOrderInverted = String(invertTabOrder);
+@@ -2735,6 +2755,17 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
+     if (spaceElement) spaceElement.dataset.bookmarkTreeUnavailable = treeAvailable ? 'false' : 'true';
+     bookmarkSelection.reconcile();
+     restoreViewport();
++    if (space.id === activeSpaceId) {
++        clearActiveLinkedSplitIndicator();
++        if (displayIsCurrent() && linkedSplitScope === splitFocusRouteFence() && Array.isArray(linkedSplitList?.linkedSplitIndicators)) {
++            linkedSplitDisplay = { scope:linkedSplitScope, container:pinnedContainer, indicators:linkedSplitList.linkedSplitIndicators };
++            paintLinkedSplitForPane(linkedSplitList.activePaneId);
++            if (presentationRevision === splitPresentationRevision && linkedSplitList.presentationGroups?.length) {
++                todaySelection.reconcile();
++                splitPresentation.render(linkedSplitList.presentationGroups);
++            }
++        }
++    }
+     activeTabReveal.flush();
+     return true;
+ }
+@@ -3062,7 +3093,12 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, d
+                         if(current()) await splitPinAttachUI.open(route.bookmarkId,{route,result,current,done:async reply=>{
+                             if(!current())return;
+                             if(reply.confirmationToken&&reply.pendingMessage)splitFocusConfirmationUI.accept(attempt,route,noticeFence,reply);
+-                            else await refreshActiveSpaceUI();
++                            else {
++                                const refreshed = await refreshActiveSpaceUI();
++                                if (reply.presentationAccepted && current() && (!refreshed || !splitPresentation.shows(route.bookmarkId))) {
++                                    showFavoritesStatus('The pair is still in Today. To show it under the pin, keep Pinned open and clear any tab selection.');
++                                }
++                            }
+                         }});
+                     }else if(result.confirmationToken&&result.pendingMessage){
+                         if(document.visibilityState!=='hidden')splitFocusConfirmationUI.accept(attempt,route,noticeFence,result);
+diff --git a/split-pin-attach-ui.js b/split-pin-attach-ui.js
+index a3c0ae8c9ca0937d37326b9cdcd6d6fd5393234c..90812494a64c9ad4ef08a1f32244808f3e449f4d 100644
+--- a/split-pin-attach-ui.js
++++ b/split-pin-attach-ui.js
+@@ -19,13 +19,29 @@ export function createSplitPinAttachUI({document,sendRequest,context,refresh,sho
+             const help = document.createElement('p'); help.textContent = review ? 'A similar Split View may already be open. Focus an existing pair without moving its tabs from Today, or open two new tabs from the saved pin.' : 'Choose the exact current pair for focus only. This does not prove restored identity. Both panes stay in Today; saved reopening URLs stay unchanged. No tabs will open or move.'; help.id = 'splitPinAttachHelp'; dialog.setAttribute('aria-describedby',help.id); dialog.append(help);
+             const status = document.createElement('p'); status.setAttribute('role','status'); dialog.append(status);
+             let selected, submitted = false;
++            const candidates = Array.isArray(result.candidates) ? result.candidates : [];
++            const canPresent = ({ presentationToken }) => typeof presentationToken === 'string' && Boolean(presentationToken) &&
++                presentationToken !== result.openNewToken && !candidates.some(candidate => candidate.candidateToken === presentationToken) &&
++                candidates.filter(candidate => candidate.presentationToken === presentationToken).length === 1;
++            const showEnabled = Boolean(review && candidates.some(canPresent));
++            const present = showEnabled ? document.createElement('button') : null;
++            if (present) {
++                present.type = 'button'; present.textContent = 'Show this pair under the pin'; present.disabled = true;
++                const note = document.createElement('p'); note.id = 'splitPinPresentationHelp';
++                note.textContent = 'Show the two tabs once in Pinned instead of twice in Today, while verified in this session. It may reset when the browser goes idle. No tabs will close or move.';
++                present.setAttribute('aria-describedby', note.id); dialog.append(note);
++            }
+             if (review && result.unavailable) {
+                 const note = document.createElement('p');
+                 note.textContent = 'Some possible matches cannot be verified yet. Cancel and try again after the tabs settle, or explicitly open a new pair.';
+                 dialog.append(note);
+             }
+             const confirm = document.createElement('button'); confirm.type = 'button'; confirm.textContent = review ? 'Focus existing' : 'Link selected pair for focus'; confirm.disabled = true;
+-            const controls = [];
++            const controls = present ? [present] : [];
++            function select(candidate) {
++                selected = candidate; confirm.disabled = false;
++                if (present) present.disabled = !canPresent(candidate);
++            }
+             const submit = async (action,token) => {
+                 if (busy || submitted) return; submitted = true; busy = true; controls.forEach(c => c.disabled = true); confirm.disabled = true;
+                 try {
+@@ -37,19 +53,25 @@ export function createSplitPinAttachUI({document,sendRequest,context,refresh,sho
+                 catch (error) { status.textContent = error.message; }
+                 finally { busy = false; }
+             };
+-            const direct = review && result.candidates?.length === 1;
+-            for (const candidate of result.candidates || []) {
++            const direct = review && candidates.length === 1;
++            for (const candidate of candidates) {
+                 if (direct) {
+                     const text = document.createElement('p'); text.id = 'splitFocusPairDescription';
+                     text.textContent = candidate.entries.map(t => `Tab ${t.tabId} · ${t.title || t.url} · ${t.url} · position ${t.index + 1}`).join(' + ');
+-                    dialog.append(text); confirm.setAttribute('aria-describedby',text.id); selected = candidate.candidateToken; confirm.disabled = false;
++                    dialog.append(text); confirm.setAttribute('aria-describedby',text.id);
++                    if (present) present.setAttribute('aria-describedby', 'splitPinPresentationHelp ' + text.id);
++                    select(candidate);
+                     continue;
+                 }
+                 const label = document.createElement('label'), radio = document.createElement('input'); radio.type = 'radio'; radio.name = 'splitFocusPair'; radio.value = candidate.candidateToken;
+-                radio.addEventListener('change',() => { selected = candidate.candidateToken; confirm.disabled = false; }); controls.push(radio);
++                radio.addEventListener('change',() => { select(candidate); }); controls.push(radio);
+                 label.append(radio,document.createTextNode(candidate.entries.map(t => `Tab ${t.tabId} · ${t.title || t.url} · ${t.url} · position ${t.index + 1}`).join(' + '))); dialog.append(label);
+             }
+-            confirm.addEventListener('click',() => { if (selected) void submit(review ? 'focusExisting' : 'attach',selected); }); dialog.append(confirm);
++            confirm.addEventListener('click',() => { if (selected) void submit(review ? 'focusExisting' : 'attach',selected.candidateToken); }); dialog.append(confirm);
++            if (present) {
++                present.addEventListener('click', () => { if (selected && !present.disabled) void submit('showUnderPin', selected.presentationToken); });
++                dialog.append(present);
++            }
+             if (review) {
+                 const fresh = document.createElement('button'); fresh.type = 'button'; fresh.dataset.action = 'openNewSplit'; fresh.textContent = 'Open new'; controls.push(fresh);
+                 fresh.addEventListener('click',() => void submit('openNew',result.openNewToken)); dialog.append(fresh);
+diff --git a/split-pin-focus-links.js b/split-pin-focus-links.js
+index 4e68e9e2e2153037ae22ec30b4898f689f06ac3d..8d24f4b22c3dad7eedb874f19f7678e51a7674f1 100644
+--- a/split-pin-focus-links.js
++++ b/split-pin-focus-links.js
+@@ -1,6 +1,7 @@
+ import { watchFocusConfirmation } from './split-focus-confirmation.js';
+-// Advisory session links only. Never read by strong witness, hide, close, release,
+-// grouping or recovery code. storage.session survives worker suspension, not cold restart.
++import { sameSplitDisplayMembership } from './split-active-indicator.js';
++// Advisory session links only. Never considered strong witness, close, release
++// or recovery authority. Presentation separately requires in-memory consent. storage.session survives worker suspension, not cold restart.
+ export const SPLIT_PIN_FOCUS_LINKS_KEY = 'splitPinFocusLinksV1';
+ const managers = new WeakMap();
+ const clone = value => structuredClone(value);
+@@ -23,7 +24,7 @@ const entry = t => ({ tabId: t.id, url: t.url, index: t.index, groupId: t.groupI
+ export const focusTarget = t => ({ pin: clone(t.pin), recipe: clone(t.recipe), bookmark: Object.fromEntries(['id','parentId','title','url'].map(k => [k,t.bookmark[k]])), space: { id: t.space.id, bookmarkFolderId: t.space.bookmarkFolderId } });
+ function manager(store) {
+     if (managers.has(store)) return managers.get(store);
+-    const m = { revision: 0, focusRevision: 0, loadingRevision: 0, choices: new Map() };
++    const m = { revision: 0, focusRevision: 0, loadingRevision: 0, choices: new Map(), presentations: new Map() };
+     const invalidate = () => { m.revision++; m.choices.clear(); };
+     for (const [api, names] of [[chrome.tabs,['onUpdated','onRemoved','onReplaced','onAttached','onDetached','onMoved']], [chrome.bookmarks,['onChanged','onMoved','onRemoved']]]) {
+         for (const name of names) {
+@@ -37,11 +38,26 @@ function manager(store) {
+                     keys.every(k => k === 'status' ? ['loading', 'complete'].includes(change[k]) : typeof change[k] === 'string');
+                 if (!knownUpdate) m.focusRevision++;
+                 else if (own(change, 'status')) m.loadingRevision++;
++                // Separate, fail-visible lifecycle. No presentation can
++                // survive suspension of this worker or changed native proof.
++                if (!knownUpdate) m.presentations.clear();
++                else if (own(change, 'status')) for (const [windowId, marker] of m.presentations) {
++                    if (marker.paneIds.includes(tabId)) m.presentations.delete(windowId);
++                }
+                 // Only documented cosmetic strings are immaterial to focus. Status
+                 // events retain uncertainty, including a loading→complete ABA cycle.
+             });
+         }
+     }
++    chrome.tabs.onCreated?.addListener(() => m.presentations.clear());
++    chrome.storage?.onChanged?.addListener((changes, area) => {
++        if (area === 'session' && changes.activeSpaces) for (const [windowId] of m.presentations) {
++            if (changes.activeSpaces.oldValue?.[windowId] !== changes.activeSpaces.newValue?.[windowId]) m.presentations.delete(windowId);
++        }
++        if (area === 'session' && changes.splitPinInstancesV1 ||
++            area === 'local' && (['splitPinsV1', 'savedSplitRecipesV1', 'pinnedTabStatesById'].some(k => k in changes) ||
++                changes.spaces && !sameSplitDisplayMembership(changes.spaces))) m.presentations.clear();
++    });
+     managers.set(store, m); return m;
+ }
+ async function read() {
+@@ -86,7 +102,7 @@ async function guard(store, request, proof, deps, expected, postFocus = false, s
+     // A restored pane may report its exact committed URL as pending after activation.
+     if (pair.some(t => (t.pendingUrl !== undefined && (!postFocus || t.pendingUrl !== t.url)) || !/^https?:/.test(t.url) || store.transientWindows?.isTransientTab?.(t.id))) throw changed();
+     const loading = pair.some(t => t.status === 'loading');
+-    if (!postFocus && (loading || request.action === 'focusExisting' && !settled(pair))) throw changed();
++    if (!postFocus && (loading || ['focusExisting','showUnderPin'].includes(request.action) && !settled(pair))) throw changed();
+     if (stillCurrent && !stillCurrent()) throw changed();
+     const links = await read(), key = keyOf(request);
+     if (expected ? !same(links[key], expected) : own(links,key) !== proof.priorPresent || !same(links[key],proof.prior)) throw changed();
+@@ -165,6 +181,29 @@ const pairSnapshot = groups => groups.map(group => group.map(t => ({
+ })));
+ const scopeOf = r => Object.fromEntries(['windowId','spaceId','bookmarkFolderId','bookmarkId'].map(k => [k,r[k]]));
+ const settled = group => group.length === 2 && group.every(t => t.status === 'complete' && t.discarded !== true && t.pendingUrl === undefined);
++const exactPresentation = (pair, recipe, windowId) => {
++    if (!settled(pair) || !pair.every(t => t.incognito === false && t.windowId === windowId &&
++        Number.isSafeInteger(t.id) && t.id > 0 && Number.isSafeInteger(t.groupId) && Number.isSafeInteger(t.index) && t.index >= 0 &&
++        Number.isSafeInteger(t.splitViewId) && t.splitViewId >= 0 && t.pinned === false &&
++        typeof t.url === 'string' && /^https?:\/\//.test(t.url)) || pair[0].id === pair[1].id) return false;
++    const urls = recipe.pages.map(page => page.url), observed = pair.map(t => t.url);
++    return same(urls, observed) || same(urls, [...observed].reverse());
++};
++export function splitPresentationStillCurrent(store, marker) {
++    return managers.get(store)?.presentations.get(marker.windowId) === marker;
++}
++export function splitPresentationFromSnapshot(store, { request, links, indicator, target, exactPair }) {
++    const marker = managers.get(store)?.presentations.get(request.windowId);
++    if (!marker || !same(scopeOf(marker), scopeOf(request)) || !indicator || !same(marker.paneIds, indicator.paneIds)) return null;
++    const record = links[keyOf(request)];
++    // Separate consume-scoped display proof, never a live-pin receipt.
++    if (record?.phase !== 'linked' || record.token !== marker.presentationToken) return null;
++    try {
++        const pair = exactPair(record.entries);
++        return exactPresentation(pair, target.recipe, request.windowId) &&
++            same(marker.paneUrls, pair.map(t => t.url)) ? marker : null;
++    } catch { return null; }
++}
+ 
+ export async function prepareSplitPinOpen(store, request, deps, target) {
+     const baseline = focusTarget(target), groups = await plausiblePairs(store,request,target);
+@@ -179,9 +218,11 @@ export async function prepareSplitPinOpen(store, request, deps, target) {
+     for (const group of groups.slice(0,99)) {
+         if (!settled(group)) continue;
+         const proof = {...base, kind:'focusExisting', entries:group.map(entry)};
+-        try { await guard(store,request,proof,deps); } catch { continue; }
++        let pair;
++        try { pair = await guard(store,request,proof,deps); } catch { continue; }
+         fence(m,revision);
+-        candidates.push({candidateToken:issue(m,proof),entries:group.map(t=>({...entry(t),title:t.title}))});
++        candidates.push({candidateToken:issue(m,proof),entries:group.map(t=>({...entry(t),title:t.title})),
++            ...(exactPresentation(pair,target.recipe,request.windowId) ? { presentationToken:issue(m,{...proof,kind:'showUnderPin'}) } : {}) });
+     }
+     if (!same(focusTarget(await deps.resolve()),base.target) || own(await read(),keyOf(request)) || await deps.live()) throw changed();
+     const snapshot = pairSnapshot(groups);
+@@ -209,6 +250,13 @@ export async function acceptSplitPinOpenNew(store, request, deps) {
+ }
+ export async function runSplitFocusAction(store, request, deps, currentIntent) {
+     const m = manager(store), key = keyOf(request);
++    if (request.action === 'showInToday') {
++        const marker = m.presentations.get(request.windowId);
++        if (!marker || !same(scopeOf(marker),scopeOf(request)) || marker.presentationToken !== request.candidateToken) throw changed();
++        // Makes panes visible; changes neither native state nor the focus link.
++        m.presentations.delete(request.windowId);
++        return { presentationCleared:true };
++    }
+     if (request.action === 'attachCandidates') {
+         m.choices.clear(); const revision = m.revision;
+         const target = focusTarget(await deps.resolve()), links = await read();
+@@ -225,7 +273,7 @@ export async function runSplitFocusAction(store, request, deps, currentIntent) {
+         fence(m,revision);
+         return { candidates, ...(base.priorPresent ? { unlinkToken:issue(m,{...base,kind:'unlink'}) } : {}) };
+     }
+-    const kind = request.action === 'focusExisting' ? 'focusExisting' : request.action === 'unlinkFocus' ? 'unlink' : 'attach';
++    const kind = ['focusExisting','showUnderPin'].includes(request.action) ? request.action : request.action === 'unlinkFocus' ? 'unlink' : 'attach';
+     const proof = choice(m,request.candidateToken,kind,request), revision = m.revision;
+     if (kind === 'unlink') {
+         if (!same(focusTarget(await deps.resolve()),proof.target)) throw changed();
+@@ -234,12 +282,13 @@ export async function runSplitFocusAction(store, request, deps, currentIntent) {
+         fence(m,revision); m.choices.delete(request.candidateToken); delete links[key];
+         await chrome.storage.session.set({[SPLIT_PIN_FOCUS_LINKS_KEY]:links});
+         if (own(await read(),key)) throw new Error('Link removal was not confirmed. Keep the panes and review again before opening fresh.');
++        if (m.presentations.get(request.windowId)?.bookmarkId === request.bookmarkId) m.presentations.delete(request.windowId);
+         return { unlinked:true };
+     }
+-    if (kind === 'focusExisting') {
++    if (['focusExisting','showUnderPin'].includes(kind)) {
+         consumeReview(m,proof);
+         const pair = await deps.exactPair({...request,entries:proof.entries});
+-        if (!settled(pair)) throw changed();
++        if (!settled(pair) || kind === 'showUnderPin' && !exactPresentation(pair,proof.target.recipe,request.windowId)) throw changed();
+     }
+     await guard(store,request,proof,deps); fence(m,revision);
+     m.choices.delete(request.candidateToken);
+@@ -253,7 +302,15 @@ export async function runSplitFocusAction(store, request, deps, currentIntent) {
+         const current = await read(); fence(m,revision);
+         if (!same(current[key],pending)) throw changed();
+         await chrome.storage.session.set({[SPLIT_PIN_FOCUS_LINKS_KEY]:{...current,[key]:linked}});
+-        await guard(store,request,proof,deps,linked); fence(m,revision);
++        const verified = await guard(store,request,proof,deps,linked); fence(m,revision);
++        if (kind === 'showUnderPin') {
++            if (!exactPresentation(verified,proof.target.recipe,request.windowId)) throw changed();
++            // Never persisted or used by focus/link authority. A terminated
++            // worker or fresh browser can only reveal Today, not guess consent.
++            m.presentations.set(request.windowId, Object.freeze({ ...scopeOf(request), presentationToken:linked.token,
++                paneIds:Object.freeze(verified.map(t => t.id)), paneUrls:Object.freeze(verified.map(t => t.url)) }));
++            return { linked:true,focusOnly:true,presentationAccepted:true };
++        }
+         if (kind !== 'focusExisting') return { linked:true,focusOnly:true };
+     } catch (error) {
+         try {
+diff --git a/split-pin-presentation-ui.js b/split-pin-presentation-ui.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..77f029d3ab69da274ed492a73e6077a8fb0e2a64
+--- /dev/null
++++ b/split-pin-presentation-ui.js
+@@ -0,0 +1,128 @@
++// Presentation only. The controller is deliberately separate from the pin
++// witness, drag/drop and action APIs. Receipts passed here are display data,
++// not action authority. No API queries, native tab changes or persistence.
++const validTabId = id => Number.isSafeInteger(id) && id > 0;
++const pinSelector = '.tab[data-bookmark-id]';
++const todaySelector = '.tab[data-tab-id]';
++const paneHidden = 'data-split-presentation-hidden';
++const managedHost = '[data-split-presentation-host]';
++const scopeMatches = (a, b) => a && b && ['windowId', 'spaceId', 'bookmarkFolderId'].every(k => a[k] === b[k]);
++const css = (el, document) => document.defaultView?.getComputedStyle?.(el);
++const visible = (el, root, document) => {
++    if (!root.contains(el) || !el.isConnected) return false;
++    for (let node = el; node; node = node.parentElement) {
++        if (node.hidden || node.inert || node.getAttribute('aria-hidden') === 'true' || node.classList.contains('collapsed') || node.classList.contains('hidden')) return false;
++        const style = css(node, document);
++        if (style?.display === 'none' || ['hidden', 'collapse'].includes(style?.visibility)) return false;
++    }
++    return true;
++};
++const ordinaryUrl = value => typeof value === 'string' && /^https?:\/\//i.test(value);
++const inactive = el => el.matches('.today-selected, .dragging, [aria-selected="true"], [aria-grabbed="true"], [data-editing="true"]');
++
++export function createSplitPinPresentationUI({ document, root, getScope, isBusy = () => false, onReveal = () => {}, onRevealError = () => {} }) {
++    const observer = new document.defaultView.MutationObserver(onMarkupChange);
++    let current = null;
++    // A click on "Show both tabs in Today" immediately reveals local rows,
++    // even if the caller cannot confirm deletion of the display receipt.
++    // Only genuinely new consent may replace this veto for this pin.
++    const revealed = new Map();
++    const keyOf = proof => JSON.stringify([proof.windowId, proof.spaceId, proof.bookmarkId]);
++    const now = proof => root.isConnected && scopeMatches(getScope(), proof);
++    function clear() {
++        observer.disconnect();
++        if (!current) return;
++        const { panes, host } = current; current = null;
++        host.remove();
++        for (const pane of panes) pane.removeAttribute(paneHidden);
++    }
++    function match(proof) {
++        if (!now(proof) || !Number.isSafeInteger(proof.windowId) || proof.windowId <= 0 ||
++            typeof proof.spaceId !== 'string' || !proof.spaceId || typeof proof.bookmarkFolderId !== 'string' || !proof.bookmarkFolderId ||
++            typeof proof.bookmarkId !== 'string' || !proof.bookmarkId || typeof proof.presentationToken !== 'string' || !proof.presentationToken ||
++            !Array.isArray(proof.paneIds) || proof.paneIds.length !== 2 || !proof.paneIds.every(validTabId) ||
++            proof.paneIds[0] === proof.paneIds[1] || !Array.isArray(proof.paneUrls) || proof.paneUrls.length !== 2 || !proof.paneUrls.every(ordinaryUrl)) return null;
++        const spaces = [...root.querySelectorAll('.space[data-space-id]')].filter(node => node.dataset.spaceId === proof.spaceId);
++        if (spaces.length !== 1 || !spaces[0].classList.contains('active')) return null;
++        const space = spaces[0];
++        const pins = [...space.querySelectorAll(pinSelector)].filter(row => row.dataset.bookmarkId === proof.bookmarkId);
++        if (pins.length !== 1 || !pins[0].matches('.split-pin.bookmark-only[data-split-live="false"]') ||
++            !pins[0].closest('[data-tab-type="pinned"]') || !visible(pins[0], root, document)) return null;
++        const pin = pins[0];
++        const panes = proof.paneIds.map((id, i) => {
++            const rows = [...space.querySelectorAll(todaySelector)].filter(row => row.dataset.tabId === String(id));
++            if (rows.length !== 1 || rows[0].hasAttribute('data-bookmark-id') || rows[0].dataset.url !== proof.paneUrls[i] ||
++                !rows[0].closest('[data-tab-type="temporary"]') || rows[0].closest(managedHost)) return null;
++            return rows[0];
++        });
++        return panes.every(Boolean) ? { pin, panes } : null;
++    }
++    function onMarkupChange() {
++        if (!current) return;
++        const { proof, pin, panes, host } = current;
++        // Detect removed/moved/duplicated DOM and hidden parents between native
++        // events. The host also calls clear() synchronously on route changes,
++        // collapses, authority invalidation or a failed/superseded render.
++        const next = match(proof);
++        if (!next || next.pin !== pin || host.parentElement !== pin ||
++            !visible(host, root, document) || next.panes.some((node, i) => node !== panes[i] ||
++            !node.hasAttribute(paneHidden) || node.hidden || node.hasAttribute('inert') ||
++            node.getAttribute('aria-hidden') === 'true' || inactive(node) ||
++            Boolean(css(node, document) && css(node, document).display !== 'none'))) clear();
++    }
++    function render(snapshot) {
++        clear();
++        if (!Array.isArray(snapshot) || snapshot.length !== 1 || isBusy()) return false;
++        const proof = snapshot[0];
++        if (!proof || revealed.get(keyOf(proof)) === proof.presentationToken) return false;
++        const ready = match(proof);
++        if (!ready || ready.panes.some(row => !visible(row, root, document) || inactive(row) ||
++            row.contains(document.activeElement) || row.hasAttribute(paneHidden) || row.hasAttribute('inert'))) return false;
++        // Copy the validated receipt. A stale caller or a later draft cannot
++        // mutate the renderer's consent, scope or row identities in place.
++        const captured = { ...proof, paneIds: [...proof.paneIds], paneUrls: [...proof.paneUrls] };
++        const { pin, panes } = ready;
++        const host = document.createElement('div');
++        host.setAttribute('data-split-presentation-host', '');
++        const label = document.createElement('span');
++        label.textContent = 'Shown under this pin · this session';
++        const reveal = document.createElement('button');
++        reveal.type = 'button'; reveal.textContent = 'Show both tabs in Today';
++        // Keep badge gestures out of the ordinary row's binding, move and
++        // selection paths. The visual row still activates as it did before.
++        for (const type of ['click', 'dblclick', 'mousedown', 'pointerdown', 'contextmenu', 'dragstart', 'auxclick', 'keydown', 'keyup']) {
++            host.addEventListener(type, e => {
++                e.stopPropagation();
++                if (['contextmenu', 'dragstart', 'auxclick'].includes(type)) e.preventDefault();
++            });
++        }
++        reveal.addEventListener('click', () => {
++            if (current?.host !== host) return;
++            revealed.set(keyOf(captured), captured.presentationToken);
++            const focused = document.activeElement === reveal;
++            clear();
++            if (focused && now(captured) && visible(panes[0], root, document)) panes[0].focus({ preventScroll: true });
++            // This function receives no tab IDs or permission to change tabs.
++            try {
++                const result = onReveal({ windowId: captured.windowId, spaceId: captured.spaceId, bookmarkFolderId: captured.bookmarkFolderId,
++                    bookmarkId: captured.bookmarkId, presentationToken: captured.presentationToken });
++                Promise.resolve(result).catch(onRevealError);
++            } catch (error) { onRevealError(error); }
++        });
++        host.append(label, reveal); pin.append(host);
++        if (!visible(host, root, document)) { host.remove(); return false; }
++        current = { proof: captured, pin, panes, host };
++        // A dedicated attribute + display:none keeps the rows out of hit
++        // testing, the tab order and the accessibility tree without removing
++        // row nodes or overriding anyone else's hidden/inert/ARIA state.
++        for (const pane of panes) pane.setAttribute(paneHidden, '');
++        if (panes.some(node => css(node, document) && css(node, document).display !== 'none')) {
++            clear(); return false;
++        }
++        observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true,
++            attributeFilter: ['class', 'style', 'hidden', 'inert', 'aria-hidden', 'aria-selected', 'aria-grabbed',
++                'data-editing', 'data-url', 'data-space-id', 'data-bookmark-id', 'data-tab-id', 'data-tab-type', 'data-split-live', paneHidden] });
++        return true;
++    }
++    return { render, clear, shows: bookmarkId => current?.proof.bookmarkId === bookmarkId };
++}
+diff --git a/split-pins.js b/split-pins.js
+index 1630ac6aecb36cfabcdb70a00a8fc4c3e4f8eac8..a124f7b2095c6f3a3a70c6da7d6a60b070313138 100644
+--- a/split-pins.js
++++ b/split-pins.js
+@@ -1,5 +1,5 @@
+ import { captureFocusConfirmationIntent, confirmSplitFocus, invalidateFocusConfirmation } from './split-focus-confirmation.js';
+-import { SPLIT_PIN_FOCUS_LINKS_KEY, linkedSplitIndicatorFromSnapshot, readSplitPinFocusLinks, runSplitFocusAction, focusLinkedPair, prepareSplitPinOpen, acceptSplitPinOpenNew } from './split-pin-focus-links.js';
++import { SPLIT_PIN_FOCUS_LINKS_KEY, linkedSplitIndicatorFromSnapshot, readSplitPinFocusLinks, runSplitFocusAction, focusLinkedPair, prepareSplitPinOpen, acceptSplitPinOpenNew, splitPresentationFromSnapshot, splitPresentationStillCurrent } from './split-pin-focus-links.js';
+ export { SPLIT_PIN_FOCUS_LINKS_KEY };
+ import { enqueueBookmarkOperation } from './bookmark-writer.js';
+ import { SAVED_SPLITS_KEY, readSavedSplitRecipes, runSavedSplitActionCore } from './saved-splits.js';
+@@ -167,17 +167,17 @@ export function runSplitPinAction(store, request) {
+             !id(request.confirmationToken)) return Promise.resolve({confirmed:false});
+         return confirmSplitFocus(store,request);
+     }
+-    if (request?.type === 'splitPinAction' && ['activate','focusExisting','openNew','pin','close','recover','defer','release','attach','unlinkFocus','migrate'].includes(request.action)) invalidateFocusConfirmation(store);
++    if (request?.type === 'splitPinAction' && ['activate','focusExisting','showUnderPin','openNew','pin','close','recover','defer','release','attach','unlinkFocus','migrate'].includes(request.action)) invalidateFocusConfirmation(store);
+     const currentIntent = request?.deferFocusConfirmation === true ? captureFocusConfirmationIntent(store) : undefined;
+     return store.run(async () => {
+         if (!exact(request, ['type', 'action', 'windowId', 'spaceId', 'bookmarkFolderId', 'bookmarkId', 'entries', 'recipe', 'candidate', 'destination', 'bookmark', 'today', 'candidateToken', 'deferFocusConfirmation']) || request.type !== 'splitPinAction' ||
+             (request.deferFocusConfirmation !== undefined && (!['activate','focusExisting'].includes(request.action) || request.deferFocusConfirmation !== true)) ||
+-            !['migrate', 'list', 'pin', 'activate', 'close', 'recoveryList', 'recover', 'defer', 'release', 'attachCandidates', 'attach', 'focusExisting', 'openNew', 'unlinkFocus'].includes(request.action) || !Number.isSafeInteger(request.windowId) || request.windowId <= 0 || !id(request.spaceId) || !id(request.bookmarkFolderId)) throw stale();
++            !['migrate', 'list', 'pin', 'activate', 'close', 'recoveryList', 'recover', 'defer', 'release', 'attachCandidates', 'attach', 'focusExisting', 'showUnderPin', 'showInToday', 'openNew', 'unlinkFocus'].includes(request.action) || !Number.isSafeInteger(request.windowId) || request.windowId <= 0 || !id(request.spaceId) || !id(request.bookmarkFolderId)) throw stale();
+         const space = await context(store, request);
+         let state = await readState();
+         let recipes = await readSavedSplitRecipes();
+         const focusDeps = { resolve: async () => resolve(store, request, await readState(), await readSavedSplitRecipes()), exactPair: r => exactPair(store, r), live: async () => witness(store,request,await focusDeps.resolve()) };
+-        if (['attachCandidates','attach','focusExisting','unlinkFocus'].includes(request.action)) return runSplitFocusAction(store,request,focusDeps,currentIntent);
++        if (['attachCandidates','attach','focusExisting','showUnderPin','showInToday','unlinkFocus'].includes(request.action)) return runSplitFocusAction(store,request,focusDeps,currentIntent);
+         // Recovery is an explicit association chosen in a review dialog, never
+         // automatic adoption based on a matching marker URL. No tabs are reused.
+         if (request.action === 'recoveryList') {
+@@ -309,7 +309,7 @@ export function runSplitPinAction(store, request) {
+             return { bookmarkId: pin.bookmarkId };
+         }
+         if (request.action === 'list') {
+-            const pins = [], linkedSplitIndicators = [];
++            const pins = [], linkedSplitIndicators = [], presentationGroups = [];
+             const focusLinks = await readSplitPinFocusLinks();
+             const tree = await presentationTree(space), bookmarks = new Map();
+             const visit = node => { bookmarks.set(node.id, node); for (const child of node.children || []) visit(child); }; visit(tree);
+@@ -326,18 +326,25 @@ export function runSplitPinAction(store, request) {
+                 const live = await witness(store, request, { recipe, bookmark, pin, space }, observation);
+                 pins.push({ focusLinkPresent: Object.prototype.hasOwnProperty.call(focusLinks, `${request.windowId}:${pin.bookmarkId}`), bookmarkId: pin.bookmarkId, name: bookmark.title, tabIds: live?.tabIds || [], splitViewId: live?.splitViewId ?? null, releaseAllowed: Boolean(live) && !blockedRelease.has(pin.bookmarkId), entries: live ? observation.tabs.filter(t => live.tabIds.includes(t.id)).sort((a,b) => a.index - b.index).map(tabEntry) : [] });
+                 if (!live) {
+-                    const indicator = linkedSplitIndicatorFromSnapshot({
++                    const args = {
+                         request:{...request,bookmarkId:pin.bookmarkId}, target:{pin,recipe,bookmark,space},
+                         links:focusLinks, witnesses:observation.session,
+                         exactPair: entries => exactPairFromObservation(store,space,entries,observation.bindings,observation.tabs),
+                         isTransient: tabId => store.transientWindows?.isTransientTab?.(tabId)
+-                    });
+-                    if (indicator) linkedSplitIndicators.push(indicator);
++                    };
++                    const indicator = linkedSplitIndicatorFromSnapshot(args);
++                    if (indicator) {
++                        linkedSplitIndicators.push(indicator);
++                        const presentation = splitPresentationFromSnapshot(store,{...args,indicator});
++                        if (presentation) presentationGroups.push(presentation);
++                    }
+                 }
+             }
+             await context(store, request);
+             const active = observation.tabs.filter(tab => tab.active === true);
+-            return { pins, ...(linkedSplitIndicators.length ? {
++            return { pins, ...(presentationGroups.length ? {
++                presentationGroups:presentationGroups.filter(marker => splitPresentationStillCurrent(store,marker))
++            } : {}), ...(linkedSplitIndicators.length ? {
+                 linkedSplitIndicators, activePaneId:active.length === 1 ? active[0].id : null
+             } : {}) };
+         }
+diff --git a/styles.css b/styles.css
+index 8885246bac4e60cee9cb43d91433b1316fd3c6b8..10327044afd31be6f7088c8d450222d74783e5b2 100644
+--- a/styles.css
++++ b/styles.css
+@@ -2566,3 +2566,7 @@ select:focus-visible,
+     outline: 2px solid currentColor;
+     outline-offset: -2px;
+ }
++
++/* Temporary saved-split presentation: original logical Today rows remain in DOM. */
++[data-split-presentation-hidden] { display: none !important; }
++[data-split-presentation-host] { display: flex; gap: .4rem; align-items: center; }
+diff --git a/tests/unit/split-pin-attach-ui.test.js b/tests/unit/split-pin-attach-ui.test.js
+index 60c8091cb19a57e2124328709cdf250ccbadf19e..0e855c9fd7b3f5fc411cc2cc62c6ac29c7142873 100644
+--- a/tests/unit/split-pin-attach-ui.test.js
++++ b/tests/unit/split-pin-attach-ui.test.js
+@@ -60,3 +60,38 @@ test('stale visibility/Space generation cannot show a late ordinary review or su
+  generation++;await o.open();assert.equal(f.document.querySelector('dialog'),null);
+  const live=ordinary(f,1,()=>generation===6);await live.open();generation+=2;f.button('Focus existing').click();await settle();assert.equal(f.calls.length,0);assert.match(f.document.querySelector('[role=status]').textContent,/changed/);
+ });
++
++const presentationPair = (f, candidates) => {
++ const route={...f.context,bookmarkId:'pin'};
++ const result={openReview:true,openNewToken:'new',candidates:candidates.map(([candidateToken,presentationToken],i)=>({
++  candidateToken,presentationToken,entries:[{tabId:11+i*2,url:'https://same.test',index:i*2,title:'Same'},{tabId:12+i*2,url:'https://same.test',index:i*2+1,title:'Same'}]
++ }))};
++ return r=>f.ui.open('pin',{route,result,current:()=>true,done:r||(()=>{})});
++};
++test('presentation is a distinct deliberate choice for the exact selected pair, not Focus existing',async()=>{
++ const f=fixture(),open=presentationPair(f,[['f1','s1'],['f2','s2']]);await open();
++ const show=f.button('Show this pair under the pin'),focus=f.button('Focus existing');
++ assert.equal(show.disabled,true);assert.equal(focus.disabled,true);assert.equal(f.button('Cancel').autofocus,true);
++ const radios=[...f.document.querySelectorAll('input')];assert.ok(radios.every(r=>!r.checked));
++ radios[1].dispatchEvent(new f.window.Event('change'));assert.equal(show.disabled,false);
++ assert.match(f.document.getElementById(show.getAttribute('aria-describedby')).textContent,/may reset when the browser goes idle/);
++ show.click();focus.click();show.click();await settle();
++ assert.deepEqual(f.calls,[{type:'splitPinAction',action:'showUnderPin',...f.context,bookmarkId:'pin',candidateToken:'s2'}]);
++ await open();f.document.querySelector('input').dispatchEvent(new f.window.Event('change'));f.button('Focus existing').click();await settle();
++ assert.equal(f.calls[1].action,'focusExisting');assert.equal(f.calls[1].candidateToken,'f1');
++});
++test('presentation is absent from ordinary review without a separate unambiguous capability',async()=>{
++ for(const wrong of [[['f1',null]],[['f1','f1']],[['f1','new']],[['f1','s1'],['f2','s1']],[['f1','f2'],['f2',null]]]){
++  const f=fixture();await presentationPair(f,wrong)();assert.equal(f.button('Show this pair under the pin'),undefined);
++  f.button('Cancel').click();assert.deepEqual(f.calls,[]);
++ }
++});
++test('only some pairs may qualify; failed presentation cannot be retried, focused or reopened from old review',async()=>{
++ const f=fixture(async()=>({success:false,error:'Pair changed'}));await presentationPair(f,[['f1',null],['f2','s2']])();
++ const show=f.button('Show this pair under the pin'),radios=[...f.document.querySelectorAll('input')];
++ radios[0].dispatchEvent(new f.window.Event('change'));assert.equal(show.disabled,true);
++ radios[1].dispatchEvent(new f.window.Event('change'));assert.equal(show.disabled,false);
++ show.click();await settle();assert.match(f.document.querySelector('[role=status]').textContent,/Pair changed/);
++ show.click();f.button('Focus existing').click();f.button('Open new').click();await settle();
++ assert.deepEqual(f.calls.map(r=>r.action),['showUnderPin']);
++});
+diff --git a/tests/unit/split-pin-focus-link.test.js b/tests/unit/split-pin-focus-link.test.js
+index 50cafaa5dd7c55adcea183b642c8c86a83ecea31..d652a9b58f467e86515a7110b78db7b016af9695 100644
+--- a/tests/unit/split-pin-focus-link.test.js
++++ b/tests/unit/split-pin-focus-link.test.js
+@@ -536,3 +536,73 @@ test('newer same-route review invalidates older exact token, including its Open
+  await assert.rejects(f.action('openNew',{candidateToken:old.openNewToken}));noCreates(f);
+  assert.deepEqual((await f.action('focusExisting',{candidateToken:fresh.candidates[0].candidateToken})).tabIds,[101,102]);
+ });
++
++test('explicit Show records only an exact display consent and advisory link, not live pin authority', async () => {
++    const f = await coldReview(2), before = structuredClone(f.tabs), layout = structuredClone(f.store.spaces), durable = structuredClone(f.data);
++    const review = await f.action('activate'), c = review.candidates[0];
++    assert.equal(typeof c.presentationToken, 'string'); assert.notEqual(c.candidateToken, c.presentationToken);
++    assert.notEqual(review.openNewToken, c.presentationToken);
++    assert.equal((await f.action('list')).presentationGroups, undefined);
++    await assert.rejects(f.action('showUnderPin', { candidateToken: c.candidateToken }));
++    await assert.rejects(f.action('focusExisting', { candidateToken: c.presentationToken }));
++    const result = await f.action('showUnderPin', { candidateToken: c.presentationToken });
++    assert.deepEqual(result, { linked:true, focusOnly:true, presentationAccepted:true });
++    const list = await f.action('list'), group = list.presentationGroups[0];
++    assert.deepEqual(group, { windowId:20, spaceId:'s', bookmarkFolderId:'root', bookmarkId:f.bookmarkId,
++        presentationToken:c.presentationToken, paneIds:[101,102], paneUrls:[before[0].url,before[1].url] });
++    assert.deepEqual(list.pins[0].tabIds, []); assert.deepEqual(list.pins[0].entries, []);
++    assert.equal(list.pins[0].releaseAllowed, false); assert.equal(list.activePaneId, 103);
++    assert.equal(f.session[SPLIT_PIN_SESSION_KEY], undefined);
++    assert.deepEqual(f.tabs, before); assert.deepEqual(f.store.spaces, layout); assert.deepEqual(f.data, durable);
++    for (const [action, token] of [['showUnderPin',c.presentationToken],['focusExisting',c.candidateToken],['openNew',review.openNewToken]]) {
++        await assert.rejects(f.action(action,{candidateToken:token}));
++    }
++    for (const action of ['close','release']) await assert.rejects(f.action(action));
++    assert.deepEqual(f.tabs,before); noCreates(f);
++    await assert.rejects(f.action('showInToday',{candidateToken:c.candidateToken}));
++    await assert.rejects(f.action('showInToday',{candidateToken:c.presentationToken,windowId:30}));
++    assert.deepEqual(await f.action('showInToday',{candidateToken:c.presentationToken}),{presentationCleared:true});
++    assert.equal((await f.action('list')).presentationGroups,undefined);
++    assert.equal(f.session[SPLIT_PIN_FOCUS_LINKS_KEY]['20:'+f.bookmarkId].phase,'linked');
++    await assert.rejects(f.action('showInToday',{candidateToken:c.presentationToken}));
++    assert.equal((await f.action('activate')).focusOnly,true);
++    assert.deepEqual(f.effects.filter(e=>e[0]==='update').map(e=>e[1]),[101]); noCreates(f);
++});
++
++test('Show under pin with identical URLs selects the explicitly chosen distinct native pair', async () => {
++    const f = await coldReview();
++    f.tabs.push(...f.tabs.slice(0,2).map(t=>({...t,id:t.id+10,index:t.index+3,splitViewId:71,active:false})));
++    f.store.spaces[0].temporaryTabs.push(111,112);
++    const r=await f.action('activate');
++    await f.action('showUnderPin',{candidateToken:r.candidates[1].presentationToken});
++    assert.deepEqual((await f.action('list')).presentationGroups[0].paneIds,[111,112]);
++    assert.deepEqual(f.store.spaces[0].temporaryTabs,[101,102,103,111,112]);noCreates(f);
++    assert.equal(f.effects.filter(e=>e[0]==='update').length,0);
++});
++
++for (const mode of ['worker reset','discarded pane','same document replaced','navigated','split dissolved','native overlap','space switched']) {
++    test('temporary Show projection fails visible after ' + mode, async () => {
++        const f = await coldReview(), r = await f.action('activate');
++        await f.action('showUnderPin',{candidateToken:r.candidates[0].presentationToken});
++        if (mode==='worker reset') f.store={...f.store};
++        if (mode==='discarded pane') f.tabs[0].discarded=true;
++        if (mode==='same document replaced') for (const listener of chrome.tabs.onReplaced.callbacks) listener(101,101);
++        if (mode==='navigated') f.tabs[0].url='https://unrelated.test';
++        if (mode==='split dissolved') f.tabs[1].splitViewId=-1;
++        if (mode==='native overlap') f.session[SPLIT_PIN_SESSION_KEY]={'20:unrelated':{windowId:20,bookmarkId:'unrelated',tabIds:[101,104],splitViewId:70}};
++        if (mode==='space switched') f.store.active[20]='other';
++        const received = await f.action('list').catch(()=>({}));
++        assert.equal(received.presentationGroups,undefined);
++        assert.deepEqual(f.store.spaces[0].temporaryTabs,[101,102,103]);noCreates(f);
++    });
++}
++test('Show rejects a lifecycle change during link readback; siblings cannot retry it', async () => {
++    const f = await coldReview(), r = await f.action('activate');
++    f.hooks.afterSessionSet = v => {
++        if (v[SPLIT_PIN_FOCUS_LINKS_KEY]?.['20:'+f.bookmarkId]?.phase !== 'linked') return;
++        for(const listener of chrome.tabs.onUpdated.callbacks) listener(101,{ status:'loading' });
++    };
++    await assert.rejects(f.action('showUnderPin',{candidateToken:r.candidates[0].presentationToken}));
++    assert.equal((await f.action('list')).presentationGroups,undefined);
++    await assert.rejects(f.action('openNew',{candidateToken:r.openNewToken})); noCreates(f);
++});
+diff --git a/tests/unit/split-pin-presentation-ui.test.js b/tests/unit/split-pin-presentation-ui.test.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..253c83edb087a6d10d4f408ba60b39398b1da4c7
+--- /dev/null
++++ b/tests/unit/split-pin-presentation-ui.test.js
+@@ -0,0 +1,92 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { parseHTML } from 'linkedom';
++import { createSplitPinPresentationUI } from '../../split-pin-presentation-ui.js';
++
++const proof = () => ({ windowId: 10, spaceId: 's', bookmarkFolderId: 'root', bookmarkId: 'pin', paneIds: [11, 12],
++    paneUrls: ['https://same.test', 'https://same.test'], presentationToken: 'verified' });
++const localRow = id => `<div class="tab" role="treeitem" tabindex="0" data-tab-id="${id}" data-url="https://same.test"></div>`;
++function setup() {
++    const {document,window} = parseHTML(`<html><body><main><div class="space active" data-space-id="s">
++      <div class="pinned-tabs"><div data-tab-type="pinned"><div class="folder-content">
++        <div class="tab split-pin bookmark-only" data-bookmark-id="pin" data-split-live="false">Saved</div>
++      </div></div></div>
++      <div data-tab-type="temporary">${localRow(11)}${localRow(13)}${localRow(12)}</div>
++    </div><div class="space" data-space-id="other"><div data-tab-type="temporary">${localRow(11)}</div></div></main></body></html>`);
++    const root=document.querySelector('main'),pin=root.querySelector('.split-pin'),
++        pane = id=>root.querySelector(`.active [data-tab-id="${id}"]`),scope={windowId:10,spaceId:'s',bookmarkFolderId:'root'},calls=[];
++    let blocked=false;
++    const ui=createSplitPinPresentationUI({document,root,getScope:()=>scope,isBusy:()=>blocked,onReveal:request=>calls.push(request)});
++    const hidden=()=>[...root.querySelectorAll('[data-split-presentation-hidden]')].map(el=>Number(el.dataset.tabId));
++    return {document,window,root,pin,pane,scope,ui,calls,hidden,blocked:()=>{blocked=true;}};
++}
++test('exact identity-only fold is reversible; neither membership nor legitimate authorities are rewritten',()=>{
++    const f=setup(), normal=f.root.innerHTML, before=[f.pane(11),f.pane(13),f.pane(12)], p=proof();
++    assert.equal(f.ui.render([p]),true);assert.deepEqual(f.hidden(),[11,12]);
++    assert.deepEqual([f.pane(11),f.pane(13),f.pane(12)],before);
++    assert.equal(f.pin.dataset.splitLive,'false');assert.equal(f.pin.classList.contains('active'),false);
++    assert.equal(f.pin.hasAttribute('data-tab-id'),false);assert.equal(f.pin.hasAttribute('aria-current'),false);
++    for(const id of [11,12]){
++        const el=f.pane(id);assert(el.hasAttribute('data-split-presentation-hidden'));
++        assert.equal(el.hidden,false);assert.equal(el.hasAttribute('inert'),false);assert.equal(el.hasAttribute('aria-hidden'),false);
++        assert.equal(el.getAttribute('tabindex'),'0');
++    }
++    assert.equal(f.root.querySelector('[data-space-id="other"] [data-tab-id]').hidden,false);
++    let activation=0;f.pin.addEventListener('click',()=>activation++);
++    f.pin.querySelector('button').dispatchEvent(new f.window.Event('click',{bubbles:true}));
++    assert.equal(f.root.innerHTML,normal);
++    assert.equal(activation,0);assert.deepEqual(f.calls,[{windowId:10,spaceId:'s',bookmarkFolderId:'root',bookmarkId:'pin',presentationToken:'verified'}]);
++    assert.equal(f.ui.render([p]),false);assert.equal(f.ui.render([{...p,presentationToken:'new-explicit-consent'}]),true);
++    f.ui.clear();assert.equal(f.root.innerHTML,normal);
++});
++
++test('fail closed on absent/ambiguous/unsafe data or markup',async t=>{
++    for(const [name, arrange] of [
++        ['no receipt',(f,p)=>[]],['multiple receipts',(f,p)=>[p,p]],['ordinary malformed',(f,p)=>[{}]],['same pane twice',(f,p)=>[{...p,paneIds:[11,11]}]],
++        ['same URL decoy ID is not implied',(f,p)=>[{...p,paneIds:[11,99]}]],['route changes',(f,p)=>{f.scope.windowId=12;return [p];}],
++        ['unknown space',(f,p)=>[{...p,spaceId:'other'}]],['saved section collapsed',(f,p)=>{f.pin.closest('.pinned-tabs').classList.add('collapsed');return [p];}],
++        ['ancestor folder collapsed',(f,p)=>{f.pin.closest('.folder-content').classList.add('collapsed');return [p];}],
++        ['exact pin appears twice',(f,p)=>{f.pin.after(f.pin.cloneNode(true));return [p];}],
++        ['duplicate today ID',(f,p)=>{f.pane(11).after(f.pane(11).cloneNode(true));return [p];}],
++        ['true live pin',(f,p)=>{f.pin.dataset.splitLive='true';return [p];}],
++        ['ordinary pin not a split marker',(f,p)=>{f.pin.classList.remove('split-pin');return [p];}],
++        ['wrong current URL',(f,p)=>{f.pane(12).dataset.url='https://navigated.test';return [p];}],
++        ['hidden affected row',(f,p)=>{f.pane(11).hidden=true;return [p];}],
++        ['selected affected row',(f,p)=>{f.pane(11).setAttribute('aria-selected','true');return [p];}],
++        ['active focus',(f,p)=>{Object.defineProperty(f.document,'activeElement',{value:f.pane(12)});return [p];}],
++        ['dragging affected row',(f,p)=>{f.pane(11).classList.add('dragging');return [p];}],
++        ['editor or busy renderer',(f,p)=>{f.blocked();return [p];}],
++    ]) await t.test(name,()=>{
++        const f=setup(), args=arrange(f,proof());assert.equal(f.ui.render(args),false);assert.deepEqual(f.hidden(),[]);
++        assert.equal(f.root.querySelector('[data-split-presentation-host]'),null);assert.deepEqual(f.calls,[]);
++    });
++});
++
++test('invalidate synchronously from the owner; observational failures restore both before next paint',async t=>{
++    for(const [name, mutate] of [
++        ['window/route teardown',f=>{f.scope.windowId++;f.ui.clear();}],
++        ['failed fresh read',f=>f.ui.render(null)],
++        ['collapse ancestor',f=>f.pin.closest('.folder-content').classList.add('collapsed')],
++        ['pin unmounted',f=>f.pin.remove()],
++        ['pin duplicate',f=>f.pin.after(f.pin.cloneNode(false))],
++        ['new active Space',f=>f.pin.closest('.space').classList.remove('active')],
++        ['pane navigates',f=>{f.pane(12).dataset.url='https://navigated.test';}],
++        ['pane replaced',f=>f.pane(12).replaceWith(f.pane(13).cloneNode(true))],
++        ['hidden managed control',f=>{f.pin.querySelector('[data-split-presentation-host]').hidden=true;}],
++        ['root removed',f=>f.root.remove()],
++    ])await t.test(name,async()=>{
++        const f=setup();assert.equal(f.ui.render([proof()]),true);
++        const originals=[f.pane(11),f.pane(12)];mutate(f);await Promise.resolve();
++        assert.ok(originals.every(el=>!el.hidden&&!el.hasAttribute('inert')&&!el.hasAttribute('aria-hidden')));
++        assert.deepEqual(f.hidden(),[]);assert.deepEqual(f.calls,[]);
++    });
++});
++
++test('presentation never clears externally owned hide/accessibility state', async () => {
++    const f=setup(), pane=f.pane(11);
++    assert.equal(f.ui.render([proof()]),true);
++    pane.hidden=true;pane.setAttribute('aria-hidden','true');
++    await Promise.resolve();
++    assert.deepEqual(f.hidden(),[]);
++    assert.equal(pane.hidden,true);assert.equal(pane.getAttribute('aria-hidden'),'true');
++});

@@ -1,0 +1,566 @@
+diff --git a/docs/split-pin-presentation-prototype.md b/docs/split-pin-presentation-prototype.md
+index 777e73d..8327f3b 100644
+--- a/docs/split-pin-presentation-prototype.md
++++ b/docs/split-pin-presentation-prototype.md
+@@ -1,14 +1,14 @@
+ # Split Pin: explicit, temporary presentation demonstrator
+ 
+-Local prototype stacked on the exact #96 head. The guard in #96 is independent. Do not publish this demonstrator as a finished feature. It deliberately fails visible after a worker reset and does not promise an opt-in that lasts through browser idling.
++Local prototype stacked on the exact #96 head. The guard in #96 is independent. Do not publish this demonstrator as a finished feature. It keeps explicit consent across a normally suspended extension worker, but fails visible if the current browser-session proof cannot be verified.
+ 
+ - **Focus existing** is the same advisory action as before. The extra **Show this pair under the pin** button only appears for an explicitly selectable, settled HTTP(S) native pair matching the saved recipe. It uses a different capability; consuming one chooser option consumes its siblings. Showing itself does not focus, activate, close, open, move, restore or bind a native tab. It saves the same advisory focus link as a deliberate Attach; the ordinary pin click may subsequently focus the linked pair as before. **Open new** is still separate; the chooser has no implicit selection when several pairs qualify, and Cancel remains the default.
+-- **Display-only proof:** after exact rechecks and advisory-link readback, a separate worker-memory record ties one visual grouping per window to an exact route, pin, pair and unique link token. It has no durable copy. List projects it separately from normal pin records and only with a fresh, validated focus-link indicator and exact settled native pair. It never enters strong witness storage, live pin metadata, close/release/drag helpers or Today ownership.
++- **Display-only proof:** after exact rechecks and advisory-link readback, a separate storage.session receipt ties one visual grouping per window to an exact route, pin, ordered pane IDs and unique advisory link token. Pending receipts do not project; no local/sync copy is written. List projects it separately from normal pin records and only with a fresh, validated focus-link indicator and exact settled native pair. It never enters strong witness storage, live pin metadata, close/release/drag helpers or Today ownership.
+ - **Rendering:** both original actionable Today nodes and their order remain in DOM and in the SpaceStore model. A dedicated attribute hides them from focus, hit-testing, and the accessibility tree only if the matching ordinary split pin is visible, with no focus/selection/drag conflict. A separate “Show both tabs in Today” action locally reveals the exact rows immediately and revokes presentation (not the link). Drag admission, invalid list/render, changed route/pin/pair, visibility or collapsed destination reveal the tabs. Native-style active coloring still comes only from the existing advisory indicator. Clearing or losing the presentation can leave the advisory focus link active; to explicitly regroup in this version, remove the advisory link and choose Show again from the ordinary pin chooser.
+ - There is no auto-adoption, migration, opener permission, native split identity, or evidence of a persistent match from equal URLs. Native IDs remain session scoped. No device, browser source, or separate PR is part of the change.
+ 
+ ## Before moving past the demonstrator
+ 
+-1. **Worker lifetime**: ordinary Chrome routinely suspends extension workers. This implementation deliberately has no rehydration. A product-ready follow-up must design session-only consent persistence tied to the immutable confirmed advisory receipt, with replay-safe and initialization-time lifecycle invalidation across worker suspension. Do not persist to local/sync or treat active title/URLs/native IDs as cross-restart provenance. A failed commit/readback or uncertain replay must stay visible in Today.
++1. **Worker lifetime**: ordinary Chrome routinely suspends extension workers. This prototype rehydrates only a committed session receipt paired with the exact same, freshly verified advisory link. The background registers independent invalidation listeners synchronously on every worker start. Each event fences current/future list work before queued revocation, including same-ID changes that would look unchanged after a regroup. Pending/invalid receipts, mismatched tokens, malformed proof, or observed read/write uncertainty never project. Chrome clears session storage when the extension reloads/updates or the browser restarts. Do not promote this to durable browser provenance. Storage and native tab events are not one transaction; no claim covers an abrupt process kill precisely during a delivered invalidation that storage never recorded, or native changes not reported by the browser.
+ 2. **Hosted native gate**: launch the genuine paired Chrome side panel on a disposable profile. Use the two same-URL split pairs plus unrelated decoy; choose the second exact pair by trusted input. Collect real tab/Space snapshots, window context, and accessibility tree before/after. Show/Reveal must keep identical page document witnesses, exact counts/order/ownership, and zero tab/update/create/close/move. Focus remains active-only; ordinary click after Show can focus the same advisory pair. Introduce loading/Discard, native activation, route switch, collapse, tab move/split replacement and worker suspend/restart. Verify drag/release/Close Clean actions stay safely separate even if reveal/readback fails; check baseline and no-native capability cases. Measure observer cost with a large Sidebar. Report Windows Helium separately after actual device tests, never infer it from Linux fixtures.
+ 3. **Communication:** if this demonstrates enough value, explicitly tell the user that `Show under pin` is a reversible sidebar view, not recovery of ownership or automatic grouping on browser start. Do not ship experimental UI copy as a persistence guarantee.
+diff --git a/sidebar-display-read.js b/sidebar-display-read.js
+index af10a42..70694b8 100644
+--- a/sidebar-display-read.js
++++ b/sidebar-display-read.js
+@@ -17,7 +17,7 @@ export function observeDisplayChanges(api = chrome) {
+     api.storage?.onChanged?.addListener((changes, area) => {
+         if (area === 'sync' || Object.keys(changes).some(key =>
+             ['spaces', 'activeSpaces', 'spaceSession', 'favoriteSession', 'persistentFavorites', 'todayOrderRepresentation',
+-                'pinnedTabStatesById', 'tabNameOverridesById', 'splitPinFocusLinksV1', 'splitPinInstancesV1',
++                'pinnedTabStatesById', 'tabNameOverridesById', 'splitPinFocusLinksV1', 'splitPinInstancesV1', 'splitPinPresentationV1',
+                 'splitPinsV1', 'savedSplitRecipesV1'].includes(key) || key.startsWith('folderCollapsed:'))) changed();
+     });
+     // Installed before initialization so a native event during the first render
+diff --git a/sidebar.js b/sidebar.js
+index 18c8b38..19524a8 100644
+--- a/sidebar.js
++++ b/sidebar.js
+@@ -512,7 +512,7 @@ async function initializeNormalSidebar() {
+ 
+     // Listen for storage changes to re-apply colors when they're updated
+     chrome.storage.onChanged.addListener((changes, areaName) => {
+-        if (areaName === 'local' && (changes.splitPinsV1 || changes.savedSplitRecipesV1) || areaName === 'session' && (changes.splitPinInstancesV1 || changes.splitPinFocusLinksV1)) refreshCoordinator.invalidateBookmarks();
++        if (areaName === 'local' && (changes.splitPinsV1 || changes.savedSplitRecipesV1) || areaName === 'session' && (changes.splitPinInstancesV1 || changes.splitPinFocusLinksV1 || changes.splitPinPresentationV1)) refreshCoordinator.invalidateBookmarks();
+         if ((areaName === 'local' && (changes.persistentFavorites || changes[FAVORITE_ICON_CACHE_KEY])) || (areaName === 'session' && changes.favoriteSession)) {
+             if (currentWindow) updatePinnedFavicons();
+         }
+@@ -2403,7 +2403,7 @@ chrome.tabs?.onUpdated?.addListener((tabId, change) => {
+ });
+ for (const event of ['onChanged','onMoved','onRemoved']) chrome.bookmarks?.[event]?.addListener(invalidateActiveLinkedSplitIndicator);
+ chrome.storage?.onChanged?.addListener((changes, area) => {
+-    if (area === 'session' && ['activeSpaces','splitPinFocusLinksV1','splitPinInstancesV1'].some(key => key in changes) ||
++    if (area === 'session' && ['activeSpaces','splitPinFocusLinksV1','splitPinInstancesV1','splitPinPresentationV1'].some(key => key in changes) ||
+         area === 'local' && ['splitPinsV1','savedSplitRecipesV1','pinnedTabStatesById'].some(key => key in changes) ||
+         area === 'local' && 'spaces' in changes && !sameSplitDisplayMembership(changes.spaces)) {
+         invalidateActiveLinkedSplitIndicator();
+diff --git a/split-pin-attach-ui.js b/split-pin-attach-ui.js
+index 9081249..c42c04c 100644
+--- a/split-pin-attach-ui.js
++++ b/split-pin-attach-ui.js
+@@ -28,7 +28,7 @@ export function createSplitPinAttachUI({document,sendRequest,context,refresh,sho
+             if (present) {
+                 present.type = 'button'; present.textContent = 'Show this pair under the pin'; present.disabled = true;
+                 const note = document.createElement('p'); note.id = 'splitPinPresentationHelp';
+-                note.textContent = 'Show the two tabs once in Pinned instead of twice in Today, while verified in this session. It may reset when the browser goes idle. No tabs will close or move.';
++                note.textContent = 'Show the two tabs once in Pinned instead of twice in Today, while verified in this session. It resets when the browser or extension restarts, or when the pair changes. No tabs will close or move.';
+                 present.setAttribute('aria-describedby', note.id); dialog.append(note);
+             }
+             if (review && result.unavailable) {
+diff --git a/split-pin-focus-links.js b/split-pin-focus-links.js
+index 8d24f4b..d3ed9de 100644
+--- a/split-pin-focus-links.js
++++ b/split-pin-focus-links.js
+@@ -1,7 +1,7 @@
+ import { watchFocusConfirmation } from './split-focus-confirmation.js';
+-import { sameSplitDisplayMembership } from './split-active-indicator.js';
++import { registerSplitPresentationObserver } from './split-pin-presentation-session.js';
+ // Advisory session links only. Never considered strong witness, close, release
+-// or recovery authority. Presentation separately requires in-memory consent. storage.session survives worker suspension, not cold restart.
++// or recovery authority. Presentation separately requires session-only display consent.
+ export const SPLIT_PIN_FOCUS_LINKS_KEY = 'splitPinFocusLinksV1';
+ const managers = new WeakMap();
+ const clone = value => structuredClone(value);
+@@ -24,7 +24,7 @@ const entry = t => ({ tabId: t.id, url: t.url, index: t.index, groupId: t.groupI
+ export const focusTarget = t => ({ pin: clone(t.pin), recipe: clone(t.recipe), bookmark: Object.fromEntries(['id','parentId','title','url'].map(k => [k,t.bookmark[k]])), space: { id: t.space.id, bookmarkFolderId: t.space.bookmarkFolderId } });
+ function manager(store) {
+     if (managers.has(store)) return managers.get(store);
+-    const m = { revision: 0, focusRevision: 0, loadingRevision: 0, choices: new Map(), presentations: new Map() };
++    const m = { revision: 0, focusRevision: 0, loadingRevision: 0, choices: new Map() };
+     const invalidate = () => { m.revision++; m.choices.clear(); };
+     for (const [api, names] of [[chrome.tabs,['onUpdated','onRemoved','onReplaced','onAttached','onDetached','onMoved']], [chrome.bookmarks,['onChanged','onMoved','onRemoved']]]) {
+         for (const name of names) {
+@@ -38,26 +38,11 @@ function manager(store) {
+                     keys.every(k => k === 'status' ? ['loading', 'complete'].includes(change[k]) : typeof change[k] === 'string');
+                 if (!knownUpdate) m.focusRevision++;
+                 else if (own(change, 'status')) m.loadingRevision++;
+-                // Separate, fail-visible lifecycle. No presentation can
+-                // survive suspension of this worker or changed native proof.
+-                if (!knownUpdate) m.presentations.clear();
+-                else if (own(change, 'status')) for (const [windowId, marker] of m.presentations) {
+-                    if (marker.paneIds.includes(tabId)) m.presentations.delete(windowId);
+-                }
+                 // Only documented cosmetic strings are immaterial to focus. Status
+                 // events retain uncertainty, including a loading→complete ABA cycle.
+             });
+         }
+     }
+-    chrome.tabs.onCreated?.addListener(() => m.presentations.clear());
+-    chrome.storage?.onChanged?.addListener((changes, area) => {
+-        if (area === 'session' && changes.activeSpaces) for (const [windowId] of m.presentations) {
+-            if (changes.activeSpaces.oldValue?.[windowId] !== changes.activeSpaces.newValue?.[windowId]) m.presentations.delete(windowId);
+-        }
+-        if (area === 'session' && changes.splitPinInstancesV1 ||
+-            area === 'local' && (['splitPinsV1', 'savedSplitRecipesV1', 'pinnedTabStatesById'].some(k => k in changes) ||
+-                changes.spaces && !sameSplitDisplayMembership(changes.spaces))) m.presentations.clear();
+-    });
+     managers.set(store, m); return m;
+ }
+ async function read() {
+@@ -189,19 +174,15 @@ const exactPresentation = (pair, recipe, windowId) => {
+     const urls = recipe.pages.map(page => page.url), observed = pair.map(t => t.url);
+     return same(urls, observed) || same(urls, [...observed].reverse());
+ };
+-export function splitPresentationStillCurrent(store, marker) {
+-    return managers.get(store)?.presentations.get(marker.windowId) === marker;
+-}
+-export function splitPresentationFromSnapshot(store, { request, links, indicator, target, exactPair }) {
+-    const marker = managers.get(store)?.presentations.get(request.windowId);
+-    if (!marker || !same(scopeOf(marker), scopeOf(request)) || !indicator || !same(marker.paneIds, indicator.paneIds)) return null;
++export function splitPresentationFromSnapshot(snapshot, { request, links, indicator, target, exactPair }) {
++    const {phase,version,...marker} = snapshot?.records[request.windowId] ?? {};
++    if (phase !== 'committed' || !snapshot.current() || !same(scopeOf(marker),scopeOf(request)) ||
++        !indicator || !same(marker.paneIds,indicator.paneIds)) return null;
+     const record = links[keyOf(request)];
+-    // Separate consume-scoped display proof, never a live-pin receipt.
+     if (record?.phase !== 'linked' || record.token !== marker.presentationToken) return null;
+     try {
+         const pair = exactPair(record.entries);
+-        return exactPresentation(pair, target.recipe, request.windowId) &&
+-            same(marker.paneUrls, pair.map(t => t.url)) ? marker : null;
++        return exactPresentation(pair,target.recipe,request.windowId) ? {...marker,paneUrls:pair.map(t=>t.url)} : null;
+     } catch { return null; }
+ }
+ 
+@@ -222,7 +203,7 @@ export async function prepareSplitPinOpen(store, request, deps, target) {
+         try { pair = await guard(store,request,proof,deps); } catch { continue; }
+         fence(m,revision);
+         candidates.push({candidateToken:issue(m,proof),entries:group.map(t=>({...entry(t),title:t.title})),
+-            ...(exactPresentation(pair,target.recipe,request.windowId) ? { presentationToken:issue(m,{...proof,kind:'showUnderPin'}) } : {}) });
++            ...(registerSplitPresentationObserver()?.begin()() && exactPresentation(pair,target.recipe,request.windowId) ? { presentationToken:issue(m,{...proof,kind:'showUnderPin'}) } : {}) });
+     }
+     if (!same(focusTarget(await deps.resolve()),base.target) || own(await read(),keyOf(request)) || await deps.live()) throw changed();
+     const snapshot = pairSnapshot(groups);
+@@ -250,11 +231,10 @@ export async function acceptSplitPinOpenNew(store, request, deps) {
+ }
+ export async function runSplitFocusAction(store, request, deps, currentIntent) {
+     const m = manager(store), key = keyOf(request);
++    const presentation = registerSplitPresentationObserver();
+     if (request.action === 'showInToday') {
+-        const marker = m.presentations.get(request.windowId);
+-        if (!marker || !same(scopeOf(marker),scopeOf(request)) || marker.presentationToken !== request.candidateToken) throw changed();
+-        // Makes panes visible; changes neither native state nor the focus link.
+-        m.presentations.delete(request.windowId);
++        if (!presentation) throw changed();
++        await presentation.reveal(request);
+         return { presentationCleared:true };
+     }
+     if (request.action === 'attachCandidates') {
+@@ -282,9 +262,10 @@ export async function runSplitFocusAction(store, request, deps, currentIntent) {
+         fence(m,revision); m.choices.delete(request.candidateToken); delete links[key];
+         await chrome.storage.session.set({[SPLIT_PIN_FOCUS_LINKS_KEY]:links});
+         if (own(await read(),key)) throw new Error('Link removal was not confirmed. Keep the panes and review again before opening fresh.');
+-        if (m.presentations.get(request.windowId)?.bookmarkId === request.bookmarkId) m.presentations.delete(request.windowId);
+         return { unlinked:true };
+     }
++    const displayStillCurrent = kind === 'showUnderPin' ? presentation?.begin() : null;
++    if (kind === 'showUnderPin' && !displayStillCurrent?.()) throw changed();
+     if (['focusExisting','showUnderPin'].includes(kind)) {
+         consumeReview(m,proof);
+         const pair = await deps.exactPair({...request,entries:proof.entries});
+@@ -305,10 +286,12 @@ export async function runSplitFocusAction(store, request, deps, currentIntent) {
+         const verified = await guard(store,request,proof,deps,linked); fence(m,revision);
+         if (kind === 'showUnderPin') {
+             if (!exactPresentation(verified,proof.target.recipe,request.windowId)) throw changed();
+-            // Never persisted or used by focus/link authority. A terminated
+-            // worker or fresh browser can only reveal Today, not guess consent.
+-            m.presentations.set(request.windowId, Object.freeze({ ...scopeOf(request), presentationToken:linked.token,
+-                paneIds:Object.freeze(verified.map(t => t.id)), paneUrls:Object.freeze(verified.map(t => t.url)) }));
++            await presentation.consent({ ...scopeOf(request), presentationToken:linked.token,
++                paneIds:verified.map(t=>t.id) },displayStillCurrent,async()=>{
++                const pair=await guard(store,request,proof,deps,linked,false,displayStillCurrent);
++                fence(m,revision);
++                if (!exactPresentation(pair,proof.target.recipe,request.windowId)) throw changed();
++            });
+             return { linked:true,focusOnly:true,presentationAccepted:true };
+         }
+         if (kind !== 'focusExisting') return { linked:true,focusOnly:true };
+diff --git a/split-pin-presentation-session.js b/split-pin-presentation-session.js
+new file mode 100644
+index 0000000..c9c5a1a
+--- /dev/null
++++ b/split-pin-presentation-session.js
+@@ -0,0 +1,157 @@
++import { sameSplitDisplayMembership } from './split-active-indicator.js';
++
++export const SPLIT_PIN_PRESENTATION_KEY = 'splitPinPresentationV1';
++const LINK_KEY = 'splitPinFocusLinksV1';
++const fields = ['version','phase','windowId','spaceId','bookmarkFolderId','bookmarkId','presentationToken','paneIds'];
++const observerByAPI = new WeakMap();
++const object = v => v && typeof v === 'object' && !Array.isArray(v);
++const id = v => typeof v === 'string' && v.length > 0 && v.length <= 256;
++const natural = v => Number.isSafeInteger(v) && v > 0;
++const scope = ['windowId','spaceId','bookmarkFolderId','bookmarkId'];
++const sameScope = (a,b) => scope.every(k=>a[k]===b[k]);
++const sameRecord = (a,b) => a && b && sameScope(a,b) &&
++    ['version','phase','presentationToken'].every(k=>a[k]===b[k]) &&
++    a.paneIds.length===b.paneIds.length && a.paneIds.every((n,i)=>n===b.paneIds[i]);
++const changed = () => new Error('The display choice could not be confirmed. Both panes remain in Today.');
++
++function valid(record,key) {
++    return object(record) && Object.keys(record).length===fields.length && Object.keys(record).every(k=>fields.includes(k)) &&
++        record.version===1 && ['pending','committed'].includes(record.phase) &&
++        natural(record.windowId) && String(record.windowId)===key &&
++        [...scope.slice(1),'presentationToken'].every(k=>id(record[k])) &&
++        Array.isArray(record.paneIds) && record.paneIds.length===2 && record.paneIds.every(natural) &&
++        record.paneIds[0]!==record.paneIds[1];
++}
++
++function makeLedger(api) {
++    const { tabs, bookmarks, storage } = api;
++    const tabEvents = ['onCreated','onRemoved','onReplaced','onAttached','onDetached','onMoved'];
++    const bookmarkEvents = ['onChanged','onMoved','onRemoved'];
++    if (!storage?.session?.get || !storage.session.set ||
++        ![storage.onChanged,tabs?.onUpdated,...tabEvents.map(k=>tabs?.[k]),...bookmarkEvents.map(k=>bookmarks?.[k])]
++            .every(e=>e?.addListener)) return null;
++    let generation=0, healthy=true, knownEmpty=false, tail=Promise.resolve();
++    const begin = () => { const captured=generation; return () => healthy && captured===generation; };
++    const queue = work => {
++        const result=tail.then(work);
++        tail=result.catch(()=>{});
++        return result;
++    };
++    const read = async () => {
++        const value=(await storage.session.get(SPLIT_PIN_PRESENTATION_KEY))[SPLIT_PIN_PRESENTATION_KEY];
++        if (value===undefined) { knownEmpty=true; return {}; }
++        if (!object(value) || Object.entries(value).some(([key, record])=>!valid(record,key))) throw changed();
++        knownEmpty=Object.keys(value).length===0;
++        return value;
++    };
++    const put = async records => {
++        await storage.session.set({[SPLIT_PIN_PRESENTATION_KEY]:records});
++        knownEmpty=Object.keys(records).length===0;
++    };
++    // Fence in the synchronous event callback; revocation itself joins an
++    // independent FIFO (never waits on SpaceStore.run).
++    function revoke(affected) {
++        generation++;
++        void queue(async()=>{
++            if (knownEmpty) return;
++            let rows;
++            try { rows=await read(); } catch {
++                await put({}); // Clear even a malformed or incomplete ledger.
++                if (Object.keys(await read()).length) throw changed();
++                return;
++            }
++            const keys=Object.keys(rows).filter(k=>!affected || affected(rows[k]));
++            if (!keys.length) return;
++            for (const key of keys) delete rows[key];
++            await put(rows);
++            const observed=await read();
++            if (keys.some(key=>observed[key]!==undefined)) throw changed();
++        }).catch(()=>{ healthy=false; });
++    }
++    for (const name of tabEvents) tabs[name].addListener(()=>revoke());
++    for (const name of [...bookmarkEvents,'onCreated','onChildrenReordered','onImportEnded']) bookmarks[name]?.addListener(()=>revoke());
++    tabs.onUpdated.addListener((tabId, change)=>{
++        const keys=object(change) ? Object.keys(change) : [];
++        if (!natural(tabId) || !keys.length || keys.some(k=>!['title','favIconUrl','status'].includes(k) ||
++            (k==='status' ? !['loading','complete','unloaded'].includes(change[k]) : typeof change[k]!=='string'))) return revoke();
++        if (keys.includes('status')) revoke(marker=>marker.paneIds.includes(tabId));
++    });
++    storage.onChanged.addListener((changes,area)=>{
++        if (area==='local' && (['splitPinsV1','savedSplitRecipesV1','pinnedTabStatesById'].some(k=>k in changes) ||
++            changes.spaces && !sameSplitDisplayMembership(changes.spaces))) return revoke();
++        if (area!=='session') return;
++        if ('splitPinInstancesV1' in changes) return revoke();
++        if (changes.activeSpaces) {
++            const {oldValue,newValue}=changes.activeSpaces;
++            revoke(marker=>oldValue?.[marker.windowId]!==newValue?.[marker.windowId]);
++        }
++        if (changes[LINK_KEY]) {
++            const {oldValue,newValue}=changes[LINK_KEY];
++            const departed=Object.entries(oldValue || {}).filter(([key,old])=>
++                old?.phase==='linked' && (newValue?.[key]?.phase!=='linked' || newValue[key].token!==old.token));
++            if (departed.length) revoke(marker=>departed.some(([key,old])=>
++                key===`${marker.windowId}:${marker.bookmarkId}` && marker.presentationToken===old.token));
++        }
++    });
++    return {
++        begin,
++        async snapshot() {
++            const current=begin();
++            const records=await queue(read).catch(()=>null);
++            return records && current() ? { records,current } : null;
++        },
++        async consent(marker, current, verify) {
++            return queue(async()=>{
++                const key=String(marker.windowId);
++                const pending={...marker,version:1,phase:'pending'}, committed={...pending,phase:'committed'};
++                if (!healthy || !current() || !valid(pending,key)) throw changed();
++                const rows=await read();
++                if (!current()) throw changed();
++                try {
++                    await put({...rows,[key]:pending});
++                    if (!sameRecord((await read())[key],pending) || !current()) throw changed();
++                    await verify();
++                    if (!current()) throw changed();
++                    await put({...rows,[key]:committed});
++                    if (!sameRecord((await read())[key],committed) || !current()) throw changed();
++                    await verify();
++                    if (!current()) throw changed();
++                } catch (error) {
++                    // Remove only our attempted receipt; never restore an
++                    // older display intent over an invalidation or failed ack.
++                    try {
++                        const observed=await read();
++                        if (sameRecord(observed[key],pending) || sameRecord(observed[key],committed)) {
++                            delete observed[key];
++                            await put(observed);
++                            if (sameRecord((await read())[key],committed)) healthy=false;
++                        }
++                    } catch { healthy=false; }
++                    throw error;
++                }
++            });
++        },
++        async reveal(request) {
++            return queue(async()=>{
++                const key=String(request.windowId), rows=await read(), record=rows[key];
++                if (record?.phase!=='committed' || !sameScope(record,request) || record.presentationToken!==request.candidateToken) throw changed();
++                generation++;
++                delete rows[key];
++                try {
++                    await put(rows);
++                    if ((await read())[key]!==undefined) throw changed();
++                } catch(error) { healthy=false; throw error; }
++            });
++        }
++    };
++}
++
++// Production calls this synchronously during background entry evaluation. The
++// on-demand call covers in-process fixtures; it is not the worker wake path.
++export function registerSplitPresentationObserver(api = chrome) {
++    if (!observerByAPI.has(api)) {
++        try { observerByAPI.set(api,makeLedger(api)); }
++        catch { observerByAPI.set(api,null); } // Optional display must not break Focus or the ordinary guard.
++    }
++    return observerByAPI.get(api);
++}
+diff --git a/split-pins.js b/split-pins.js
+index a124f7b..8c703c9 100644
+--- a/split-pins.js
++++ b/split-pins.js
+@@ -1,5 +1,6 @@
++import { registerSplitPresentationObserver } from './split-pin-presentation-session.js';
+ import { captureFocusConfirmationIntent, confirmSplitFocus, invalidateFocusConfirmation } from './split-focus-confirmation.js';
+-import { SPLIT_PIN_FOCUS_LINKS_KEY, linkedSplitIndicatorFromSnapshot, readSplitPinFocusLinks, runSplitFocusAction, focusLinkedPair, prepareSplitPinOpen, acceptSplitPinOpenNew, splitPresentationFromSnapshot, splitPresentationStillCurrent } from './split-pin-focus-links.js';
++import { SPLIT_PIN_FOCUS_LINKS_KEY, linkedSplitIndicatorFromSnapshot, readSplitPinFocusLinks, runSplitFocusAction, focusLinkedPair, prepareSplitPinOpen, acceptSplitPinOpenNew, splitPresentationFromSnapshot } from './split-pin-focus-links.js';
+ export { SPLIT_PIN_FOCUS_LINKS_KEY };
+ import { enqueueBookmarkOperation } from './bookmark-writer.js';
+ import { SAVED_SPLITS_KEY, readSavedSplitRecipes, runSavedSplitActionCore } from './saved-splits.js';
+@@ -173,6 +174,7 @@ export function runSplitPinAction(store, request) {
+         if (!exact(request, ['type', 'action', 'windowId', 'spaceId', 'bookmarkFolderId', 'bookmarkId', 'entries', 'recipe', 'candidate', 'destination', 'bookmark', 'today', 'candidateToken', 'deferFocusConfirmation']) || request.type !== 'splitPinAction' ||
+             (request.deferFocusConfirmation !== undefined && (!['activate','focusExisting'].includes(request.action) || request.deferFocusConfirmation !== true)) ||
+             !['migrate', 'list', 'pin', 'activate', 'close', 'recoveryList', 'recover', 'defer', 'release', 'attachCandidates', 'attach', 'focusExisting', 'showUnderPin', 'showInToday', 'openNew', 'unlinkFocus'].includes(request.action) || !Number.isSafeInteger(request.windowId) || request.windowId <= 0 || !id(request.spaceId) || !id(request.bookmarkFolderId)) throw stale();
++        const presentationSnapshot = request.action === 'list' ? await registerSplitPresentationObserver()?.snapshot() : null;
+         const space = await context(store, request);
+         let state = await readState();
+         let recipes = await readSavedSplitRecipes();
+@@ -335,15 +337,15 @@ export function runSplitPinAction(store, request) {
+                     const indicator = linkedSplitIndicatorFromSnapshot(args);
+                     if (indicator) {
+                         linkedSplitIndicators.push(indicator);
+-                        const presentation = splitPresentationFromSnapshot(store,{...args,indicator});
++                        const presentation = splitPresentationFromSnapshot(presentationSnapshot,{...args,indicator});
+                         if (presentation) presentationGroups.push(presentation);
+                     }
+                 }
+             }
+             await context(store, request);
+             const active = observation.tabs.filter(tab => tab.active === true);
+-            return { pins, ...(presentationGroups.length ? {
+-                presentationGroups:presentationGroups.filter(marker => splitPresentationStillCurrent(store,marker))
++            return { pins, ...(presentationGroups.length && presentationSnapshot?.current() ? {
++                presentationGroups
+             } : {}), ...(linkedSplitIndicators.length ? {
+                 linkedSplitIndicators, activePaneId:active.length === 1 ? active[0].id : null
+             } : {}) };
+@@ -440,6 +442,7 @@ export function runSplitPinAction(store, request) {
+     });
+ }
+ export function registerSplitPinMessages(store) {
++    registerSplitPresentationObserver();
+     const events = ['onCreated', 'onChanged', 'onMoved', 'onRemoved', 'onChildrenReordered', 'onImportEnded'].map(k => chrome.bookmarks?.[k]);
+     treeCacheEnabled = events.every(e => e?.addListener);
+     if (treeCacheEnabled) for (const event of events) event.addListener(() => { treeRevision++; treeCache.clear(); });
+diff --git a/tests/unit/split-pin-attach-ui.test.js b/tests/unit/split-pin-attach-ui.test.js
+index 0e855c9..ddd835f 100644
+--- a/tests/unit/split-pin-attach-ui.test.js
++++ b/tests/unit/split-pin-attach-ui.test.js
+@@ -74,7 +74,7 @@ test('presentation is a distinct deliberate choice for the exact selected pair,
+  assert.equal(show.disabled,true);assert.equal(focus.disabled,true);assert.equal(f.button('Cancel').autofocus,true);
+  const radios=[...f.document.querySelectorAll('input')];assert.ok(radios.every(r=>!r.checked));
+  radios[1].dispatchEvent(new f.window.Event('change'));assert.equal(show.disabled,false);
+- assert.match(f.document.getElementById(show.getAttribute('aria-describedby')).textContent,/may reset when the browser goes idle/);
++ assert.match(f.document.getElementById(show.getAttribute('aria-describedby')).textContent,/resets when the browser or extension restarts/);
+  show.click();focus.click();show.click();await settle();
+  assert.deepEqual(f.calls,[{type:'splitPinAction',action:'showUnderPin',...f.context,bookmarkId:'pin',candidateToken:'s2'}]);
+  await open();f.document.querySelector('input').dispatchEvent(new f.window.Event('change'));f.button('Focus existing').click();await settle();
+diff --git a/tests/unit/split-pin-focus-link.test.js b/tests/unit/split-pin-focus-link.test.js
+index d652a9b..9c8354b 100644
+--- a/tests/unit/split-pin-focus-link.test.js
++++ b/tests/unit/split-pin-focus-link.test.js
+@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
+ import { registerSplitPinMessages, runSplitPinAction, validSplitPinState, SPLIT_PINS_KEY, SPLIT_PIN_SESSION_KEY } from '../../split-pins.js';
+ import { SpaceStore } from '../../space-store.js';
+ import { SPLIT_PIN_FOCUS_LINKS_KEY, sameFocusValue } from '../../split-pin-focus-links.js';
++import { SPLIT_PIN_PRESENTATION_KEY, registerSplitPresentationObserver } from '../../split-pin-presentation-session.js';
+ import { SAVED_SPLITS_KEY } from '../../saved-splits.js';
+ import { splitPinUrl } from '../../split-pin-identity.js';
+ import { Utils } from '../../utils.js';
+@@ -42,7 +43,8 @@ function fixture() {
+     const events = () => ({ callbacks: [], addListener(fn) { this.callbacks.push(fn); }, removeListener(fn) { this.callbacks = this.callbacks.filter(f => f !== fn); } });
+     for (const key of ['onMoved', 'onRemoved', 'onChanged']) chrome.bookmarks[key] = events();
+     chrome.bookmarks.remove = async id => { await hooks.beforeRemove?.(); const at = nodes.findIndex(n => n.id === id); if (at < 0) throw new Error('Missing bookmark'); nodes.splice(at, 1); effects.push(['bookmarkRemove', id]); await hooks.afterRemove?.(); };
+-    for (const key of ['onUpdated','onRemoved','onReplaced','onAttached','onDetached','onMoved']) chrome.tabs[key] = events();
++    for (const key of ['onUpdated','onRemoved','onReplaced','onAttached','onDetached','onMoved','onCreated']) chrome.tabs[key] = events();
++    chrome.storage.onChanged = events();
+     const session = {};
+     chrome.storage.session = { async get(key) { return { [key]: hooks.reorderStorage ? reorder(copy(session[key])) : copy(session[key]) }; }, async set(value) { await hooks.beforeSessionSet?.(value); Object.assign(session, copy(value)); await hooks.afterSessionSet?.(value); } };
+     chrome.tabs.remove = async ids => { effects.push(['remove', ids]); for (const id of [].concat(ids)) { const i = tabs.findIndex(t => t.id === id); if (i >= 0) tabs.splice(i, 1); } };
+@@ -580,11 +582,11 @@ test('Show under pin with identical URLs selects the explicitly chosen distinct
+     assert.equal(f.effects.filter(e=>e[0]==='update').length,0);
+ });
+ 
+-for (const mode of ['worker reset','discarded pane','same document replaced','navigated','split dissolved','native overlap','space switched']) {
++for (const mode of ['reload/session cleared','discarded pane','same document replaced','navigated','split dissolved','native overlap','space switched']) {
+     test('temporary Show projection fails visible after ' + mode, async () => {
+         const f = await coldReview(), r = await f.action('activate');
+         await f.action('showUnderPin',{candidateToken:r.candidates[0].presentationToken});
+-        if (mode==='worker reset') f.store={...f.store};
++        if (mode==='reload/session cleared') { delete f.session[SPLIT_PIN_PRESENTATION_KEY]; f.store={...f.store}; }
+         if (mode==='discarded pane') f.tabs[0].discarded=true;
+         if (mode==='same document replaced') for (const listener of chrome.tabs.onReplaced.callbacks) listener(101,101);
+         if (mode==='navigated') f.tabs[0].url='https://unrelated.test';
+@@ -606,3 +608,108 @@ test('Show rejects a lifecycle change during link readback; siblings cannot retr
+     assert.equal((await f.action('list')).presentationGroups,undefined);
+     await assert.rejects(f.action('openNew',{candidateToken:r.openNewToken})); noCreates(f);
+ });
++
++test('valid persisted presentation rehydrates under a new worker wrapper with no mutation authority',async()=>{
++    const f=await coldReview(),r=await f.action('activate');
++    await f.action('showUnderPin',{candidateToken:r.candidates[0].presentationToken});
++    const sent=structuredClone(f.session[SPLIT_PIN_PRESENTATION_KEY]);
++    assert.equal(sent[20].phase,'committed'); assert.equal(sent[20].paneUrls,undefined);
++    globalThis.chrome={...chrome}; // new observer / worker realm, same browser-session data
++    f.store={...f.store};
++    registerSplitPresentationObserver();
++    const list=await f.action('list');
++    assert.deepEqual(list.presentationGroups[0].paneIds,[101,102]);
++    assert.equal(list.activePaneId,103);
++    assert.deepEqual(list.pins[0].tabIds,[]);assert.equal(list.pins[0].releaseAllowed,false);
++    assert.deepEqual(f.store.spaces[0].temporaryTabs,[101,102,103]);noCreates(f);
++    assert.equal(f.session[SPLIT_PIN_SESSION_KEY],undefined);
++    await assert.rejects(f.action('close'));
++});
++test('first event in a freshly booted worker tombstones exact same-ID topology ABA',async()=>{
++    const f=await coldReview(),r=await f.action('activate');
++    await f.action('showUnderPin',{candidateToken:r.candidates[0].presentationToken});
++    const before=structuredClone(f.tabs);
++    // Mimic delivery after startup, before any sidebar/manager invocation.
++    globalThis.chrome={...chrome}; f.store={...f.store};
++    chrome.tabs.onUpdated.callbacks.length=0;
++    registerSplitPinMessages(f.store);
++    for (const listener of chrome.tabs.onUpdated.callbacks) {
++        listener(102,{splitViewId:-1});
++        listener(102,{splitViewId:70});
++    }
++    assert.deepEqual((await f.action('list')).presentationGroups,undefined);
++    assert.deepEqual(f.session[SPLIT_PIN_PRESENTATION_KEY],{});
++    assert.deepEqual(f.tabs,before);
++});
++test('staged, malformed, or changed same-ID link tokens never replay presentation',async()=>{
++    for(const shape of ['pending','bad structure','other token']) {
++        const f=await coldReview(),r=await f.action('activate');
++        await f.action('showUnderPin',{candidateToken:r.candidates[0].presentationToken});
++        if(shape==='pending') f.session[SPLIT_PIN_PRESENTATION_KEY][20].phase='pending';
++        if(shape==='bad structure') f.session[SPLIT_PIN_PRESENTATION_KEY][20].paneIds=[101,101];
++        if(shape==='other token') f.session[SPLIT_PIN_FOCUS_LINKS_KEY]['20:'+f.bookmarkId].token='not-the-consented-instance';
++        globalThis.chrome={...chrome}; f.store={...f.store};
++        const list=await f.action('list');
++        assert.equal(list.presentationGroups,undefined); assert.deepEqual(list.pins[0].tabIds,[]);
++        noCreates(f);
++    }
++});
++test('mutation in committed receipt readback fails and clears staged consent; no rollback opens tabs',async()=>{
++    const f=await coldReview(),r=await f.action('activate');
++    f.hooks.afterSessionSet=value=>{
++        if (value[SPLIT_PIN_PRESENTATION_KEY]?.[20]?.phase!=='committed') return;
++        for (const cb of chrome.tabs.onUpdated.callbacks) cb(101,{ status:'loading' });
++    };
++    await assert.rejects(f.action('showUnderPin',{candidateToken:r.candidates[0].presentationToken}));
++    const list=await f.action('list');
++    assert.equal(list.presentationGroups,undefined);
++    assert.deepEqual(f.session[SPLIT_PIN_PRESENTATION_KEY],{});
++    assert.deepEqual(f.store.spaces[0].temporaryTabs,[101,102,103]); noCreates(f);
++});
++test('focus-link and active-space ABA are revoked even when the final snapshot matches',async()=>{
++    for(const mode of ['focus token replaced then restored','active Space away then back']) {
++        const f=await coldReview(),r=await f.action('activate');
++        await f.action('showUnderPin',{candidateToken:r.candidates[0].presentationToken});
++        globalThis.chrome={...chrome}; f.store={...f.store};
++        chrome.storage.onChanged.callbacks.length=0;
++        registerSplitPinMessages(f.store);
++        const original=structuredClone(f.session[SPLIT_PIN_FOCUS_LINKS_KEY]);
++        const key='20:'+f.bookmarkId;
++        const swapped={...original,[key]:{...original[key],token:'another-use-same-exact-tab-ids'}};
++        for(const cb of chrome.storage.onChanged.callbacks) {
++            if(mode.startsWith('focus')) {
++                cb({[SPLIT_PIN_FOCUS_LINKS_KEY]:{oldValue:original,newValue:swapped}},'session');
++                cb({[SPLIT_PIN_FOCUS_LINKS_KEY]:{oldValue:swapped,newValue:original}},'session');
++            } else {
++                cb({activeSpaces:{oldValue:{20:'s'},newValue:{20:'different'}}},'session');
++                cb({activeSpaces:{oldValue:{20:'different'},newValue:{20:'s'}}},'session');
++            }
++        }
++        const list=await f.action('list');
++        assert.equal(list.presentationGroups,undefined);
++        assert.deepEqual(f.session[SPLIT_PIN_PRESENTATION_KEY],{});
++        assert.deepEqual(list.pins[0].tabIds,[]);
++    }
++});
++test('failed revocation write hides the old receipt in this live worker despite unchanged final tabs',async()=>{
++    const f=await coldReview(),r=await f.action('activate');
++    await f.action('showUnderPin',{candidateToken:r.candidates[0].presentationToken});
++    f.hooks.beforeSessionSet=values=>{
++        if (values[SPLIT_PIN_PRESENTATION_KEY]) throw new Error('Session storage unavailable');
++    };
++    for(const cb of chrome.tabs.onUpdated.callbacks) cb(102,{status:'loading'});
++    assert.equal((await f.action('list')).presentationGroups,undefined);
++    assert.equal(f.session[SPLIT_PIN_PRESENTATION_KEY][20].phase,'committed'); // write really did fail
++    assert.deepEqual(f.store.spaces[0].temporaryTabs,[101,102,103]);
++});
++test('unavailable persistence lifecycle omits Show without blocking existing Focus',async()=>{
++    const f=await coldReview();
++    chrome.tabs.onCreated.addListener=()=>{throw new Error('Observer unavailable');};
++    const r=await f.action('activate');
++    assert.equal(r.openReview,true);
++    assert.equal(r.candidates[0].presentationToken,undefined);
++    const result=await f.action('focusExisting',{candidateToken:r.candidates[0].candidateToken});
++    assert.equal(result.focusOnly,true);
++    assert.equal((await f.action('list')).presentationGroups,undefined);
++    noCreates(f);
++});

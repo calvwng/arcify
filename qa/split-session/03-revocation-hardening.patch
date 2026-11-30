@@ -1,0 +1,244 @@
+diff --git a/docs/split-pin-presentation-prototype.md b/docs/split-pin-presentation-prototype.md
+index 8327f3b..2a65ba0 100644
+--- a/docs/split-pin-presentation-prototype.md
++++ b/docs/split-pin-presentation-prototype.md
+@@ -12,3 +12,10 @@ Local prototype stacked on the exact #96 head. The guard in #96 is independent.
+ 1. **Worker lifetime**: ordinary Chrome routinely suspends extension workers. This prototype rehydrates only a committed session receipt paired with the exact same, freshly verified advisory link. The background registers independent invalidation listeners synchronously on every worker start. Each event fences current/future list work before queued revocation, including same-ID changes that would look unchanged after a regroup. Pending/invalid receipts, mismatched tokens, malformed proof, or observed read/write uncertainty never project. Chrome clears session storage when the extension reloads/updates or the browser restarts. Do not promote this to durable browser provenance. Storage and native tab events are not one transaction; no claim covers an abrupt process kill precisely during a delivered invalidation that storage never recorded, or native changes not reported by the browser.
+ 2. **Hosted native gate**: launch the genuine paired Chrome side panel on a disposable profile. Use the two same-URL split pairs plus unrelated decoy; choose the second exact pair by trusted input. Collect real tab/Space snapshots, window context, and accessibility tree before/after. Show/Reveal must keep identical page document witnesses, exact counts/order/ownership, and zero tab/update/create/close/move. Focus remains active-only; ordinary click after Show can focus the same advisory pair. Introduce loading/Discard, native activation, route switch, collapse, tab move/split replacement and worker suspend/restart. Verify drag/release/Close Clean actions stay safely separate even if reveal/readback fails; check baseline and no-native capability cases. Measure observer cost with a large Sidebar. Report Windows Helium separately after actual device tests, never infer it from Linux fixtures.
+ 3. **Communication:** if this demonstrates enough value, explicitly tell the user that `Show under pin` is a reversible sidebar view, not recovery of ownership or automatic grouping on browser start. Do not ship experimental UI copy as a persistence guarantee.
++
++
++### If session storage refuses a consent deletion
++
++A rejected write may or may not have committed. After an invalidation, an explicit Reveal, or a failed Show rollback, the worker reads back the display ledger. If consent is still there, it makes at most one fresh scoped retry when another window has consent to preserve. When that is insufficient it removes **only** the session presentation key and verifies the result. This emergency path can make panes reappear in Today in other windows; it does not delete their advisory focus links, saved pins, bookmarks, tabs, or Space membership. A wrong Reveal token cannot request this cleanup.
++
++If the browser refuses both operations or the final read, the running worker fails visible and does not claim a successful Reveal. Ordinary worker suspension is not a transaction: a completely unavailable storage service or hard termination before a successful cleanup can leave the next worker unable to distinguish obsolete consent. This is not durable restart identity, and a modelled storage failure is not native evidence.
+diff --git a/split-pin-presentation-session.js b/split-pin-presentation-session.js
+index c9c5a1a..058cf7c 100644
+--- a/split-pin-presentation-session.js
++++ b/split-pin-presentation-session.js
+@@ -48,24 +48,49 @@ function makeLedger(api) {
+         await storage.session.set({[SPLIT_PIN_PRESENTATION_KEY]:records});
+         knownEmpty=Object.keys(records).length===0;
+     };
++    // A failed set may have committed. If not, a memory-only unhealthy bit
++    // cannot stop the next worker replaying revoked display consent. All
++    // recovery stays on this ledger's FIFO and touches no ownership or links.
++    async function finishUncertainErase(affected) {
++        const matches = row => !affected || affected(row);
++        try {
++            const rows=await read();
++            const keep=Object.fromEntries(Object.entries(rows).filter(([,row])=>!matches(row)));
++            if (Object.keys(keep).length===Object.keys(rows).length) return true; // lost ack
++            if (Object.keys(keep).length) {
++                // One scoped retry preserves other windows after a transient
++                // error. Do not retry the original stale map.
++                try { await put(keep); } catch { /* validate before escalation */ }
++                if (!Object.values(await read()).some(matches)) return true;
++            }
++        } catch { /* malformed/unreadable display ledger: fail visible */ }
++        if (typeof storage.session.remove!=='function') return false;
++        try { await storage.session.remove(SPLIT_PIN_PRESENTATION_KEY); } catch { /* check actual postcondition */ }
++        try { return !Object.values(await read()).some(matches); }
++        catch { return false; }
++    }
+     // Fence in the synchronous event callback; revocation itself joins an
+     // independent FIFO (never waits on SpaceStore.run).
+     function revoke(affected) {
+         generation++;
+         void queue(async()=>{
+             if (knownEmpty) return;
+-            let rows;
+-            try { rows=await read(); } catch {
+-                await put({}); // Clear even a malformed or incomplete ledger.
+-                if (Object.keys(await read()).length) throw changed();
+-                return;
++            try {
++                let rows;
++                try { rows=await read(); } catch {
++                    await put({}); // An unidentifiable ledger cannot suppress any Today rows.
++                    if (Object.keys(await read()).length) throw changed();
++                    return;
++                }
++                const keys=Object.keys(rows).filter(k=>!affected || affected(rows[k]));
++                if (!keys.length) return;
++                for (const key of keys) delete rows[key];
++                await put(rows);
++                const observed=await read();
++                if (keys.some(key=>observed[key]!==undefined)) throw changed();
++            } catch {
++                if (!await finishUncertainErase(affected)) healthy=false;
+             }
+-            const keys=Object.keys(rows).filter(k=>!affected || affected(rows[k]));
+-            if (!keys.length) return;
+-            for (const key of keys) delete rows[key];
+-            await put(rows);
+-            const observed=await read();
+-            if (keys.some(key=>observed[key]!==undefined)) throw changed();
+         }).catch(()=>{ healthy=false; });
+     }
+     for (const name of tabEvents) tabs[name].addListener(()=>revoke());
+@@ -117,16 +142,20 @@ function makeLedger(api) {
+                     await verify();
+                     if (!current()) throw changed();
+                 } catch (error) {
+-                    // Remove only our attempted receipt; never restore an
+-                    // older display intent over an invalidation or failed ack.
++                    // Prefer clearing only our receipt; a storage failure may
++                    // require a fail-visible reset of the display-only key.
++                    // Never restore older consent over a failed acknowledgement.
++                    const ours=row=>sameRecord(row,pending) || sameRecord(row,committed);
+                     try {
+                         const observed=await read();
+-                        if (sameRecord(observed[key],pending) || sameRecord(observed[key],committed)) {
++                        if (ours(observed[key])) {
+                             delete observed[key];
+                             await put(observed);
+-                            if (sameRecord((await read())[key],committed)) healthy=false;
++                            if (ours((await read())[key])) throw changed();
+                         }
+-                    } catch { healthy=false; }
++                    } catch {
++                        if (!await finishUncertainErase(ours)) healthy=false;
++                    }
+                     throw error;
+                 }
+             });
+@@ -140,7 +169,12 @@ function makeLedger(api) {
+                 try {
+                     await put(rows);
+                     if ((await read())[key]!==undefined) throw changed();
+-                } catch(error) { healthy=false; throw error; }
++                } catch(error) {
++                    if (!await finishUncertainErase(row=>sameRecord(row,record))) {
++                        healthy=false;
++                        throw error;
++                    }
++                }
+             });
+         }
+     };
+diff --git a/tests/unit/split-pin-focus-link.test.js b/tests/unit/split-pin-focus-link.test.js
+index 9c8354b..9fe86ca 100644
+--- a/tests/unit/split-pin-focus-link.test.js
++++ b/tests/unit/split-pin-focus-link.test.js
+@@ -713,3 +713,119 @@ test('unavailable persistence lifecycle omits Show without blocking existing Foc
+     assert.equal((await f.action('list')).presentationGroups,undefined);
+     noCreates(f);
+ });
++
++async function singleConsentAndBlockWrites(mode) {
++    const f=await coldReview(), choice=await f.action('activate');
++    await f.action('showUnderPin',{candidateToken:choice.candidates[0].presentationToken});
++    const token=f.session[SPLIT_PIN_PRESENTATION_KEY][20].presentationToken;
++    const before={tabs:structuredClone(f.tabs),local:structuredClone(f.data),advisory:structuredClone(f.session[SPLIT_PIN_FOCUS_LINKS_KEY])};
++    const removals=[];
++    chrome.storage.session.remove=async key=>{
++        assert.equal(key,SPLIT_PIN_PRESENTATION_KEY);
++        removals.push(key);
++        if (mode!=='silent failure') delete f.session[key];
++    };
++    const fail=values=>{if (Object.hasOwn(values,SPLIT_PIN_PRESENTATION_KEY)) throw new Error('injected failed display set');};
++    if (mode==='lost ack') f.hooks.afterSessionSet=fail;
++    else f.hooks.beforeSessionSet=fail;
++    f.after=()=>{ assert.deepEqual(f.tabs,before.tabs); assert.deepEqual(f.data,before.local); assert.deepEqual(f.session[SPLIT_PIN_FOCUS_LINKS_KEY],before.advisory); assert.equal(f.session[SPLIT_PIN_SESSION_KEY],undefined); noCreates(f); };
++    f.recycle=()=>{ globalThis.chrome={...chrome}; f.store={...f.store}; registerSplitPresentationObserver(); };
++    f.token=token; f.removals=removals; return f;
++}
++
++for (const reason of ['native invalidation','explicit reveal']) test('confirmed emergency consent purge survives fresh worker after failed set: '+reason,async()=>{
++    const f=await singleConsentAndBlockWrites();
++    if (reason==='native invalidation') {
++        for(const cb of chrome.tabs.onUpdated.callbacks) cb(101,{status:'loading'});
++    } else {
++        assert.equal((await f.action('showInToday',{candidateToken:f.token})).presentationCleared,true);
++    }
++    assert.equal((await f.action('list')).presentationGroups,undefined,'must fail visible in the original worker');
++    f.recycle();
++    assert.equal((await f.action('list')).presentationGroups,undefined,'must not resurrect old consent in the next worker');
++    assert.deepEqual(f.removals,[SPLIT_PIN_PRESENTATION_KEY]);
++    f.after();
++});
++
++test('lost acknowledgement preserves unrelated presentation without emergency removal',async()=>{
++    const f=await singleConsentAndBlockWrites('lost ack');
++    const peer={...f.session[SPLIT_PIN_PRESENTATION_KEY][20],windowId:30,paneIds:[301,302],presentationToken:'other-window'};
++    f.session[SPLIT_PIN_PRESENTATION_KEY][30]=structuredClone(peer);
++    assert.equal((await f.action('showInToday',{candidateToken:f.token})).presentationCleared,true);
++    f.recycle(); assert.equal((await f.action('list')).presentationGroups,undefined);
++    assert.deepEqual(f.session[SPLIT_PIN_PRESENTATION_KEY],{30:peer}); assert.deepEqual(f.removals,[]);
++    f.after();
++});
++
++test('one scoped retry preserves a different window when the first write was refused',async()=>{
++    const f=await singleConsentAndBlockWrites();
++    const peer={...f.session[SPLIT_PIN_PRESENTATION_KEY][20],windowId:30,paneIds:[301,302],presentationToken:'other-window'};
++    f.session[SPLIT_PIN_PRESENTATION_KEY][30]=structuredClone(peer);
++    let writes=0;
++    f.hooks.beforeSessionSet=()=>{ if (++writes===1) throw new Error('first scoped set refused'); };
++    for(const cb of chrome.tabs.onUpdated.callbacks) cb(101,{status:'loading'});
++    assert.equal((await f.action('list')).presentationGroups,undefined);
++    f.recycle(); assert.equal((await f.action('list')).presentationGroups,undefined);
++    assert.equal(writes,2); assert.deepEqual(f.removals,[]);
++    assert.deepEqual(f.session[SPLIT_PIN_PRESENTATION_KEY],{30:peer});
++    f.after();
++});
++
++test('unconfirmed set and no-op removal keep current worker unhealthy without promising clean storage',async()=>{
++    const f=await singleConsentAndBlockWrites('silent failure');
++    await assert.rejects(f.action('showInToday',{candidateToken:f.token}));
++    assert.equal((await f.action('list')).presentationGroups,undefined);
++    assert.equal(f.session[SPLIT_PIN_PRESENTATION_KEY][20].presentationToken,f.token);
++    assert.deepEqual(f.removals,[SPLIT_PIN_PRESENTATION_KEY]);
++    f.after();
++});
++
++test('unmatched reveal token cannot clear the ledger or invoke the emergency removal path',async()=>{
++    const f=await singleConsentAndBlockWrites();
++    await assert.rejects(f.action('showInToday',{candidateToken:'wrong-token'}));
++    f.recycle(); assert.equal((await f.action('list')).presentationGroups[0].presentationToken,f.token);
++    assert.deepEqual(f.removals,[]); f.after();
++});
++
++test('a committed-but-unacknowledged remove is accepted only after exact readback',async()=>{
++    const f=await singleConsentAndBlockWrites();
++    let removes=0;
++    chrome.storage.session.remove=async key=>{
++        assert.equal(key,SPLIT_PIN_PRESENTATION_KEY); removes++;
++        delete f.session[key];
++        throw new Error('remove ack lost');
++    };
++    assert.equal((await f.action('showInToday',{candidateToken:f.token})).presentationCleared,true);
++    assert.equal(removes,1);
++    f.recycle(); assert.equal((await f.action('list')).presentationGroups,undefined); f.after();
++});
++
++test('a refused final consent acknowledgement plus refused rollback cannot persist an undisclosed display choice',async()=>{
++    const f=await coldReview(),choice=await f.action('activate');
++    let wroteCommit=false, purge=0;
++    chrome.storage.session.remove=async key=>{ assert.equal(key,SPLIT_PIN_PRESENTATION_KEY); purge++; delete f.session[key]; };
++    f.hooks.afterSessionSet=value=>{
++        if(value[SPLIT_PIN_PRESENTATION_KEY]?.[20]?.phase==='committed') {
++            wroteCommit=true;
++            f.hooks.beforeSessionSet=next=>{ if (Object.hasOwn(next,SPLIT_PIN_PRESENTATION_KEY)) throw new Error('could not roll back receipt'); };
++            throw new Error('commit ack lost');
++        }
++    };
++    await assert.rejects(f.action('showUnderPin',{candidateToken:choice.candidates[0].presentationToken}));
++    assert(wroteCommit); assert.equal(purge,1);
++    globalThis.chrome={...chrome}; f.store={...f.store};
++    assert.equal((await f.action('list')).presentationGroups,undefined);
++    assert.deepEqual(f.store.spaces[0].temporaryTabs,[101,102,103]);
++    assert.equal(f.session[SPLIT_PIN_SESSION_KEY],undefined); noCreates(f);
++});
++
++test('persistent scoped write failure can discard display-only consent for all windows but no advisory or ownership data',async()=>{
++    const f=await singleConsentAndBlockWrites();
++    const peer={...f.session[SPLIT_PIN_PRESENTATION_KEY][20],windowId:30,paneIds:[301,302],presentationToken:'other-window'};
++    f.session[SPLIT_PIN_PRESENTATION_KEY][30]=structuredClone(peer);
++    const apiBefore=structuredClone(f.session);
++    assert.equal((await f.action('showInToday',{candidateToken:f.token})).presentationCleared,true);
++    const { [SPLIT_PIN_PRESENTATION_KEY]: ignored, ...remaining }=apiBefore;
++    assert.deepEqual(f.session,remaining);
++    assert.deepEqual(f.removals,[SPLIT_PIN_PRESENTATION_KEY]); f.after();
++});
