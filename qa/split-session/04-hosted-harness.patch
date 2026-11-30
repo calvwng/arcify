@@ -1,0 +1,921 @@
+diff --git a/scripts/paired-chrome-split-session-gate.mjs b/scripts/paired-chrome-split-session-gate.mjs
+new file mode 100644
+index 0000000..a78a1a5
+--- /dev/null
++++ b/scripts/paired-chrome-split-session-gate.mjs
+@@ -0,0 +1,804 @@
++#!/usr/bin/env node
++/** Dedicated hosted acceptance, independent of the existing paired runs and workflows. */
++import assert from 'node:assert/strict';
++import { createHash, randomBytes } from 'node:crypto';
++import { execFileSync } from 'node:child_process';
++import { createServer } from 'node:http';
++import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
++import { join, resolve, relative } from 'node:path';
++import { pathToFileURL } from 'node:url';
++import { CHROME_EXECUTABLE, inspectInstalledChromeRuntime, inspectChromeProcessRuntime,
++    validateChromeLaunchArguments, validateNamespaceLaunchEnvironment, validateChromeNamespaceSandboxStatus } from './paired-chrome-sandbox.mjs';
++import { assertNativeSidebarEvidence, assertNativeSidebarScreenshot, readNativeSidebarRender,
++    createNativeSidebarReadiness, nativeSidebarRenderReady } from './paired-chrome-sidebar.mjs';
++import { assertNativeSplitCapability, assertNativeSplitPair, clickNativeSplitMenuRow,
++    readNativeSplitPage, serveNativeSplitFixture, todayRowSelector } from './paired-chrome-native-split.mjs';
++import { developerModeStateReady, enableDeveloperModeViaUi, findInstalledExtension,
++    readDeveloperModeDomState, waitForEnabledExtension } from './paired-chrome-extensions.mjs';
++import { assertNoTargetCrashes, findExactWorkerTarget, observeTargetDiagnostics,
++    reloadObservedExtension, requestObservedExtensionReload, terminateObservedWorker,
++    waitForExtensionWorkerIdentity } from './paired-chrome-worker.mjs';
++
++export const RED_HEAD = '26b198c871c7fc1284cc61998360edcbc0c3984e';
++const SESSION = 'splitPinPresentationV1', LINKS = 'splitPinFocusLinksV1', WITNESS = 'splitPinInstancesV1';
++const sha = /^[a-f\d]{40}$/;
++export function assertGateHeads(expected, actual) {
++    assert.equal(actual.baseline, RED_HEAD, 'Red-control checkout must be exact 26b198c.');
++    assert.match(expected, sha, 'Set the reviewed exact candidate SHA, not a ref or branch.');
++    assert.notEqual(expected, RED_HEAD, 'Candidate and red control must be different revisions.');
++    assert.equal(actual.candidate, expected, 'Candidate checkout must match the reviewed exact SHA.');
++}
++
++export function assertPresentationObservation({ view, list, stored }, { route, paneIds, allTodayIds, shown, selected, persisted }) {
++    assert.deepEqual(view.rows.map(row => row.id), allTodayIds, 'Projection must preserve the real Today nodes and order.');
++    assert.deepEqual(view.rows.filter(row => row.marked).map(row => row.id),
++        shown ? allTodayIds.filter(id => paneIds.includes(id)) : [], 'Only the chosen pair may be suppressed.');
++    assert.deepEqual(view.rows.filter(row => row.hidden).map(row => row.id),
++        shown ? allTodayIds.filter(id => paneIds.includes(id)) : [], 'Suppression must be real CSS, and no unrelated row may disappear.');
++    assert.equal(view.pinCount, 1); assert.equal(view.hosts, shown ? 1 : 0);
++    assert.equal(view.visibleHostInPin, shown);
++    assert.equal(view.pinLive, 'false'); assert.equal(view.genericActive, false);
++    assert.equal(view.current, selected); assert.equal(view.ariaCurrent, selected ? 'true' : null);
++    assert(list?.success, 'A fresh read from the native panel must be acknowledged.');
++    const matching = list.pins.filter(pin => pin.bookmarkId === route.bookmarkId);
++    assert.equal(matching.length, 1);
++    assert.deepEqual(matching[0].tabIds, []);
++    assert.equal(matching[0].splitViewId, null);
++    assert.equal(matching[0].releaseAllowed, false);
++    assert.deepEqual(matching[0].entries, []);
++    const presentation = list.presentationGroups || [];
++    assert.equal(presentation.length, shown ? 1 : 0);
++    if (shown) {
++        assert.deepEqual(presentation[0].paneIds, paneIds);
++        for (const key of Object.keys(route)) assert.equal(presentation[0][key], route[key]);
++    }
++    const token = stored.link?.token;
++    if (persisted) {
++        assert.match(token, /.+/); assert.equal(stored.link.phase, 'linked');
++        assert.deepEqual(stored.receipt, { ...route, version: 1, phase: 'committed', paneIds, presentationToken: token });
++        assert.equal(presentation[0]?.presentationToken, token);
++    } else assert.equal(stored.receipt, undefined);
++    assert.equal(stored.witness, undefined);
++    return token || null;
++}
++
++export function assertNoNativeMutation(before, after, events, { allowActivation = false } = {}) {
++    const omitSelection = tabs => tabs.map(({ active, ...tab }) => tab);
++    const normalize = state => allowActivation ? { ...state, tabs: omitSelection(state.tabs) } : state;
++    assert.deepEqual(normalize(after), normalize(before), 'A display-only operation changed tabs, original documents, ownership or saved data.');
++    const mutation = events.filter(event => event.type !== 'updated' || event.change && Object.keys(event.change)
++        .some(key => !['title', 'favIconUrl'].includes(key)));
++    const forbidden = allowActivation ? mutation.filter(event => event.type !== 'activated') : mutation;
++    assert.deepEqual(forbidden, [], 'Every sampled native lifecycle event must also be non-mutating.');
++}
++
++export function assertGateComplete(report) {
++    assertGateHeads(report.expectedCandidate, report.heads);
++    assert.notEqual(report.builds.baseline.digest, report.builds.candidate.digest, 'Baseline and candidate cannot use the same build.');
++    const { baseline, candidate } = report.runs;
++    for (const run of [baseline, candidate]) {
++        assert(Number.isSafeInteger(run.pid) && run.pid > 0);
++        assertNoTargetCrashes(run.targetEvents); assert.deepEqual(run.diagnostics, []);
++        assert(run.chromeSandboxValidated);
++        assert.equal(run.openings[0].context.contextType, 'SIDE_PANEL');
++        assert(run.openings[0].events.some(event => event.type === 'opened'));
++        assert.strictEqual(run.versionBoundary.activeTabId, run.fixture.version);
++        assert.strictEqual(run.paneBoundary.activeTabId, run.fixture.chosen[1]);
++        for (const change of [run.versionBoundary, run.paneBoundary]) {
++            assert(change.oldTargetId && change.newTargetId && change.oldTargetId !== change.newTargetId);
++            assert(change.oldDocumentId && change.newDocumentId && change.oldDocumentId !== change.newDocumentId);
++            assert.equal(change.pid, run.pid);
++            assert(change.oldTargetGone);
++        }
++    }
++    assert.notEqual(baseline.pid, candidate.pid, 'Branches must run in separate browser processes.');
++    assert.equal(baseline.versionBoundary.shown, false); assert.equal(baseline.paneBoundary.shown, false);
++    assert.equal(candidate.versionBoundary.shown, true); assert.equal(candidate.paneBoundary.shown, true);
++    assert.deepEqual(candidate.selectedMatrix.map(({ active, selected }) => [active, selected]),
++        [...candidate.fixture.chosen.map(id => [id, true]), [candidate.fixture.decoy, false], [candidate.fixture.version, false]]);
++    assert(candidate.revealed?.oldTargetGone && !candidate.revealed.shown && candidate.revealed.advisoryRetained);
++    assert(candidate.navigation?.newDocumentId && candidate.navigation?.oldDocumentId !== candidate.navigation.newDocumentId);
++    assert(candidate.navigation.oldTargetGone && candidate.navigation.sameTabId && candidate.navigation.sameUrl);
++    assert(candidate.navigation.oldTargetId && candidate.navigation.newTargetId && candidate.navigation.oldTargetId !== candidate.navigation.newTargetId);
++    assert(candidate.navigation.events.some(event => event.type === 'updated' && event.change.status === 'loading'));
++    assert.equal(candidate.extensionReload?.invalidated, true);
++    assert(candidate.extensionReload.consentCleared && candidate.extensionReload.advisoryCleared);
++    assert.equal(candidate.extensionReload.pid, candidate.pid);
++    assert(candidate.extensionReload.oldTargetId && candidate.extensionReload.newTargetId && candidate.extensionReload.oldTargetId !== candidate.extensionReload.newTargetId);
++    return report;
++}
++
++const sleep = milliseconds => new Promise(resolveSleep => setTimeout(resolveSleep, milliseconds));
++async function poll(read, accept, label, timeout = 20_000) {
++    const deadline = Date.now() + timeout;
++    let last;
++    do {
++        last = await read();
++        if (accept(last)) return last;
++        await sleep(100);
++    } while (Date.now() < deadline);
++    throw new Error(`Timed out waiting for ${label}; last observation: ${JSON.stringify(last)}`);
++}
++const passing = fn => value => { try { fn(value); return true; } catch { return false; } };
++const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
++async function packagedDigest(root) {
++    const files = await readdir(root, { recursive: true, withFileTypes: true });
++    assert(files.every(file => file.isDirectory() || file.isFile()), 'The real build must contain only ordinary files.');
++    const hash = createHash('sha256');
++    for (const name of files.filter(file => file.isFile()).map(file => relative(root, join(file.parentPath, file.name))).sort()) {
++        const fileHash = createHash('sha256').update(await readFile(join(root, name))).digest('hex');
++        hash.update(JSON.stringify([name, fileHash]) + '\n');
++    }
++    return { files: files.filter(file => file.isFile()).length, digest: hash.digest('hex') };
++}
++
++function observeOptions() {
++    const events = (globalThis.__splitSessionFixture = { panels: [], native: [] });
++    const push = (type, tabId, data = {}) => events.native.push({ type, tabId, ...data });
++    for (const [kind, signal] of [['opened', chrome.sidePanel.onOpened], ['closed', chrome.sidePanel.onClosed]]) {
++        signal.addListener(info => events.panels.push({ type: kind, ...info }));
++    }
++    chrome.tabs.onCreated.addListener(tab => push('created', tab.id));
++    chrome.tabs.onRemoved.addListener(id => push('removed', id));
++    chrome.tabs.onReplaced.addListener((id, removedId) => push('replaced', id, { removedId }));
++    chrome.tabs.onAttached.addListener(id => push('attached', id));
++    chrome.tabs.onDetached.addListener(id => push('detached', id));
++    chrome.tabs.onMoved.addListener(id => push('moved', id));
++    for (const [name, signal] of [['group-created', chrome.tabGroups.onCreated], ['group-updated', chrome.tabGroups.onUpdated], ['group-moved', chrome.tabGroups.onMoved], ['group-removed', chrome.tabGroups.onRemoved]]) {
++        signal.addListener(({id, windowId}) => push(name, null, { groupId: id, windowId }));
++    }
++    chrome.tabs.onActivated.addListener(({ tabId }) => push('activated', tabId));
++    chrome.tabs.onUpdated.addListener((id, change) => push('updated', id, { change }));
++}
++
++function readFixtureView(bookmarkId) {
++    const pins = Array.from(document.querySelectorAll('.space.active .split-pin[data-bookmark-id]')).filter(node => node.dataset.bookmarkId === bookmarkId);
++    const host = pins[0]?.querySelector(':scope > [data-split-presentation-host]');
++    const style = host && getComputedStyle(host);
++    return {
++        pinCount: pins.length, hosts: document.querySelectorAll('[data-split-presentation-host]').length,
++        visibleHostInPin: Boolean(host?.getClientRects().length && style.display !== 'none' && style.visibility === 'visible'),
++        pinLive: pins[0]?.dataset.splitLive, genericActive: pins[0]?.classList.contains('active'),
++        current: pins[0]?.classList.contains('split-pin-current'), ariaCurrent: pins[0]?.getAttribute('aria-current'),
++        rows: Array.from(document.querySelectorAll('.space.active [data-tab-type="temporary"] .tab[data-tab-id]')).map(row => ({
++            id: Number(row.dataset.tabId), marked: row.hasAttribute('data-split-presentation-hidden'), hidden: getComputedStyle(row).display === 'none'
++        }))
++    };
++}
++const listFromPanel = (panel, route) => panel.evaluate(route =>
++    chrome.runtime.sendMessage({ type: 'splitPinAction', action: 'list', ...route }), route);
++const nativeEventCount = page => page.evaluate(() => globalThis.__splitSessionFixture.native.length);
++const nativeEventsSince = (page, index) => page.evaluate(index => globalThis.__splitSessionFixture.native.slice(index), index);
++const panelState = options => options.evaluate(async () => ({
++    contexts: await chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'] }), events: globalThis.__splitSessionFixture.panels
++}));
++async function clickProof(page, selector, label, { text = null } = {}) {
++    await page.waitForSelector(selector, { visible: true, timeout: 20_000 });
++    await page.evaluate(() => {
++        globalThis.__fixtureGestureEvents = [];
++        document.addEventListener('click', event => globalThis.__fixtureGestureEvents.push({ kind: event.type, trusted: event.isTrusted,
++            button: event.button, text: (event.target.closest('button, .context-menu-item, .tab, label') || event.target).textContent.trim() }),
++        { capture: true, once: true });
++    });
++    if (text === null) {
++        assert.equal(await page.$$eval(selector, nodes => nodes.length), 1, `Only one pointer target: ${label}`);
++        await page.click(selector);
++    } else {
++        const handle = await page.evaluateHandle(({ selector, text }) => {
++            const buttons = [...document.querySelectorAll(selector)].filter(node => node.textContent.trim() === text);
++            if (buttons.length !== 1 || buttons[0].disabled || !buttons[0].getClientRects().length) return null;
++            return buttons[0];
++        }, { selector, text });
++        try { assert(handle.asElement(), `Only one enabled, visible exact button: ${text}`); await handle.asElement().click(); }
++        finally { await handle.dispose(); }
++    }
++    const events = await page.evaluate(() => globalThis.__fixtureGestureEvents);
++    assert.equal(events.length, 1, `One delivered click is required: ${label}`);
++    assert.equal(events[0].trusted, true); assert.equal(events[0].button, 0);
++    if (text) assert.equal(events[0].text, text);
++    return { label, ...events[0] };
++}
++
++async function assertAXExposure(page, ids, hiddenIds) {
++    const wire = await page.target().createCDPSession();
++    try {
++        await wire.send('DOM.enable');
++        const { root } = await wire.send('DOM.getDocument', { depth: 0 });
++        const markup = await Promise.all(ids.map(async id => {
++            const { nodeId } = await wire.send('DOM.querySelector', { nodeId: root.nodeId, selector: todayRowSelector(id) });
++            assert(nodeId, 'A suppressed Today row must still be present in real Chrome DOM.');
++            const { node } = await wire.send('DOM.describeNode', { nodeId });
++            return [id, node.backendNodeId];
++        }));
++        const { nodes } = await wire.send('Accessibility.getFullAXTree');
++        const exposure = markup.map(([id, backendId]) => ({ id, exposed: nodes.some(node =>
++            node.backendDOMNodeId === backendId && !node.ignored) }));
++        assert.deepEqual(exposure.filter(row => !row.exposed).map(row => row.id), hiddenIds);
++        return exposure;
++    } finally { await wire.detach(); }
++}
++
++async function readState(api, pages, route) {
++    const state = await api.evaluate(async route => {
++        const data = await chrome.storage.local.get(['spaces', 'pinnedTabStatesById', 'persistentFavorites', 'splitPinsV1', 'savedSplitRecipesV1']);
++        const spaces = data.spaces.map(({id, bookmarkFolderId, temporaryTabs, spaceBookmarks}) => ({ id, bookmarkFolderId, temporaryTabs, spaceBookmarks }));
++        const tabs = (await chrome.tabs.query({})).map(({ id, windowId, index, url, pendingUrl, pinned, incognito, active, groupId, splitViewId, status }) =>
++            ({ id, windowId, index, url, pendingUrl: pendingUrl || null, pinned, incognito, active, groupId, splitViewId: splitViewId ?? -1, status })).sort((a,b) => a.id-b.id);
++        return { spaces, tabs, groups: (await chrome.tabGroups.query({})).sort((a,b) => a.id-b.id), bindings: data.pinnedTabStatesById || {},
++            favorites: data.persistentFavorites || [], recipes: data.savedSplitRecipesV1 || [], pins: data.splitPinsV1 || null,
++            bookmarks: await chrome.bookmarks.getTree(), activeSpace: (await chrome.storage.session.get('activeSpaces')).activeSpaces?.[route.windowId] };
++    }, route);
++    state.documents = Object.fromEntries(await Promise.all([...pages].map(async ([id, page]) => [id, await page.evaluate(readNativeSplitPage)])));
++    assert(Object.values(state.documents).every(entry => entry.topLevel && !entry.frames && typeof entry.documentId === 'string'));
++    return state;
++}
++async function sessionState(api, route) {
++    return api.evaluate(async ({ route, SESSION, LINKS, WITNESS }) => {
++        const state = await chrome.storage.session.get([SESSION, LINKS, WITNESS]);
++        const key = `${route.windowId}:${route.bookmarkId}`;
++        return { receipt: state[SESSION]?.[String(route.windowId)], link: state[LINKS]?.[key], witness: state[WITNESS]?.[key] };
++    }, { route, SESSION, LINKS, WITNESS });
++}
++
++async function startChrome(puppeteer, profile, run, checkpoint) {
++    validateNamespaceLaunchEnvironment(process.env, process.getuid?.());
++    assert.equal(await puppeteer.executablePath('chrome'), CHROME_EXECUTABLE);
++    const runtime = await inspectInstalledChromeRuntime(CHROME_EXECUTABLE);
++    run.chromeRuntime = runtime;
++    const launch = { channel: 'chrome', headless: false, pipe: true, enableExtensions: true, dumpio: true,
++        userDataDir: profile, timeout: 60_000, protocolTimeout: 30_000, defaultViewport: { width: 1280, height: 900 } };
++    validateChromeLaunchArguments(await puppeteer.defaultArgs(structuredClone(launch)));
++    await checkpoint('installed-chrome-verified-before-launch');
++    const browser = await puppeteer.launch(structuredClone(launch));
++    try {
++        const child = browser.process(); assert.equal(child.spawnfile, CHROME_EXECUTABLE);
++        validateChromeLaunchArguments(child.spawnargs);
++        run.pid = child.pid;
++        run.chromeProcess = await inspectChromeProcessRuntime(child.pid);
++        assert.equal(await browser.version(), `Chrome/${runtime.package.browserVersion}`);
++        assert(Number(runtime.package.browserVersion.split('.')[0]) >= 155, 'Use installed stable Chrome 155+ with native Split View.');
++        const sandbox = await browser.newPage();
++        try {
++            await sandbox.goto('chrome://sandbox/', { waitUntil: 'domcontentloaded' });
++            await sandbox.waitForFunction(() => document.querySelector('#sandbox-status tr') && document.getElementById('evaluation')?.textContent.trim());
++            run.sandbox = await sandbox.evaluate(() => ({
++                url: location.href, title: document.title, bodyText: document.body.innerText,
++                evaluation: document.getElementById('evaluation')?.textContent || '',
++                rows: [...document.querySelectorAll('#sandbox-status tr')].map(row => {
++                    const cells = row.querySelectorAll('td');
++                    return { name: cells[0]?.textContent || '', value: cells[1]?.textContent || '' };
++                })
++            }));
++            run.sandboxValidation = validateChromeNamespaceSandboxStatus(run.sandbox); run.chromeSandboxValidated = true;
++        } finally { await sandbox.close(); }
++        const developer = await browser.newPage();
++        try {
++            await developer.goto('chrome://extensions/');
++            run.developerMode = await enableDeveloperModeViaUi({
++                read: () => developer.evaluate(readDeveloperModeDomState),
++                record: async observation => { run.developerModeRead = observation; },
++                click: async () => {
++                    const handle = await developer.evaluateHandle(() => document.querySelector('extensions-manager')
++                        .shadowRoot.querySelector('extensions-toolbar').shadowRoot.querySelector('#devMode'));
++                    try {
++                        const current = await developer.evaluate(readDeveloperModeDomState);
++                        assert(developerModeStateReady(current) && !current.manager.inDevMode);
++                        await handle.asElement().click();
++                    } finally { await handle.dispose(); }
++                }
++            });
++        } finally { await developer.close(); }
++        await checkpoint('sandbox-and-disposable-developer-mode-proved');
++        return browser;
++    } catch (error) { await browser.close().catch(() => {}); throw error; }
++}
++
++async function nativePanel({ browser, api, extensionId, windowId, capture }) {
++    const url = `chrome-extension://${extensionId}/sidebar.html`;
++    const start = await panelState(api);
++    assert(!start.contexts.some(context => context.documentUrl === url), 'No existing panel may be adopted.');
++    // This exact fixture-only, visibly clicked control opens the Chrome host. It
++    // is not an alternative path for Show, Reveal, Save or Focus in the panel.
++    await api.bringToFront();
++    await api.evaluate(windowId => {
++        const id = 'native-split-acceptance-launch';
++        document.getElementById(id)?.remove();
++        const button = document.createElement('button'); button.id = id; button.textContent = 'Open disposable native Side Panel';
++        button.style.cssText = 'position:fixed;top:3px;left:3px;z-index:2147483647;display:block';
++        document.body.append(button);
++        button.addEventListener('click', async event => {
++            const trusted = event.isTrusted, transientActivation = navigator.userActivation.isActive;
++            const trace = globalThis.__splitSessionFixture.launch = { trusted, transientActivation, windowId };
++            if (!trusted || !transientActivation) { trace.error = 'missing real gesture'; return; }
++            try { await chrome.sidePanel.open({ windowId }); trace.opened = true; }
++            catch (error) { trace.error = error.message; }
++        }, { once: true });
++    }, windowId);
++    await clickProof(api, '#native-split-acceptance-launch', 'Open dedicated native Side Panel host');
++    const launch = await poll(() => api.evaluate(() => globalThis.__splitSessionFixture.launch),
++        receipt => receipt?.opened || receipt?.error, 'real sidePanel.open promise');
++    assert.deepEqual(launch, { trusted: true, transientActivation: true, windowId, opened: true });
++    const observed = await poll(() => panelState(api), ({ contexts, events }) =>
++        contexts.some(context => context.documentUrl === url) && events.slice(start.events.length).some(event => event.type === 'opened'), 'native onOpened plus SIDE_PANEL context');
++    const expectation = { extensionId, windowId, afterEvent: start.events.length };
++    const context = assertNativeSidebarEvidence(observed.contexts, observed.events, expectation);
++    assert(context.documentId, 'Native panel must expose the original document ID.');
++    const target = await poll(() => browser.targets().filter(item => item.url() === url),
++        matches => matches.length === 1, 'unique native Sidebar renderer target');
++    const page = await target[0].asPage();
++    assert.equal(await api.evaluate(async url => (await chrome.tabs.query({})).filter(tab => tab.url === url).length, url), 0);
++    const host = await page.evaluate(async () => ({ tab: await chrome.tabs.getCurrent() || null, windowId: (await chrome.windows.getCurrent()).id }));
++    assert.deepEqual(host, { tab: null, windowId });
++    const evidence = { launch, context, events: observed.events.slice(start.events.length), expectation, host, url };
++    await capture(page, 'native-open'); return { page, evidence };
++}
++
++async function runRevision({ puppeteer, root, base, out, kind, run, save }) {
++    const profile = await mkdtemp(join(process.env.RUNNER_TEMP, 'arcify-session-'));
++    run.checkpoints = []; run.openings = []; run.targetEvents = []; run.diagnostics = [];
++    const checkpoint = async (phase, evidence = {}) => { run.checkpoints.push({ phase, time: new Date().toISOString(), ...evidence }); await save(); };
++    const candidate = kind === 'candidate';
++    let browser, cdp, primaryError;
++    try {
++        browser = await startChrome(puppeteer, profile, run, checkpoint);
++        cdp = await browser.target().createCDPSession();
++        const stopObserve = observeTargetDiagnostics(cdp, 'browser', event => run.targetEvents.push(event));
++        await cdp.send('Target.setDiscoverTargets', { discover: true });
++        const readTargets = async () => (await cdp.send('Target.getTargets')).targetInfos;
++        const observers = new WeakMap();
++        const restrict = target => {
++            if (observers.has(target)) return observers.get(target);
++            const pending = (async () => {
++                if (target.type() !== 'service_worker') return null;
++                const session = await target.createCDPSession();
++                try {
++                    await session.send('Network.enable');
++                    await session.send('Network.setBlockedURLs', { urls: ['https://*', 'http://*'] });
++                    return session;
++                } catch (error) { await session.detach().catch(() => {}); throw error; }
++            })();
++            observers.set(target, pending); return pending;
++        };
++        const onTarget = target => { if (target.type() === 'service_worker') void restrict(target)
++            .catch(error => run.diagnostics.push({ source: 'worker network observer', error: error.message })); };
++        browser.on('targetcreated', onTarget);
++        const extensionPath = join(root, 'dist');
++        const extensionId = await browser.installExtension(extensionPath);
++        assert.match(extensionId, /^[a-p]{32}$/);
++        const manifest = JSON.parse(await readFile(join(extensionPath, 'manifest.json'), 'utf8'));
++        const installed = { id: extensionId, name: manifest.name, version: manifest.version, path: extensionPath };
++        const registry = async () => (await cdp.send('Extensions.getExtensions')).extensions;
++        assert.equal(findInstalledExtension(await registry(), installed).enabled, true);
++        const workerUrl = `chrome-extension://${extensionId}/background.js`;
++        const optionsUrl = `chrome-extension://${extensionId}/options.html`;
++        const readWorker = async () => {
++            const target = await browser.waitForTarget(item => item.type() === 'service_worker' && item.url() === workerUrl);
++            await restrict(target);
++            return { target, worker: await target.worker(), raw: findExactWorkerTarget(await readTargets(), workerUrl) };
++        };
++        const clearNetwork = async ({ target }) => {
++            const observer = await observers.get(target); assert(observer, 'The exact old worker network observer must be released.');
++            const id = observer.id(); await observer.detach(); observers.delete(target); return id;
++        };
++        run.initialWorker = await waitForExtensionWorkerIdentity((await readWorker()).worker, extensionId);
++        const options = async () => {
++            const page = await browser.newPage();
++            await page.goto(optionsUrl, { waitUntil: 'domcontentloaded' });
++            await page.evaluate(observeOptions);
++            return page;
++        };
++        let api = await options();
++        const cap = await api.evaluate(() => ({ createSplit: typeof chrome.tabs.createSplit, unsplit: typeof chrome.tabs.unsplit,
++            none: chrome.tabs.SPLIT_VIEW_ID_NONE, major: Number(/Chrome\/(\d+)/.exec(navigator.userAgent)?.[1]) }));
++        assertNativeSplitCapability(cap); run.capability = cap;
++        const windowId = await api.evaluate(async () => (await chrome.tabs.getCurrent()).windowId);
++        assert(Number.isSafeInteger(windowId) && windowId > 0);
++        const onboardingUrl = `chrome-extension://${extensionId}/installation-onboarding.html`;
++        const onboarding = await poll(() => api.evaluate(async url => (await chrome.tabs.query({})).find(tab => tab.url === url), onboardingUrl),
++            tab => tab?.status === 'complete', 'settled first-install fixture onboarding');
++        await api.evaluate(async id => {
++            await chrome.storage.sync.set({ onboardingCompleted: true, onboardingVersion: chrome.runtime.getManifest().version });
++            await chrome.tabs.remove(id);
++        }, onboarding.id);
++        const route = await api.evaluate(async windowId => {
++            const reply = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' });
++            const { spaces } = await chrome.storage.local.get('spaces');
++            if (!reply?.success || !spaces?.[0]?.bookmarkFolderId) throw Error('Space state was not ready');
++            const { id: spaceId, bookmarkFolderId } = spaces[0];
++            const activated = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'activate', windowId, spaceId });
++            if (!activated?.success) throw Error(activated?.error || 'Could not set disposable active Space');
++            await chrome.storage.sync.set({ syncTabGroups: false });
++            return { spaceId, bookmarkFolderId, windowId };
++        }, windowId);
++        const mark = async id => api.evaluate(id => chrome.tabs.update(id, { active: true }), id);
++        const nonce = randomBytes(16).toString('hex');
++        const left = `${base}/native-split/${nonce}/left`, right = `${base}/native-split/${nonce}/right`;
++        const pages = new Map();
++        const add = async (url, suffix) => {
++            // Resolve a unique real initial target before normalizing fixture
++            // twins to equal URLs. Never resolve a duplicate URL to an ID.
++            const initial = `${url}?fixture=${suffix}`;
++            const id = await api.evaluate(async ({ initial, windowId, spaceId }) => {
++                const { id } = await chrome.tabs.create({ url: initial, windowId, active: false });
++                const r = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'assign', tabId: id, spaceId, pinned: false, newTodayTab: true });
++                if (!r?.success) throw Error(r?.error || 'Could not assign fixture tab');
++                return id;
++            }, { initial, ...route });
++            const target = await browser.waitForTarget(item => item.type() === 'page' && item.url() === initial);
++            const page = await target.page(); assert(page);
++            await page.waitForSelector('#split-input');
++            pages.set(id, page);
++            await page.goto(url, { waitUntil: 'load' });
++            return id;
++        };
++        const original = [await add(left,'left-one'), await add(right,'right-one')];
++        const chosen = [await add(left,'left-two'), await add(right,'right-two')];
++        const decoy = await add(left, 'unpaired-left');
++        const version = await api.evaluate(async windowId => (await chrome.tabs.create({ windowId, url: 'chrome://version/', active: false })).id, windowId);
++        run.fixture = { original, chosen, decoy, version };
++        await poll(() => api.evaluate(async id => chrome.tabs.get(id), version),
++            tab => tab.url === 'chrome://version/' && tab.status === 'complete', 'settled real Chrome Version tab');
++        await api.evaluate(async ({ original, chosen }) => { await chrome.tabs.createSplit(original); await chrome.tabs.createSplit(chosen); }, run.fixture);
++        const seeded = await poll(() => readState(api, pages, route), passing(state => {
++            assertNativeSplitPair(state, { tabIds: original, ...route }); assertNativeSplitPair(state, { tabIds: chosen, ...route });
++            for (const ids of [original, chosen]) assert(state.tabs.find(tab => tab.id === ids[0]).index < state.tabs.find(tab => tab.id === ids[1]).index);
++            assert.equal(state.tabs.find(tab => tab.id === decoy).splitViewId, -1);
++        }), 'two exact native pairs in Today and one unsplit decoy');
++        assert.equal(new Set(Object.values(seeded.documents).map(document => document.documentId)).size, 5);
++        assert.deepEqual(original.map(id => seeded.documents[id].url), [left, right]);
++        assert.deepEqual(chosen.map(id => seeded.documents[id].url), [left, right]);
++        assert.equal(seeded.documents[decoy].url, left);
++        const capture = async (page, label) => {
++            const render = await poll(() => page.evaluate(readNativeSidebarRender), createNativeSidebarReadiness(extensionId), 'stable native selected Space');
++            assert.deepEqual(render.selectedSpaces, [route.spaceId]);
++            const bytes = Buffer.from(await page.screenshot({ fullPage: false, captureBeyondViewport: false }));
++            const dimensions = assertNativeSidebarScreenshot(bytes, render, extensionId);
++            assert(nativeSidebarRenderReady(await page.evaluate(readNativeSidebarRender), extensionId));
++            const filename = `${kind}-${run.checkpoints.length}-${label}.png`; await writeFile(join(out, filename), bytes);
++            await checkpoint('native-screenshot', { filename, render, dimensions });
++        };
++        const openPanel = async () => {
++            const result = await nativePanel({ browser, api, extensionId, windowId, capture });
++            run.openings.push(result.evidence);
++            result.page.on('pageerror', error => run.diagnostics.push({ source: 'native panel pageerror', error: error.message }));
++            return result;
++        };
++        let panel = await openPanel();
++        await mark(version);
++        const row = todayRowSelector(original[0]);
++        await clickNativeSplitMenuRow(panel.page, row, proof => checkpoint('native-exact-Today-menu', proof));
++        await checkpoint('trusted-save-split', await clickProof(panel.page, '#tab-context-menu [data-action="saveSplitView"]', 'Save first original Split View'));
++        const saved = await poll(() => readState(api, pages, route), state => state.pins?.pins?.length === 1 && state.recipes.length === 1, 'one ordinary root split pin');
++        const pin = saved.pins.pins[0]; assert.equal(pin.phase, 'committed');
++        assert.match(pin.bookmarkId, /^\d+$/);
++        assert.deepEqual(saved.recipes[0].pages.map(page => page.url), [left,right]);
++        route.bookmarkId = pin.bookmarkId;
++        await api.evaluate(async ({ bookmarkId, folder }) => {
++            if ((await chrome.bookmarks.get(bookmarkId))[0].parentId !== folder) throw Error('The test pin must stay at the root');
++        }, { bookmarkId: pin.bookmarkId, folder: route.bookmarkFolderId });
++        const selector = `.space.active .split-pin[data-bookmark-id="${pin.bookmarkId}"]`;
++        const before = await sessionState(api, route);
++        assert.deepEqual(before.witness?.tabIds, original, 'A freshly pinned exact pair must first demonstrate the strong witness control.');
++        await panel.page.waitForSelector(`${selector}[data-split-live="true"]`, { visible: true });
++        // Sole test-only witness removal: creates the exact case where normal
++        // recent tabs exist but there is no proof the saved pin owns any of them.
++        await api.evaluate(async ({windowId, bookmarkId, key}) => {
++            const data = (await chrome.storage.session.get(key))[key] || {};
++            delete data[`${windowId}:${bookmarkId}`];
++            await chrome.storage.session.set({ [key]: data });
++        }, { ...route, key: WITNESS });
++        await panel.page.waitForSelector(`${selector}[data-split-live="false"]`, { visible: true });
++        const allTodayIds = (await panel.page.evaluate(readFixtureView, route.bookmarkId)).rows.map(item => item.id);
++        assert([...original, ...chosen, decoy].every(id => allTodayIds.filter(item => item === id).length === 1));
++        const authorization = async (request, expected = {}) => {
++            const { shown, selected, persisted } = request;
++            const test = { route, paneIds: chosen, allTodayIds, shown, selected, persisted };
++            const view = await poll(() => panel.page.evaluate(readFixtureView, route.bookmarkId),
++                view => view.hosts === Number(shown) && view.current === selected && view.rows.length === allTodayIds.length, 'exact settled projection and selection');
++            const list = await listFromPanel(panel.page, route);
++            const stored = await sessionState(api, route);
++            const token = assertPresentationObservation({ view, list, stored }, test);
++            if (Object.hasOwn(expected, 'token')) assert.equal(token, expected.token);
++            return { shown, selected, view, list, stored, token };
++        };
++        const dialog = 'dialog.split-pin-recovery-dialog[open]';
++        const pairButtons = `${dialog} button`;
++        const clearLink = async () => {
++            const stored = await sessionState(api, route);
++            if (!stored.link) return;
++            await clickNativeSplitMenuRow(panel.page, selector, proof => checkpoint('native-exact-Split-pin-menu', proof));
++            await checkpoint('open-unlink-review', await clickProof(panel.page, '#tab-context-menu [data-action="attachSplitView"]', 'Review linked split candidates'));
++            await checkpoint('unlink-old-advisory-explicitly', await clickProof(panel.page, pairButtons, 'Remove only prior advisory link', { text: 'Remove link; keep panes' }));
++            await poll(() => sessionState(api, route), value => !value.link, 'previous advisory link removed');
++        };
++        const show = async (activeTabId, { clearPrevious = false } = {}) => {
++            await mark(activeTabId);
++            if (clearPrevious) await clearLink();
++            const pristine = await readState(api, pages, route);
++            const events = await nativeEventCount(api);
++            await checkpoint('trusted-pin-review', await clickProof(panel.page, selector, 'Open ordinary Split View pin'));
++            await panel.page.waitForSelector(dialog, { visible: true });
++            const radios = await panel.page.$$eval(`${dialog} label`, nodes => nodes.map(label => ({
++                token: label.querySelector('input[name="splitFocusPair"]')?.value,
++                ids: [...label.textContent.matchAll(/Tab (\d+) ·/g)].map(match => Number(match[1]))
++            })));
++            assert.equal(radios.length, 2, 'Both genuinely separate equal-URL native pair options must be exposed.');
++            assert.deepEqual(radios.map(radio => JSON.stringify(radio.ids)).sort(), [JSON.stringify(original), JSON.stringify(chosen)].sort());
++            const choice = radios.find(radio => JSON.stringify(radio.ids) === JSON.stringify(chosen));
++            assert.match(choice.token, /^[a-f\d-]+$/);
++            await checkpoint('trusted-second-exact-pair-choice', await clickProof(panel.page,
++                `${dialog} input[name="splitFocusPair"][value="${choice.token}"]`, 'Select distinct second pair by both native IDs'));
++            await checkpoint('trusted-show-under-pin', await clickProof(panel.page,
++                pairButtons, 'Show exact second pair under pin', { text: 'Show this pair under the pin' }));
++            const observed = await authorization({ shown: true, selected: chosen.includes(activeTabId), persisted: candidate });
++            assert(observed.token, 'A valid advisory link is independent from the presentation ledger.');
++            await checkpoint('native-accessibility-hidden', { exposure: await assertAXExposure(panel.page, [...original,...chosen,decoy], chosen) });
++            assertNoNativeMutation(pristine, await readState(api, pages, route), await nativeEventsSince(api, events));
++            return observed.token;
++        };
++        const terminate = async label => {
++            const old = await readWorker();
++            const observed = [];
++            const closed = await terminateObservedWorker({ worker: old.worker, url: workerUrl, readTargets,
++                releaseNetwork: () => clearNetwork(old), record: async proof => { observed.push(proof); await checkpoint(label, proof); } });
++            assert.equal(old.raw.targetId, closed.targetId);
++            assert(observed.some(proof => proof.phase === 'old-target-gone'));
++            const afterStop = await readTargets();
++            assert(!afterStop.some(target => target.targetId === closed.targetId));
++            return { target: old.target, id: closed.targetId, afterStop: afterStop.filter(target => target.url === workerUrl) };
++        };
++        const restarted = async old => {
++            const after = await poll(readTargets, targets => targets.some(target => target.url === workerUrl &&
++                target.type === 'service_worker' && target.targetId !== old.id), 'distinct worker at the same exact background URL');
++            const replacement = findExactWorkerTarget(after, workerUrl);
++            assert.notEqual(replacement.targetId, old.id);
++            const fresh = await readWorker();
++            assert.notEqual(fresh.target, old.target); assert.equal(fresh.raw.targetId, replacement.targetId);
++            const identity = await waitForExtensionWorkerIdentity(fresh.worker, extensionId);
++            return { newTargetId: replacement.targetId, identity };
++        };
++        const swapDocument = async () => {
++            const previous = await panelState(api);
++            const prev = assertNativeSidebarEvidence(previous.contexts, previous.events, panel.evidence.expectation);
++            const oldTime = await panel.page.evaluate(() => performance.timeOrigin);
++            const cdpPanel = await panel.page.target().createCDPSession();
++            try { await cdpPanel.send('Page.reload'); } finally { await cdpPanel.detach(); }
++            const fresh = await poll(() => panelState(api), state => state.contexts.some(context =>
++                context.documentUrl === panel.evidence.url && context.documentId !== prev.documentId), 'new document in the original real native Side Panel');
++            const next = assertNativeSidebarEvidence(fresh.contexts, fresh.events, panel.evidence.expectation);
++            const time = await poll(() => panel.page.evaluate(() => performance.timeOrigin), value => value !== oldTime, 'fresh native Sidebar realm');
++            await poll(() => panel.page.evaluate(readNativeSidebarRender), createNativeSidebarReadiness(extensionId), 'stable freshly read native panel');
++            return { oldDocumentId: prev.documentId, newDocumentId: next.documentId, oldTimeOrigin: oldTime, newTimeOrigin: time };
++        };
++        const boundary = async (activeTabId, shown, token, label) => {
++            const stable = await readState(api, pages, route);
++            assert.deepEqual(stable.tabs.filter(tab => tab.windowId === windowId && tab.active).map(tab => tab.id), [activeTabId]);
++            const events = await nativeEventCount(api);
++            const oldApiGeneration = await api.evaluate(() => performance.timeOrigin);
++            const terminated = await terminate(label);
++            const doc = await swapDocument(); // No native activation, navigation, or substitute Sidebar tab.
++            const replacement = await restarted(terminated);
++            assert.equal(await api.evaluate(() => performance.timeOrigin), oldApiGeneration, 'A worker stop must not reload the extension.');
++            assert.equal(browser.process().pid, run.pid, 'A worker stop must not restart Chrome.');
++            const observed = await authorization({ shown, selected: chosen.includes(activeTabId), persisted: shown && candidate }, { token });
++            assertNoNativeMutation(stable, await readState(api, pages, route), await nativeEventsSince(api, events));
++            await capture(panel.page, label);
++            return { ...doc, ...replacement, activeTabId, shown: observed.shown, observation: observed, oldTargetId: terminated.id,
++                oldTargetGone: true, matchingTargetsImmediatelyAfterStop: terminated.afterStop, pid: run.pid };
++        };
++        let token = await show(version);
++        run.versionBoundary = await boundary(version, candidate, token, 'worker-restart-version-selected');
++        if (!candidate) {
++            token = await show(chosen[1], { clearPrevious: true });
++        } else {
++            await mark(chosen[1]);
++            await authorization({ shown: true, selected: true, persisted: true }, { token });
++        }
++        run.paneBoundary = await boundary(chosen[1], candidate, token, 'worker-restart-exact-pane-selected');
++        if (!candidate) { await checkpoint('exact-native-red-control-proved'); assertNoTargetCrashes(run.targetEvents); assert.deepEqual(run.diagnostics, []); stopObserve(); return; }
++        run.selectedMatrix = [];
++        for (const active of [...chosen, decoy, version]) {
++            const expected = chosen.includes(active), before = await readState(api, pages, route);
++            const index = await nativeEventCount(api);
++            await mark(active);
++            const observed = await authorization({ shown: true, selected: expected, persisted: true }, { token });
++            const native = await readState(api, pages, route);
++            assert.deepEqual(native.tabs.filter(tab => tab.windowId === windowId && tab.active).map(tab => tab.id), [active]);
++            const events = await nativeEventsSince(api, index);
++            assert.deepEqual(events.filter(event => event.type === 'activated').map(event => event.tabId), [active]);
++            assertNoNativeMutation(before, native, events, { allowActivation: true });
++            run.selectedMatrix.push({ active, selected: observed.selected });
++            await capture(panel.page, `selection-${active}`);
++        }
++        const beforeReveal = await readState(api, pages, route);
++        const revealEvents = await nativeEventCount(api);
++        await checkpoint('trusted-show-both-in-Today', await clickProof(panel.page,
++            '[data-split-presentation-host] button', 'Reveal both exact Today rows', { text: 'Show both tabs in Today' }));
++        await authorization({ shown: false, selected: false, persisted: false }, { token });
++        await checkpoint('native-accessibility-revealed', { exposure: await assertAXExposure(panel.page, [...original,...chosen,decoy], []) });
++        assertNoNativeMutation(beforeReveal, await readState(api, pages, route), await nativeEventsSince(api, revealEvents));
++        run.revealed = { ...await boundary(version, false, token, 'worker-restart-after-reveal'), advisoryRetained: true };
++
++        await show(version, { clearPrevious: true });
++        const recentPanels = (await panelState(api)).events.length;
++        await api.evaluate(windowId => chrome.sidePanel.close({ windowId }), windowId);
++        await poll(() => panelState(api), data => !data.contexts.some(item => item.documentUrl === panel.evidence.url) &&
++            data.events.slice(recentPanels).some(event => event.type === 'closed' && event.windowId === windowId), 'exact test panel closed before worker stop');
++        const originalDocument = await pages.get(chosen[0]).evaluate(readNativeSplitPage);
++        const preNavigation = await readState(api, pages, route);
++        const nativeEventIndex = await nativeEventCount(api);
++        const stoppedNavigation = await terminate('worker-stop-before-exact-pane-navigation');
++        assert.deepEqual(stoppedNavigation.afterStop, [], 'The navigation case must begin without an Arcify worker or an opened panel.');
++        await api.evaluate(id => chrome.tabs.reload(id), chosen[0]); // Duplicates same URL; no new ID.
++        const nextDocument = await poll(async () => {
++            try { return await pages.get(chosen[0]).evaluate(readNativeSplitPage); }
++            catch (error) {
++                if (/Execution context was destroyed|Cannot find context/.test(error.message)) return null;
++                throw error;
++            }
++        },
++            state => state?.documentId && state.documentId !== originalDocument.documentId && state.url === originalDocument.url,
++            'real same-address navigation in the exact original tab');
++        const nativeUpdates = await poll(() => nativeEventsSince(api, nativeEventIndex), events =>
++            events.some(event => event.type === 'updated' && event.tabId === chosen[0] && event.change.status === 'loading') &&
++            events.some(event => event.type === 'updated' && event.tabId === chosen[0] && event.change.status === 'complete'),
++        'actual Chrome signals for the same-URL navigation');
++        const navigationWorker = await restarted(stoppedNavigation);
++        await poll(() => sessionState(api, route), value => !value.receipt, 'event-woken worker revoked display before any panel read');
++        const postNavigation = await readState(api, pages, route);
++        assert.deepEqual(postNavigation.tabs, preNavigation.tabs);
++        for (const key of ['spaces', 'groups', 'bookmarks', 'bindings', 'favorites', 'recipes', 'pins', 'activeSpace']) {
++            assert.deepEqual(postNavigation[key], preNavigation[key], `Pane navigation cannot change ${key}`);
++        }
++        for (const [id, document] of Object.entries(postNavigation.documents)) {
++            if (Number(id) !== chosen[0]) assert.deepEqual(document, preNavigation.documents[id]);
++        }
++        panel = await openPanel(); await mark(version);
++        await authorization({ shown: false, selected: false, persisted: false });
++        run.navigation = { ...navigationWorker, oldTargetId: stoppedNavigation.id, oldTargetGone: true,
++            oldDocumentId: originalDocument.documentId, newDocumentId: nextDocument.documentId,
++            sameTabId: true, sameUrl: true, events: nativeUpdates.filter(event => event.tabId === chosen[0]) };
++        await checkpoint('same-url-navigation-exact-pane-revealed');
++
++        await show(version, { clearPrevious: true });
++        const beforeReload = await readState(api, pages, route);
++        const reloadWorker = await readWorker();
++        const reloaded = await reloadObservedExtension({
++            url: workerUrl, readTargets,
++            releaseObservers: async () => { await clearNetwork(reloadWorker); await reloadWorker.worker.client.detach(); },
++            reload: () => requestObservedExtensionReload(api, null, { name: 'Arcify', preserveForeground: true }),
++            viewInvalidated: async () => api.isClosed() || await api.evaluate(() => !chrome.runtime?.id).catch(error => {
++                if (/Execution context was destroyed|Cannot find context|Target closed|Session closed/.test(error.message)) return true;
++                throw error;
++            }),
++            record: proof => checkpoint('extension-reload', proof)
++        });
++        assert.equal(reloaded.targetId, reloadWorker.raw.targetId);
++        await waitForEnabledExtension(registry, installed, extensions => checkpoint('reloaded-registry', { extensions }));
++        if (!api.isClosed()) {
++            try { await api.goto(optionsUrl, { waitUntil: 'domcontentloaded' }); await api.evaluate(observeOptions); }
++            catch (error) { if (!api.isClosed()) throw error; api = await options(); }
++        } else api = await options();
++        assert.equal(browser.process().pid, run.pid);
++        assert.equal((await api.evaluate(async () => chrome.tabs.getCurrent())).windowId, windowId);
++        const noStored = await sessionState(api, route);
++        for (const key of ['receipt', 'link', 'witness']) assert.equal(noStored[key], undefined, `Full extension reload must clear ${key}.`);
++        // Re-establish only the route, not any tab membership, pairing or consent.
++        const restoredSpace = await api.evaluate(async ({ windowId, spaceId }) => {
++            const state = await chrome.storage.session.get('activeSpaces');
++            if (state.activeSpaces?.[windowId] === spaceId) return true;
++            return (await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'activate', windowId, spaceId }))?.success === true;
++        }, route);
++        assert(restoredSpace);
++        // The real reload may destroy and recreate the Sidebar while restoring
++        // chrome UI. Regardless, close only this exact fixture-owned native panel
++        // before the independent, tagged proof-open on the fresh extension.
++        const existingPanel = (await panelState(api)).contexts.filter(item => item.documentUrl === panel.evidence.url);
++        assert(existingPanel.length <= 1);
++        if (existingPanel.length) {
++            const eventCount = (await panelState(api)).events.length;
++            await api.evaluate(windowId => chrome.sidePanel.close({ windowId }), windowId);
++            await poll(() => panelState(api), data => !data.contexts.some(item => item.documentUrl === panel.evidence.url) &&
++                data.events.slice(eventCount).some(event => event.type === 'closed' && event.windowId === windowId), 'fresh extension no longer hosts old panel');
++        }
++        panel = await openPanel(); await mark(version);
++        const freshPanelRows = await panel.page.evaluate(readFixtureView, route.bookmarkId);
++        // The native fixture Options helper may get a new ID after extension
++        // reload. The test may not treat that as app-owned Today identity.
++        const survivingToday = allTodayIds.filter(id => [...original, ...chosen, decoy].includes(id));
++        assert.deepEqual(freshPanelRows.rows.filter(row => survivingToday.includes(row.id)).map(row => row.id), survivingToday);
++        assertPresentationObservation({
++            view: { ...freshPanelRows, rows: freshPanelRows.rows.filter(row => survivingToday.includes(row.id)) },
++            list: await listFromPanel(panel.page, route), stored: await sessionState(api, route)
++        }, { route, paneIds: chosen, allTodayIds: survivingToday, shown: false, selected: false, persisted: false });
++        const afterReload = await readState(api, pages, route);
++        assert.deepEqual(afterReload.documents, beforeReload.documents);
++        for (const key of ['recipes', 'pins', 'bindings', 'favorites', 'bookmarks']) assert.deepEqual(afterReload[key], beforeReload[key]);
++        for (const id of [...original,...chosen,decoy]) {
++            const project = ({ index, active, ...rest }) => rest;
++            assert.deepEqual(project(afterReload.tabs.find(tab => tab.id === id)), project(beforeReload.tabs.find(tab => tab.id === id)));
++        }
++        const reloadReplacement = await restarted({ target: reloadWorker.target, id: reloaded.targetId });
++        run.extensionReload = { ...reloadReplacement, invalidated: true, oldTargetId: reloaded.targetId, pid: run.pid,
++            consentCleared: true, advisoryCleared: true, exactNativeTodayIds: survivingToday };
++        await checkpoint('full-extension-reload-revealed-today');
++        assertNoTargetCrashes(run.targetEvents);
++        assert.deepEqual(run.diagnostics, [], 'In-scope browser error must prevent a pass.');
++        stopObserve();
++    } catch (error) {
++        primaryError = error;
++        await checkpoint('failed', { message: error.message, stack: error.stack });
++        throw error;
++    } finally {
++        await cdp?.detach().catch(() => {});
++        try {
++            if (browser) await browser.close();
++            await rm(profile, { recursive: true, force: true });
++        } catch (cleanup) {
++            await checkpoint('cleanup-failed', { message: cleanup.message });
++            if (!primaryError) throw cleanup;
++        }
++    }
++}
++
++function assertHosted(env) {
++    assert.equal(env.GITHUB_ACTIONS, 'true', 'This fixture is hosted-only; do not run it on a local or connected computer.');
++    assert.equal(env.CI, 'true');
++    assert(env.RUNNER_TEMP && env.DISPLAY, 'Need the dedicated hosted runner temp directory and virtual display.');
++    validateNamespaceLaunchEnvironment(env, process.getuid?.());
++}
++
++async function main([baselineRoot, candidateRoot, output]) {
++    assertHosted(process.env);
++    assert(baselineRoot && candidateRoot && output, 'Usage: node scripts/paired-chrome-split-session-gate.mjs BASELINE_ROOT CANDIDATE_ROOT NEW_OUTPUT_DIR');
++    const roots = { baseline: await realpath(baselineRoot), candidate: await realpath(candidateRoot) };
++    assert.notEqual(roots.baseline, roots.candidate);
++    const heads = Object.fromEntries(Object.entries(roots).map(([kind, root]) => [kind, git(root, 'rev-parse', 'HEAD')]));
++    const expectedCandidate = process.env.ARCIFY_SPLIT_SESSION_CANDIDATE_HEAD;
++    assertGateHeads(expectedCandidate, heads);
++    for (const root of Object.values(roots)) assert.equal(git(root, 'status', '--porcelain'), '', 'Build only clean, reviewed checkouts.');
++    const runtime = new URL('./paired-chrome-runtime/node_modules/puppeteer-core/package.json', import.meta.url);
++    const driverVersion = JSON.parse(await readFile(runtime, 'utf8')).version;
++    assert.equal(driverVersion, '25.12.0', 'Use the paired fixture’s independently locked driver.');
++    const { default: puppeteer } = await import('./paired-chrome-runtime/index.mjs');
++    const out = resolve(output);
++    await mkdir(out); // Fresh output or hard stop; never overwrite another gate’s result.
++    const report = { schemaVersion: 1, status: 'running', expectedCandidate, heads, driverVersion,
++        hosted: { runId: process.env.GITHUB_RUN_ID, image: process.env.ImageVersion },
++        scope: 'Pinned Split View native Side Panel presentation and exact worker lifecycle. Not full Chrome-process restart, Helium, #96 or normal paired jobs.',
++        builds: {}, runs: {}, startedAt: new Date().toISOString() };
++    const save = async () => writeFile(join(out, 'report.json'), JSON.stringify(report, null, 2) + '\n');
++    const server = createServer((request, response) => {
++        if (!serveNativeSplitFixture(request, response)) { response.writeHead(404); response.end('Not a test document'); }
++    });
++    try {
++        await save();
++        for (const [kind, root] of Object.entries(roots)) {
++            const log = execFileSync('npm', ['run', 'build'], { cwd: root, encoding: 'utf8', timeout: 180_000 });
++            await writeFile(join(out, kind + '-build.log'), log);
++            report.builds[kind] = await packagedDigest(join(root, 'dist'));
++            assert.equal(git(root, 'status', '--porcelain'), '', 'A build may not mutate reviewed sources.');
++            await save();
++        }
++        assert.notEqual(report.builds.baseline.digest, report.builds.candidate.digest);
++        await new Promise((ready, fail) => { server.once('error', fail); server.listen(0, '127.0.0.1', ready); });
++        const base = `http://127.0.0.1:${server.address().port}`;
++        for (const [kind, root] of Object.entries(roots)) {
++            report.runs[kind] = {};
++            await runRevision({ puppeteer, root, base, out, kind, run: report.runs[kind], save });
++        }
++        assertGateComplete(report);
++        report.status = 'passed';
++    } catch (error) {
++        report.status = 'failed'; report.failure = { message: error.message, stack: error.stack };
++        throw error;
++    } finally {
++        if (server.listening) await new Promise(done => server.close(done));
++        report.finishedAt = new Date().toISOString();
++        await save();
++    }
++}
++
++if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
++    await main(process.argv.slice(2));
++}
+diff --git a/tests/unit/paired-chrome-split-session-gate.test.js b/tests/unit/paired-chrome-split-session-gate.test.js
+new file mode 100644
+index 0000000..3746178
+--- /dev/null
++++ b/tests/unit/paired-chrome-split-session-gate.test.js
+@@ -0,0 +1,105 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { RED_HEAD, assertGateComplete, assertGateHeads, assertNoNativeMutation, assertPresentationObservation }
++    from '../../scripts/paired-chrome-split-session-gate.mjs';
++
++const candidateHead = '1'.repeat(40);
++const route = { windowId: 4, spaceId: 'work', bookmarkFolderId: '13', bookmarkId: '17' };
++const paneIds = [20, 21], allTodayIds = [10, 11, 20, 21, 22];
++function observation({ shown = true, selected = false, persisted = true } = {}) {
++    const token = 'reviewed-link';
++    const scope = { route, paneIds, allTodayIds, shown, selected, persisted };
++    const observed = {
++        view: { pinCount: 1, hosts: Number(shown), visibleHostInPin: shown, pinLive: 'false', genericActive: false, current: selected,
++            ariaCurrent: selected ? 'true' : null, rows: allTodayIds.map(id =>
++                ({ id, marked: shown && paneIds.includes(id), hidden: shown && paneIds.includes(id) })) },
++        list: { success: true, pins: [{ bookmarkId: route.bookmarkId, tabIds: [], splitViewId: null, releaseAllowed: false, entries: [] }],
++            presentationGroups: shown ? [{ ...route, paneIds, presentationToken: token }] : [] },
++        stored: { link: { phase: 'linked', token }, ...(persisted ?
++            { receipt: { ...route, version: 1, phase: 'committed', presentationToken: token, paneIds } } : {}) }
++    };
++    return { observed, scope, token };
++}
++
++test('requires exact prior ephemeral commit and reviewed different candidate', () => {
++    assertGateHeads(candidateHead, { baseline: RED_HEAD, candidate: candidateHead });
++    for (const [expected, heads] of [
++        ['some-branch', { baseline: RED_HEAD, candidate: candidateHead }],
++        [RED_HEAD, { baseline: RED_HEAD, candidate: RED_HEAD }],
++        [candidateHead, { baseline: candidateHead, candidate: candidateHead }],
++        [candidateHead, { baseline: RED_HEAD, candidate: '2'.repeat(40) }]
++    ]) assert.throws(() => assertGateHeads(expected, heads));
++});
++test('accepts only scoped display authority and observes baseline warm display, loss, and advisory retention', () => {
++    for (const knobs of [
++        {}, { selected: true }, { persisted: false }, { shown: false, persisted: false }, { shown: false, persisted: false, selected: true }
++    ]) {
++        const { observed, scope, token } = observation(knobs);
++        assert.equal(assertPresentationObservation(observed, scope), token);
++    }
++});
++for (const [name, change] of Object.entries({
++    'same-URL decoy suppressed': data => { data.view.rows.at(-1).hidden = true; },
++    'same-URL decoy represented instead of an exact pane': data => { data.list.presentationGroups[0].paneIds = [20, 22]; },
++    'two real Today rows removed from DOM': data => { data.view.rows.splice(2, 2); },
++    'canonical Today order disturbed': data => { data.view.rows.reverse(); },
++    'host orphaned outside ordinary pin': data => { data.view.visibleHostInPin = false; },
++    'generic active class laundering': data => { data.view.genericActive = true; },
++    'false active accessibility': data => { data.view.ariaCurrent = 'true'; },
++    'pin can release advisory panes': data => { data.list.pins[0].releaseAllowed = true; },
++    'pin claims one pane': data => { data.list.pins[0].tabIds = [20]; },
++    'strong authority was persisted': data => { data.stored.witness = { tabIds: [20, 21] }; },
++    'wrong token': data => { data.stored.receipt.presentationToken = 'not-the-linked-token'; },
++    'pending receipt': data => { data.stored.receipt.phase = 'pending'; },
++    'different window': data => { data.stored.receipt.windowId = 5; }
++})) test(`native evidence rejects ${name}`, () => {
++    const { observed, scope } = observation(); change(observed);
++    assert.throws(() => assertPresentationObservation(observed, scope));
++});
++test('no-change final tuple cannot hide an observed transient native mutation', () => {
++    const before = { tabs: [{ id: 5, active: true }], spaces: [], documents: { 5: 'original' } };
++    assertNoNativeMutation(before, before, [{ type: 'updated', change: { title: 'innocent' } }]);
++    for (const event of [
++        { type: 'created' }, { type: 'moved' }, { type: 'group-created' }, { type: 'removed' },
++        { type: 'updated', change: { splitViewId: 10 } }, { type: 'updated', change: { status: 'loading' } }, { type: 'activated' }
++    ]) assert.throws(() => assertNoNativeMutation(before, before, [event]));
++    const active = structuredClone(before); active.tabs[0].active = false;
++    assertNoNativeMutation(before, active, [{ type: 'activated' }], { allowActivation: true });
++    active.spaces.push('moved');
++    assert.throws(() => assertNoNativeMutation(before, active, [], { allowActivation: true }));
++});
++
++const proof = () => {
++    const make = (pid, shown) => {
++        const fixture = { version: 8, decoy: 4, chosen: [5,6] };
++        const boundary = activeTabId => ({ activeTabId, pid, shown, oldTargetId: 'old', newTargetId: 'new',
++            oldDocumentId: 'page1', newDocumentId: 'page2', oldTargetGone: true });
++        return { pid, fixture, chromeSandboxValidated: true, targetEvents: [], diagnostics: [],
++            openings: [{ context: { contextType: 'SIDE_PANEL' }, events: [{ type: 'opened' }] }],
++            versionBoundary: boundary(fixture.version), paneBoundary: boundary(fixture.chosen[1]),
++            selectedMatrix: [{ active: 5, selected: true }, { active: 6, selected: true }, { active: 4, selected: false }, { active: 8, selected: false }],
++            revealed: { oldTargetGone: true, shown: false, advisoryRetained: true },
++            navigation: { oldTargetId: 'old', newTargetId: 'new', oldTargetGone: true, sameTabId: true, sameUrl: true,
++                oldDocumentId: 'page1', newDocumentId: 'page2', events: [{ type: 'updated', change: { status: 'loading' } }] },
++            extensionReload: { pid, invalidated: true, consentCleared: true, advisoryCleared: true, oldTargetId: 'old', newTargetId: 'new' }
++        };
++    };
++    return { expectedCandidate: candidateHead, heads: { baseline: RED_HEAD, candidate: candidateHead },
++        builds: { baseline: { digest: 'red' }, candidate: { digest: 'green' } },
++        runs: { baseline: make(1, false), candidate: make(2, true) } };
++};
++test('native pass requires both raw worker and panel document turnover, plus red and false-selection controls', () => {
++    assertGateComplete(proof());
++    for (const change of [
++        ({ runs }) => { runs.candidate.openings[0].context.contextType = 'TAB'; },
++        ({ runs }) => { runs.candidate.versionBoundary.newTargetId = 'old'; },
++        ({ runs }) => { runs.candidate.paneBoundary.newDocumentId = 'page1'; },
++        ({ runs }) => { runs.baseline.versionBoundary.shown = true; },
++        ({ runs }) => { runs.candidate.selectedMatrix[2].selected = true; },
++        ({ runs }) => { runs.candidate.navigation.events = []; },
++        ({ runs }) => { runs.candidate.extensionReload.invalidated = false; },
++        ({ runs }) => { runs.candidate.versionBoundary.pid = 99; },
++        ({ runs }) => { runs.candidate.targetEvents = [{ event: 'Target.targetCrashed' }]; },
++        ({ builds }) => { builds.candidate.digest = builds.baseline.digest; }
++    ]) { const report = proof(); change(report); assert.throws(() => assertGateComplete(report)); }
++});

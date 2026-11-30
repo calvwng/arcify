@@ -1,0 +1,6 @@
+tree 8448b67ddac6280a66c6a244eb909a35af3fc2bc
+parent 26b198c871c7fc1284cc61998360edcbc0c3984e
+author Arcify Local QA <arcify-qa@example.invalid> 1796006700 +0000
+committer Arcify Local QA <arcify-qa@example.invalid> 1796006700 +0000
+
+Retain explicitly selected Split View presentation for this browser session

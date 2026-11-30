@@ -1,0 +1,6 @@
+tree 3c628626a408531f9b24df685d501ce5489d32bd
+parent 59091f45f5237d100c5ae0e4b6cc5df71afe6d46
+author Arcify Local QA <arcify-qa@example.invalid> 1796007240 +0000
+committer Arcify Local QA <arcify-qa@example.invalid> 1796007240 +0000
+
+Exercise exact session presentation across native Chrome worker turnover

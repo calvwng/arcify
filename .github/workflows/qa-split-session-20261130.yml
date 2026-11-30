@@ -1,0 +1,69 @@
+name: Isolated Split View worker lifetime
+on:
+  push:
+    branches: [qa/split-session-lifecycle-hardened-20261130]
+permissions:
+  contents: read
+jobs:
+  prove-worker-boundary:
+    # Accept either one atomic new-ref publish or one fast-forward from the
+    # exact reviewed anchor (some connectors create a branch at the anchor first).
+    # Reject force pushes, deletions, later branch edits and run-attempt replays.
+    if: >-
+      github.repository == 'calvwng/arcify' && github.event.deleted == false &&
+      github.event.forced == false && github.run_attempt == 1 &&
+      (github.event.created == true || github.event.before == 'a4bbd78f1e1ef00039a8232426c30656550fd7f8')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    env:
+      CI: 'true'
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+      ARCIFY_SPLIT_SESSION_CANDIDATE_HEAD: 11965d4bc51b2252cf13a014b43ed4b482bd72ff
+    steps:
+      - name: Check out diagnostic wrapper and its exact published parent
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify wrapper scope and reconstruct clean independent sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = a4bbd78f1e1ef00039a8232426c30656550fd7f8
+          python3 qa/split-session/check-wrapper.py "$GITHUB_WORKSPACE"
+          python3 qa/split-session/materialize.py "$GITHUB_WORKSPACE" "$RUNNER_TEMP/split-session-sources"
+      - name: Use the existing paired runner's Node major
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install locked dependencies for both reviewed sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/split-session-sources"
+          npm ci --prefix "$root/baseline"
+          npm ci --prefix "$root/candidate"
+          npm ci --prefix "$root/candidate/scripts/paired-chrome-runtime"
+          npm test --prefix "$root/candidate/scripts/paired-chrome-runtime"
+          (cd "$root/candidate" && node --test tests/unit/paired-chrome-split-session-gate.test.js)
+      - name: Verify genuine native Side Panel and MV3 worker lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/split-session-sources"
+          cd "$root/candidate"
+          xvfb-run --auto-servernum node scripts/paired-chrome-split-session-gate.mjs \
+            "$root/baseline" "$root/candidate" "$RUNNER_TEMP/split-session-result"
+      - name: Keep only scoped machine-readable outcome and fixture evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: split-session-worker-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/split-session-sources/materialized.json
+            ${{ runner.temp }}/split-session-result/report.json
+            ${{ runner.temp }}/split-session-result/*.png
+            ${{ runner.temp }}/split-session-result/*-build.log
+          if-no-files-found: warn
+          retention-days: 7
