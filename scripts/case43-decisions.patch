@@ -1,0 +1,351 @@
+diff --git a/case43-diagnostic-only.js b/case43-diagnostic-only.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..436f970b8ceea11106880e061b2be393fa596fb4
+--- /dev/null
++++ b/case43-diagnostic-only.js
+@@ -0,0 +1,25 @@
++// Disposable diagnostic build ONLY. No runtime messages, storage, network, tab queries or console.
++// Activation requires the runner's existing worker debugger and its exact loopback fixture.
++// Only non-identifying enum counters may leave this in-memory ring.
++import { COUNTERS } from './case43-diagnostic-schema.js';
++const idx=new Map(COUNTERS.map((s,i)=>[s,i])); const CAP=96;
++let scope, done=[], overflow=0, seq=0, noIdentity=0, unsafe=0, generation=0;
++const positive=x=>Number.isSafeInteger(x)&&x>0;
++export function bindCase43(config) {
++ if(!config||Object.keys(config).sort().join(',')!=='alpha,base,sourceA,windowA'||!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(config.base)||Number(config.base.split(':').at(-1))>65535||![config.alpha,config.sourceA,config.windowA].every(positive)||config.alpha===config.sourceA)throw Error('Invalid disposable fixture scope');
++ if(scope&&Object.keys(config).some(k=>config[k]!==scope[k]))throw Error('Cannot rebind scope');
++ scope=Object.freeze({...config});return true;
++}
++export function case43Start(tabs) {
++ if(!scope||!Array.isArray(tabs))return null;
++ const {windowA,sourceA,alpha,base}=scope, current=tabs.filter(t=>t?.windowId===windowA);
++ const uriAllowed=s=>s==='about:blank'||s==='chrome://newtab/'||typeof s==='string'&&s.startsWith(base+'/');
++ if(!current.some(t=>t.id===sourceA&&t.url===base+'/current-navigation')||!current.some(t=>t.id===alpha&&t.url===base+'/alpha')){noIdentity=Math.min(10000,noIdentity+1);return null;}
++ if(current.some(t=>t.incognito!==false||!uriAllowed(t.url)||t.pendingUrl&&!uriAllowed(t.pendingUrl))){unsafe=Math.min(10000,unsafe+1);return null;}
++ const values=new Array(COUNTERS.length).fill(0), startGeneration=generation; let sealed=false;
++ const hit=(tag,n=1)=>{const k=idx.get(tag);if(!sealed&&k!==undefined&&Number.isSafeInteger(n)&&n>=0&&n<=10000)values[k]=Math.min(10000,values[k]+n);};
++ hit('persist');return {isTarget:w=>w===windowA,hit,finish(){if(sealed||!scope||generation!==startGeneration)return;hit('final');sealed=true;if(done.length===CAP){done.shift();overflow=Math.min(10000,overflow+1);}done.push([++seq,...values]);}};
++}
++export function drainCase43() {const value={version:1,overflow,noIdentity,unsafe,records:done};done=[];overflow=0;noIdentity=0;unsafe=0;return value;}
++export function endCase43() {scope=null;done=[];overflow=0;noIdentity=0;unsafe=0;generation++;}
++if(typeof ServiceWorkerGlobalScope!=='undefined' && globalThis instanceof ServiceWorkerGlobalScope && globalThis.location?.pathname==='/background.js' && globalThis.chrome?.runtime?.id)Object.defineProperty(globalThis,'__case43TestCollector',{configurable:false,writable:false,value:Object.freeze({bind:bindCase43,drain:drainCase43,end:endCase43})});
+diff --git a/case43-diagnostic-schema.js b/case43-diagnostic-schema.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c4675abbee2471255e1db210ced543d1cdfbf04
+--- /dev/null
++++ b/case43-diagnostic-schema.js
+@@ -0,0 +1 @@
++export const COUNTERS=Object.freeze(['persist','atProjectionBoundary','priorError','skip','layoutDeferred','runtimePendingCount','retiredCount','pendingOverlap','retiredOverlap','excludedMember','explicitCurrent','fullCurrent','eligible','terminal','urlDefers','excludedTransient','excludedLayout','syncOff','syncOn','mappedBefore','partitionSeen','newPartition','existingPartition','excludedPartition','missingPartition','blockedSplit','groupCall','groupResult','mappedAfter','written','caught','final']);
+diff --git a/durable-today-layout.js b/durable-today-layout.js
+index 68b8c094211d9fd9f1e297e9f1010c6afced231f..375355c4ca528635ada33e2c36442f4e61d44233 100644
+--- a/durable-today-layout.js
++++ b/durable-today-layout.js
+@@ -268,9 +268,15 @@ export function needsExplicitSubsetChoice(store,tab) {
+ }
+ // Reserve possible restoring windows from cosmetic native projection. This is
+ // only a deferral, never evidence authorizing membership or historical identity.
+-export function pendingLayoutWindowIds(store,tabs,epochs=[]) {
+-    const urls=new Set((store.durableLayout?.cohorts||[]).filter(c=>store.layoutPending?.has(c.id)||layoutRetired(store.durableLayout,c)).flatMap(c=>c.signature.map(t=>t.url)));
++export function pendingLayoutWindowIds(store,tabs,epochs=[],trace=null) {
++    const pendingUrls=trace?new Set():null, retiredUrls=trace?new Set():null;
++    const urls=new Set((store.durableLayout?.cohorts||[]).filter(c=>store.layoutPending?.has(c.id)||layoutRetired(store.durableLayout,c)).flatMap(c=>{
++        if(trace){const retired=layoutRetired(store.durableLayout,c),pending=store.layoutPending?.has(c.id);if(retired)trace.hit('retiredCount');if(pending)trace.hit('runtimePendingCount');
++          for(const t of c.signature){if(retired)retiredUrls.add(t.url);if(pending)pendingUrls.add(t.url);}}
++        return c.signature.map(t=>t.url);
++    }));
+     const current=new Set((store.durableLayout?.cohorts||[]).filter(c=>!layoutRetired(store.durableLayout,c)&&c.explicitOnly&&c.binding&&!store.layoutPending?.has(c.id)).map(c=>c.binding.windowId));
++    for(const w of current)if(trace?.isTarget(w))trace.hit('explicitCurrent');
+     // Ordinary full-window captures are current authority too. Release only an
+     // exact live binding, never a window-ID or URL-only historical match. A
+     // subset cannot authorize projection of its unproven neighbours.
+@@ -286,9 +292,14 @@ export function pendingLayoutWindowIds(store,tabs,epochs=[]) {
+                 const tab=w.tabs[c.signature.findIndex(t=>t.index===p.index)],space=root(store,p);
+                 return tab&&space?.temporaryTabs.includes(tab.id)
+                     &&store.spaces.filter(s=>s.temporaryTabs.includes(tab.id)||s.spaceBookmarks.includes(tab.id)).length===1;
+-            }))current.add(w.id);
++            })){current.add(w.id);if(trace?.isTarget(w.id))trace.hit('fullCurrent');}
+     }
+-    return new Set(tabs.filter(t=>eligible(store,t)&&(terminalLayoutRefusal(store,t)||urls.has(t.url)&&!current.has(t.windowId))).map(t=>t.windowId));
++    return new Set(tabs.filter(t=>{
++        if(!eligible(store,t))return false;
++        const target=trace?.isTarget(t.windowId);if(target)trace.hit('eligible');
++        if(terminalLayoutRefusal(store,t)){if(target)trace.hit('terminal');return true;}
++        const defer=urls.has(t.url)&&!current.has(t.windowId);if(target&&defer){trace.hit('urlDefers');if(pendingUrls.has(t.url))trace.hit('pendingOverlap');if(retiredUrls.has(t.url))trace.hit('retiredOverlap');}return defer;
++    }).map(t=>t.windowId));
+ }
+ function partial(w,c) {
+     let cursor=0;
+diff --git a/scripts/build-case43-runner.mjs b/scripts/build-case43-runner.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1cf0d73c839e9e4846a2d01269680a213c9cfb83
+--- /dev/null
++++ b/scripts/build-case43-runner.mjs
+@@ -0,0 +1,58 @@
++// Builds separate diagnostic copies; original paired suite and its frozen CI checks stay intact.
++import {readFile,writeFile} from 'node:fs/promises';import {createHash} from 'node:crypto';import assert from 'node:assert/strict';
++const root=new URL('../',import.meta.url);const changes=[
++  {
++    "source": "scripts/paired-chrome-smoke.mjs",
++    "target": "scripts/.case43-paired-chrome-smoke.mjs",
++    "edits": [
++      [
++        "import { captureNativeSplitWindow } from './paired-chrome-native-split-capture.mjs';\nimport { exerciseManagementScroll } from './paired-chrome-management-scroll.mjs';\nimport { exerciseTodayCreationOrder, serveTodayOrderFixture, observeTodayOrderGroupConsole } from './paired-chrome-today-order.mjs';\nimport { exerciseTodayMove, serveTodayMoveFixture } from './paired-chrome-today-move.mjs';\nimport { exerciseSavedMove, serveSavedMoveFixture } from './paired-chrome-saved-move.mjs';\n",
++        "import { captureNativeSplitWindow } from './paired-chrome-native-split-capture.mjs';\nimport { exerciseManagementScroll } from './paired-chrome-management-scroll.mjs';\nimport { exerciseTodayCreationOrder, serveTodayOrderFixture, observeTodayOrderGroupConsole } from './.case43-paired-chrome-today-order.mjs';\nimport { exerciseTodayMove, serveTodayMoveFixture } from './paired-chrome-today-move.mjs';\nimport { exerciseSavedMove, serveSavedMoveFixture } from './paired-chrome-saved-move.mjs';\n"
++      ],
++      [
++        "    validateChromeLaunchArguments, validateNamespaceLaunchEnvironment, validateChromeNamespaceSandboxStatus } from './paired-chrome-sandbox.mjs';\n\n// BEGIN passive Today-order console adapter\nasync function observeTodayOrderConsole() {\n",
++        "    validateChromeLaunchArguments, validateNamespaceLaunchEnvironment, validateChromeNamespaceSandboxStatus } from './paired-chrome-sandbox.mjs';\n\nimport { assertDisposableTraceScope, captureDecisionPhase } from './case43-diagnostic-host.mjs';\nimport { COUNTERS as case43Counters } from '../case43-diagnostic-schema.js';\nconst captureCase43=async phase=>{\n    // This is an intentionally instrumented copy, never a production acceptance run.\n    const scope=assertDisposableTraceScope({env:process.env,runMode:report.runMode,profile,launchOptions,address:server.address(),fixture});\n    const decision=await captureDecisionPhase({phase,scope,targets:browser.targets(),workerUrl:'chrome-extension://'+arcifyId+'/background.js',existingSession:t=>networkTargets.get(t)});\n    const log=report.case43DecisionTrace??={schema:1,counters:[...case43Counters],batches:[],workerReloadGap:true};\n    if(log.batches.length>=18)throw Error('Unexpected duplicate phase or trace overflow.');\n    log.batches.push(decision);\n    await writeFile(resolve(OUTPUT,'case43-decisions.json'),JSON.stringify(log));\n};\n// BEGIN passive Today-order console adapter\nasync function observeTodayOrderConsole() {\n"
++      ],
++      [
++        "        record:async observation => { report.todayMoveSyncOn = observation; await saveReport(); } }));\n    await step(stepNames[42], () => exerciseTodayCreationOrder({ apiPage:arcifyOptions,nativeSidebar:nativeTodayMoveSidebar,pageForUrl,ui,screenshot,\n        snapshot,bridge,poll,fixture,arcifyId,spotlightId,peerPage:spotlightOptions,groupSync:false,observeGroupConsole:observeTodayOrderConsole,reloadArcify:()=>reloadPairedExtension('arcify'),\n        record:async observation => { report.todayOrderSyncOff = observation; await saveReport(); } }));\n    await step(stepNames[43], () => exerciseTodayCreationOrder({ apiPage:arcifyOptions,nativeSidebar:nativeTodayMoveSidebar,pageForUrl,ui,screenshot,\n        snapshot,bridge,poll,fixture,arcifyId,spotlightId,peerPage:spotlightOptions,groupSync:true,observeGroupConsole:observeTodayOrderConsole,reloadArcify:()=>reloadPairedExtension('arcify'),\n        record:async observation => { report.todayOrderSyncOn = observation; await saveReport(); } }));\n    await step(stepNames[44], () => exerciseSavedMove({ apiPage:arcifyOptions,nativeSidebar:nativeTodayMoveSidebar,newTabPage,openSavedPage:openSavedMovePage,pageForUrl,ui,screenshot,\n",
++        "        record:async observation => { report.todayMoveSyncOn = observation; await saveReport(); } }));\n    await step(stepNames[42], () => exerciseTodayCreationOrder({ apiPage:arcifyOptions,nativeSidebar:nativeTodayMoveSidebar,pageForUrl,ui,screenshot,\n        snapshot,bridge,poll,fixture,arcifyId,spotlightId,peerPage:spotlightOptions,captureCase43,groupSync:false,observeGroupConsole:observeTodayOrderConsole,reloadArcify:()=>reloadPairedExtension('arcify'),\n        record:async observation => { report.todayOrderSyncOff = observation; await saveReport(); } }));\n    await step(stepNames[43], () => exerciseTodayCreationOrder({ apiPage:arcifyOptions,nativeSidebar:nativeTodayMoveSidebar,pageForUrl,ui,screenshot,\n        snapshot,bridge,poll,fixture,arcifyId,spotlightId,peerPage:spotlightOptions,captureCase43,groupSync:true,observeGroupConsole:observeTodayOrderConsole,reloadArcify:()=>reloadPairedExtension('arcify'),\n        record:async observation => { report.todayOrderSyncOn = observation; await saveReport(); } }));\n    await step(stepNames[44], () => exerciseSavedMove({ apiPage:arcifyOptions,nativeSidebar:nativeTodayMoveSidebar,newTabPage,openSavedPage:openSavedMovePage,pageForUrl,ui,screenshot,\n"
++      ]
++    ],
++    "sourceHash": "53f08159602ca66cb31a299e37b624f311748989f06d4f1cc0b9aae6abe20b68"
++  },
++  {
++    "source": "scripts/paired-chrome-today-order.mjs",
++    "target": "scripts/.case43-paired-chrome-today-order.mjs",
++    "edits": [
++      [
++        "/** Browser is supplied by the approved sandboxed CI runner, never launched here. */\nexport async function exerciseTodayCreationOrder({ apiPage, nativeSidebar, pageForUrl, ui, screenshot, snapshot, bridge, poll,\n    fixture, arcifyId, spotlightId, peerPage, reloadArcify, groupSync, observeGroupConsole = () => observeTodayOrderGroupConsole(null), record = async () => {} }) {\n    assert.equal(process.env.GITHUB_ACTIONS, 'true'); assert.equal(process.env.CI, 'true'); assert.notEqual(process.getuid?.(), 0);\n    const nonce = randomBytes(16).toString('hex'), windowId = fixture.windowA, base = `${fixture.base}/today-order/${nonce}`;\n",
++        "/** Browser is supplied by the approved sandboxed CI runner, never launched here. */\nexport async function exerciseTodayCreationOrder({ apiPage, nativeSidebar, pageForUrl, ui, screenshot, snapshot, bridge, poll,\n    fixture, arcifyId, spotlightId, peerPage, reloadArcify, groupSync, captureCase43=async()=>{}, observeGroupConsole = () => observeTodayOrderGroupConsole(null), record = async () => {} }) {\n    assert.equal(process.env.GITHUB_ACTIONS, 'true'); assert.equal(process.env.CI, 'true'); assert.notEqual(process.getuid?.(), 0);\n    const nonce = randomBytes(16).toString('hex'), windowId = fixture.windowA, base = `${fixture.base}/today-order/${nonce}`;\n"
++      ],
++      [
++        "    };\n    try {\n        await option('syncTabGroups', groupSync); await option('todayNewTabsAtTop', true); await option('invertTabOrder', false);\n        folder = await apiPage.evaluate(async ({ nonce, base }) => {\n            const root = (await chrome.bookmarks.search({ title: 'Arcify' })).find(node => !node.url); if (!root) throw new Error('Missing exact Arcify root.');\n",
++        "    };\n    try {\n        await captureCase43(groupSync?'43-bind':'42-bind');\n        await option('syncTabGroups', groupSync); await captureCase43(groupSync?'43-after-settings':'42-after-settings');\n        await option('todayNewTabsAtTop', true); await option('invertTabOrder', false);\n        folder = await apiPage.evaluate(async ({ nonce, base }) => {\n            const root = (await chrome.bookmarks.search({ title: 'Arcify' })).find(node => !node.url); if (!root) throw new Error('Missing exact Arcify root.');\n"
++      ],
++      [
++        "        await waitForTodayMoveHelperCleanup({ read, poll, closedHelper: removedLauncher });\n        await native.page.evaluate(installTodayOrderTrace); await settle([]);\n        sourceId = await created('browser-api-standalone-top', () => apiPage.evaluate(options => chrome.tabs.create(options), { windowId, url: `${base}/source`, active: false }), { expectedUrl: `${base}/source` });\n        sourcePage = await pageForUrl(`${base}/source`); await sourcePage.waitForSelector('#today-order-child');\n        const second = await created('second-browser-standalone-top', () => apiPage.evaluate(options => chrome.tabs.create(options), { windowId, url: `${base}/second`, active: false }), { expectedUrl: `${base}/second` });\n",
++        "        await waitForTodayMoveHelperCleanup({ read, poll, closedHelper: removedLauncher });\n        await native.page.evaluate(installTodayOrderTrace); await settle([]);\n        if(groupSync)await captureCase43('43-before-first');\n        try {sourceId = await created('browser-api-standalone-top', () => apiPage.evaluate(options => chrome.tabs.create(options), { windowId, url: `${base}/source`, active: false }), { expectedUrl: `${base}/source` });}finally{if(groupSync)await captureCase43('43-after-first');}\n        sourcePage = await pageForUrl(`${base}/source`); await sourcePage.waitForSelector('#today-order-child');\n        const second = await created('second-browser-standalone-top', () => apiPage.evaluate(options => chrome.tabs.create(options), { windowId, url: `${base}/second`, active: false }), { expectedUrl: `${base}/second` });\n"
++      ],
++      [
++        "            globalThis.__stopTodayOrderReloadEvents = () => { chrome.tabs.onCreated.removeListener(created); chrome.tabs.onRemoved.removeListener(removed); };\n        });\n        const reloaded = await reloadArcify(); apiPage = reloaded.arcifyOptions;\n        const observerAfter = await peerPage.evaluate(readFixturePageIdentity);\n        reloadDiagnostic.proof = { name: 'arcify', controlWindowId, lifecycle: reloaded.evidence, observerBefore, observerAfter };\n",
++        "            globalThis.__stopTodayOrderReloadEvents = () => { chrome.tabs.onCreated.removeListener(created); chrome.tabs.onRemoved.removeListener(removed); };\n        });\n        if(!groupSync)await captureCase43('42-before-reload');\n        const reloaded = await reloadArcify(); apiPage = reloaded.arcifyOptions;\n        if(!groupSync)await captureCase43('42-after-reload');\n        const observerAfter = await peerPage.evaluate(readFixturePageIdentity);\n        reloadDiagnostic.proof = { name: 'arcify', controlWindowId, lifecycle: reloaded.evidence, observerBefore, observerAfter };\n"
++      ],
++      [
++        "            }\n        ], primaryError, event => checkpoint(event.phase, { errors: event.errors }));\n    }\n}\n",
++        "            }\n        ], primaryError, event => checkpoint(event.phase, { errors: event.errors }));\n        await captureCase43(groupSync?'43-done':'42-done');\n    }\n}\n"
++      ]
++    ],
++    "sourceHash": "e67cbd60cc42e6747a7322c61d1d5cdf5ff95950107a03384a5ef4baa3ff84c1"
++  }
++];
++for(const v of changes){
++ const source=await readFile(new URL(v.source,root),'utf8');
++ assert.equal(createHash('sha256').update(source).digest('hex'),v.sourceHash,'Unexpected original fixture source');
++ let generated=source;
++ for(const [old,replacement] of v.edits){assert.equal(generated.split(old).length,2,'Need one exact insertion site');generated=generated.replace(old,()=>replacement);}
++ await writeFile(new URL(v.target,root),generated);
++}
++console.log('Generated two test-only diagnostic copies; original paired suite unchanged.');
+diff --git a/scripts/case43-diagnostic-host.mjs b/scripts/case43-diagnostic-host.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a414e98e21cf3b7a15c901b7ffe100c97b21cbd
+--- /dev/null
++++ b/scripts/case43-diagnostic-host.mjs
+@@ -0,0 +1,32 @@
++// Test-only adapter. No new debugger/network/control connection, Chrome API reads or profile writes.
++import assert from 'node:assert/strict';
++import {resolve,dirname,basename} from 'node:path';
++import {COUNTERS} from '../case43-diagnostic-schema.js';
++export const PHASES=Object.freeze(['42-bind','42-before-reload','42-after-reload','42-after-settings','42-done','43-bind','43-after-settings','43-before-first','43-after-first','43-done']);
++export function assertDisposableTraceScope({env,runMode,profile,launchOptions,address,fixture}) {
++ assert.equal(env.GITHUB_ACTIONS,'true'); assert.equal(env.CI,'true');assert.equal(env.GITHUB_REPOSITORY,'calvwng/arcify');
++ assert.equal(env.GITHUB_EVENT_NAME,'push');assert.match(env.GITHUB_REF,/^refs\/heads\/diagnostic\/case43-projection-[0-9]{8}(?:-v[0-9]+)?$/);
++ assert.equal(env.ARCIFY_TEST_CASE43_DECISIONS,'1');assert.equal(runMode,'full');assert.equal(typeof env.RUNNER_TEMP,'string');assert(env.RUNNER_TEMP);
++ assert.equal(dirname(profile),resolve(env.RUNNER_TEMP));assert.match(basename(profile),/^paired-chrome-[A-Za-z0-9]{6}$/);assert.equal(launchOptions.userDataDir,profile);assert.equal(launchOptions.pipe,true);
++ assert.equal(address.address,'127.0.0.1');assert(Number.isSafeInteger(address.port)&&address.port>0&&address.port<=65535);
++ const {base,windowA,sourceA,alpha}=fixture;assert.equal(base,'http://127.0.0.1:'+address.port);assert([windowA,sourceA,alpha].every(x=>Number.isSafeInteger(x)&&x>0));assert.notEqual(alpha,sourceA);
++ return {base,windowA,alpha,sourceA};
++}
++export function safeDecisionBatch(x){
++ assert(x&&Object.keys(x).sort().join(',')==='noIdentity,overflow,records,unsafe,version'&&x.version===1&&[x.overflow,x.noIdentity,x.unsafe].every(v=>Number.isInteger(v)&&v>=0&&v<=10000));
++ assert(Array.isArray(x.records)&&x.records.length<=96);let last=0;
++ for(const row of x.records){assert(Array.isArray(row)&&row.length===1+COUNTERS.length&&Number.isSafeInteger(row[0])&&row[0]>last);
++ last=row[0];assert(row.slice(1).every(n=>Number.isInteger(n)&&n>=0&&n<=10000));}
++ return {version:1,overflow:x.overflow,noIdentity:x.noIdentity,unsafe:x.unsafe,records:x.records.map(r=>[...r])};
++}
++export async function captureDecisionPhase({phase,scope,targets,workerUrl,existingSession}) {
++ assert(PHASES.includes(phase));
++ const matches=targets.filter(t=>t.type()==='service_worker'&&t.url()===workerUrl);
++ if(matches.length!==1)return {phase,gap:'no-unique-existing-worker'};
++ const session=await existingSession(matches[0]);if(!session||session.detached)return {phase,gap:'no-existing-session'};
++ const mode=phase.endsWith('bind')||phase==='42-after-reload'?'bind':phase==='43-done'?'end':'drain';
++ const expr='(()=>{const hook=globalThis.__case43TestCollector;if(!hook)return null;'+(mode==='bind'?'hook.bind('+JSON.stringify(scope)+');':'')+'const data=hook.drain();'+(mode==='end'?'hook.end();':'')+'return data;})()';
++ let timer,value;try{const r=await Promise.race([session.send('Runtime.evaluate',{expression:expr,returnByValue:true}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('deadline')),1200);})]);if(r.exceptionDetails||!r.result?.value)return {phase,gap:'collector-unavailable'};value=safeDecisionBatch(r.result.value);}
++ catch{return {phase,gap:'collector-or-schema-failed'};}finally{clearTimeout(timer);}
++ return {phase,...value};  // No raw native ID, URL, origin, text, error, page/extension state or auth data.
++}
+diff --git a/space-store.js b/space-store.js
+index 01ecdddfb5ae31dc1e4ded8fba485dac2c77ec3f..a2ac0956fe93593224e64feb7345516e36fd155a 100644
+--- a/space-store.js
++++ b/space-store.js
+@@ -1,3 +1,4 @@
++import { case43Start } from './case43-diagnostic-only.js';
+ import { invalidateFocusConfirmation } from './split-focus-confirmation.js';
+ import { invalidateGeneralUndo } from './general-undo-state.js';
+ import { ArchiveStore } from './archive-store.js';
+@@ -531,6 +532,8 @@ export class SpaceStore {
+     }
+     async persistCore({ skipGroupSync = false, beforeWrite = null, savedMove = null, preserveRecoveryQueue = false, explicitLayoutIntentIds = [] } = {}) {
+         const tabs = new Map((await this.queryTabs({})).map(t => [t.id, t]));
++        const trace=case43Start([...tabs.values()]);
++        try {
+         this.liveTabs = tabs;
+         await stageDurableExhaustion(this,[...tabs.values()]);
+         const promotedCreations=[];
+@@ -664,13 +667,18 @@ export class SpaceStore {
+             await chrome.storage.session.set(spaceSessionUpdate);
+         }
+         if (transientChanged()) return retry();
+-        const pendingLayoutWindows=pendingLayoutWindowIds(this,[...tabs.values()],await explicitTodayEpochs(this));
++        trace?.hit('atProjectionBoundary');
++        const pendingLayoutWindows=pendingLayoutWindowIds(this,[...tabs.values()],await explicitTodayEpochs(this),trace);
++        if(skipGroupSync)trace?.hit('skip');
++        for(const w of pendingLayoutWindows)if(trace?.isTarget(w))trace.hit('layoutDeferred');
+         try { if (!skipGroupSync) await syncSpaceGroups(this.spaces, this.active, [...tabs.values()].filter(tab => this.isGlobalTab(tab)).map(tab => tab.id), {
+-            isExcludedTab: tab => this.isTransientTab(tab) || Boolean(this.favoriteStore?.recovery?.protects(tab)), isExcludedWindow: id => this.isTransientWindow(id),
++            isExcludedTab: tab => {const excluded=this.isTransientTab(tab)||Boolean(this.favoriteStore?.recovery?.protects(tab));if(excluded&&trace?.isTarget(tab.windowId))trace.hit('excludedMember');return excluded;}, isExcludedWindow: id => this.isTransientWindow(id),
++            case43Trace:trace,
+             isProjectionDeferredWindow: id => pendingLayoutWindows.has(id),
+             observeTab: tab => this.observeTab(tab), flushObserved: () => this.transientWindows?.flushObservedUnlocked()
+         }); }
+-        catch (error) { console.warn('Tab group sync deferred:', error); }
++        catch (error) { trace?.hit('caught'); console.warn('Tab group sync deferred:', error); }
++        }catch(error){trace?.hit('priorError');throw error;}finally{trace?.finish();}
+     }
+     async dispatch(message) {
+         if (message.action === 'activate') invalidateFocusConfirmation(this);
+diff --git a/tab-group-sync.js b/tab-group-sync.js
+index 1f4e93e14c305910d69b9274cafa0bd73e174ca7..7b0c78e47619e0459f07988346b8000212deab1a 100644
+--- a/tab-group-sync.js
++++ b/tab-group-sync.js
+@@ -38,15 +38,18 @@ export async function syncSpaceGroups(spaces, activeSpaces = {}, globalTabIds =
+     // Ownership promotion must eject only the exact Favorite, even when group
+     // projection is disabled; otherwise a prior collapsed group hides it.
+     await detachGlobalTabs(globalTabIds, options);
++    const trace=options.case43Trace, hit=(w,k,n=1)=>{if(trace?.isTarget(w))trace.hit(k,n);};
+     const { excluded, excludedWindow, query } = exclusionHooks({...options,
+-        isExcludedWindow:id=>options.isExcludedWindow?.(id)||options.isProjectionDeferredWindow?.(id)});
++        isExcludedWindow:id=>{const transient=options.isExcludedWindow?.(id);if(transient){hit(id,'excludedTransient');return transient;}const layout=options.isProjectionDeferredWindow?.(id);if(layout)hit(id,'excludedLayout');return layout;}});
+     const globalIds = new Set(globalTabIds);
+     const { syncTabGroups = false } = await chrome.storage.sync.get('syncTabGroups');
++    trace?.hit(syncTabGroups?'syncOn':'syncOff');
+     if (!syncTabGroups) {
+         await chrome.storage.session.set({ spaceGroupSplitDeferrals: [] });
+         return { deferred: [] };
+     }
+     const { spaceGroupProjection = {} } = await chrome.storage.session.get('spaceGroupProjection');
++    if(trace)for(const key of Object.keys(spaceGroupProjection)){const w=Number(key.split(':').at(-1));hit(w,'mappedBefore');}
+     const groups = await chrome.tabGroups.query({});
+     const tabs = await query({});
+     const byId = new Map(tabs.map(t => [t.id, t]));
+@@ -78,6 +81,7 @@ export async function syncSpaceGroups(spaces, activeSpaces = {}, globalTabIds =
+                 const peers = nativeSplits.filter(peer => peer.splitViewId === tab.splitViewId);
+                 return peers.length === 2 && peers.every(peer => ids.includes(peer.id));
+             });
++        if(excludedPartition)hit(windowId,'excludedPartition');if(missing)hit(windowId,'missingPartition');if(blocked)hit(windowId,'blockedSplit');
+         return { missing, blocked, excluded: excludedPartition, metadataSafe, activeMember: members.some(tab => tab.active),
+             activeGroupMember: targetMembers.some(tab => tab.active),
+             stillGrouped: members.every(tab => tab.groupId === groupId),
+@@ -88,6 +92,7 @@ export async function syncSpaceGroups(spaces, activeSpaces = {}, globalTabIds =
+         const members = [...space.spaceBookmarks, ...space.temporaryTabs].map(id => byId.get(id)).filter(t => t && !t.pinned && !globalIds.has(t.id) && !excluded(t));
+         const windows = [...new Set(members.map(t => t.windowId))];
+         for (const windowId of windows) {
++            hit(windowId,'partitionSeen');
+             if (excludedWindow(windowId)) continue;
+             // Recheck between spaces so disabling the setting stops a long projection.
+             if (!(await chrome.storage.sync.get('syncTabGroups')).syncTabGroups) return;
+@@ -96,7 +101,7 @@ export async function syncSpaceGroups(spaces, activeSpaces = {}, globalTabIds =
+             const ids = ordered.map(t => t.id);
+             let groupId = spaceGroupProjection[key];
+             const liveGroup = groups.find(g => g.id === groupId && g.windowId === windowId);
+-            if (!liveGroup) groupId = undefined;
++            if (!liveGroup) groupId = undefined;hit(windowId,liveGroup?'existingPartition':'newPartition');
+             const defer = () => {
+                 deferred.set(key, { spaceId: space.id, windowId, reason: 'native-split' });
+                 if (liveGroup) next[key] = liveGroup.id;
+@@ -119,7 +124,9 @@ export async function syncSpaceGroups(spaces, activeSpaces = {}, globalTabIds =
+                     state = await inspectPartition(windowId, ids, groupId);
+                     if (state.excluded || state.missing || state.blocked) { if (state.blocked) defer(); continue; }
+                 }
++                hit(windowId,'groupCall');
+                 groupId = await chrome.tabs.group({ tabIds: ids, ...(groupId === undefined ? { createProperties: { windowId } } : { groupId }) });
++                hit(windowId,'groupResult');
+             }
+             next[key] = groupId;
+             if (!windowGroups.has(windowId)) windowGroups.set(windowId, []);
+@@ -170,5 +177,6 @@ export async function syncSpaceGroups(spaces, activeSpaces = {}, globalTabIds =
+         }
+     }
+     await chrome.storage.session.set({ spaceGroupProjection: next, spaceGroupSplitDeferrals: [...deferred.values()] });
++    trace?.hit('written');if(trace)for(const key of Object.keys(next)){const w=Number(key.split(':').at(-1));hit(w,'mappedAfter');}
+     return { deferred: [...deferred.values()] };
+ }
+diff --git a/tests/unit/case43-diagnostic-only.test.js b/tests/unit/case43-diagnostic-only.test.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..0754a9dc8321a52743cd13134009fb4d65da7c7f
+--- /dev/null
++++ b/tests/unit/case43-diagnostic-only.test.js
+@@ -0,0 +1,60 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { COUNTERS } from '../../case43-diagnostic-schema.js';
++import {bindCase43,case43Start,drainCase43,endCase43} from '../../case43-diagnostic-only.js';
++import {safeDecisionBatch,assertDisposableTraceScope,captureDecisionPhase} from '../../scripts/case43-diagnostic-host.mjs';
++import {fixture} from './today-recovery-fixture.js';
++import {explicitTodayEpochs} from '../../explicit-today-ownership.js';
++import {pendingLayoutWindowIds} from '../../durable-today-layout.js';
++import {syncSpaceGroups} from '../../tab-group-sync.js';
++const scope={base:'http://127.0.0.1:31337',windowA:10,sourceA:1,alpha:2};const row=(id,url)=>({id,url,incognito:false,windowId:10});
++const tabs=()=>[row(1,scope.base+'/current-navigation'),row(2,scope.base+'/alpha')];
++const unpack=r=>Object.fromEntries(COUNTERS.map((k,i)=>[k,r[i+1]]));
++test('off by default, exact fixture and clean target only; no raw values in export',()=>{
++ endCase43();const list=tabs();assert.equal(case43Start(list),null);bindCase43(scope);
++ assert.equal(case43Start([...list,row(7,'https://private.example/secret')]),null);
++ assert.equal(case43Start(list.map(t=>({...t,incognito:true}))),null);assert.equal(case43Start(list.map(t=>({...t,id:t.id+100}))),null);
++ assert.equal(case43Start([...list,row(8,scope.base+'.other/secret')]),null);assert.equal(case43Start([...list,{...row(3,scope.base+'/test'),pendingUrl:'https://private.example/secret'}]),null);
++ const a=case43Start(list);assert(a);a.hit('https://private.example/secret');a.hit('groupCall','secret');a.hit('groupResult',4);a.finish();const d=safeDecisionBatch(drainCase43());assert.equal(d.unsafe,4);assert.equal(d.noIdentity,1);
++ assert.equal(unpack(d.records[0]).groupResult,4);assert(!JSON.stringify(d).includes('secret'));assert(!JSON.stringify(d).includes('127.0.0.1'));endCase43();
++});
++test('bounded ring, explicit drop count, stale scoped observations cannot be published after end',()=>{
++ bindCase43(scope);const stale=case43Start(tabs());for(let i=0;i<143;i++)case43Start(tabs()).finish();
++ const d=drainCase43();assert.equal(d.records.length,96);assert.equal(d.overflow,47);safeDecisionBatch(d);
++ endCase43();bindCase43(scope);stale.finish();assert.equal(drainCase43().records.length,0);endCase43();
++});
++test('scope limited to explicit own-fork diagnostic push and existing fresh runner/loopback fixture',()=>{
++ const cfg={env:{GITHUB_ACTIONS:'true',CI:'true',GITHUB_REPOSITORY:'calvwng/arcify',GITHUB_EVENT_NAME:'push',GITHUB_REF:'refs/heads/diagnostic/case43-projection-20261130',ARCIFY_TEST_CASE43_DECISIONS:'1',RUNNER_TEMP:'/tmp/r'},runMode:'full',profile:'/tmp/r/paired-chrome-ab1234',launchOptions:{userDataDir:'/tmp/r/paired-chrome-ab1234',pipe:true},address:{address:'127.0.0.1',port:31337},fixture:scope};
++ assert.deepEqual(assertDisposableTraceScope(cfg),scope);
++ for(const [k,v] of [['GITHUB_REPOSITORY','others/arcify'],['GITHUB_REF','refs/heads/main'],['GITHUB_EVENT_NAME','pull_request'],['ARCIFY_TEST_CASE43_DECISIONS',''],['RUNNER_TEMP','/other']])assert.throws(()=>assertDisposableTraceScope({...cfg,env:{...cfg.env,[k]:v}}));
++ for(const other of [{profile:'/home/Cal/Profile'},{fixture:{...scope,base:'https://private.example'}},{runMode:'native-split'},{address:{address:'0.0.0.0',port:31337}}])assert.throws(()=>assertDisposableTraceScope({...cfg,...other}));
++});
++test('scrubs unknown output, never acquires/wakes a replacement worker, makes only one existing session read',async()=>{
++ const target={type:()=> 'service_worker',url:()=> 'trusted'},base={phase:'42-bind',scope,workerUrl:'trusted',targets:[target]};let n=0;
++ const bad=await captureDecisionPhase({...base,existingSession:()=>({send:async(cmd)=>{assert.equal(cmd,'Runtime.evaluate');n++;return{result:{value:{records:['raw.url/unsafe']}}};}})});assert.equal(n,1);assert.deepEqual(bad,{phase:'42-bind',gap:'collector-or-schema-failed'});
++ const no=await captureDecisionPhase({...base,targets:[],existingSession:()=>assert.fail('no attempt')});assert.equal(no.gap,'no-unique-existing-worker');assert.throws(()=>safeDecisionBatch({...drainCase43(),raw:'secret'}));
++});
++test('actual production gates come through for fully current vs pending URL overlap without changing decisions',async()=>{
++ const f=fixture({syncGroups:true});await f.store.persist();const current=f.store.durableLayout.cohorts.find(c=>c.binding?.windowId===10), historical=structuredClone(current);
++ historical.id='history';historical.binding=null;f.store.durableLayout.cohorts.push(historical);f.store.layoutPending.add(historical.id);
++ const epochs=await explicitTodayEpochs(f.store);bindCase43(scope);
++ for(const mode of ['current','pending']){
++  if(mode==='pending')current.contextSubset=true;
++  const tr=case43Start(tabs());const baseline=pendingLayoutWindowIds(f.store,f.tabs,epochs);const observed=pendingLayoutWindowIds(f.store,f.tabs,epochs,tr);assert.deepEqual(observed,baseline);tr.finish();
++  const o=unpack(safeDecisionBatch(drainCase43()).records[0]);assert(o.runtimePendingCount>0);if(mode==='current'){assert(o.fullCurrent>0);assert.equal(o.urlDefers,0);}else{assert(o.urlDefers>0);assert(o.pendingOverlap>0);assert.equal(o.retiredOverlap,0);}
++ }
++ endCase43();
++});
++test('actual group writer differentiates silent window exclusion and normal group writing',async()=>{
++ const make=()=>{const f=fixture({syncGroups:true});for(const t of f.tabs)if(t.windowId===10)Object.assign(t,{incognito:false,url:scope.base+({1:'/current-navigation',2:'/alpha'}[t.id]||'/ordinary')});return f;};
++ bindCase43(scope);for(const defer of [true,false]){
++  const f=make();const tr=case43Start(f.tabs);await syncSpaceGroups(f.store.spaces,f.store.active,[],{case43Trace:tr,isProjectionDeferredWindow:w=>w===10&&defer});tr.finish();
++  const o=unpack(drainCase43().records[0]);assert.equal(o.syncOn,1);assert.equal(o.written,1);if(defer){assert(o.excludedLayout>0);assert.equal(o.groupCall,0);}else{assert(o.groupCall>0);assert.equal(o.groupCall,o.groupResult);assert(o.mappedAfter>0);}
++ }endCase43();
++});
++test('end-to-end in-memory store persist distinguishes explicit skip from ordinary project, normal realms have no control hook',async()=>{
++ assert.equal(globalThis.__case43TestCollector,undefined);
++ const f=fixture({syncGroups:true});for(const t of f.tabs)if(t.windowId===10)Object.assign(t,{incognito:false,url:scope.base+({1:'/current-navigation',2:'/alpha'}[t.id]||'/ordinary')});
++ bindCase43(scope);await f.store.persist({skipGroupSync:true});let batch=safeDecisionBatch(drainCase43());let o=unpack(batch.records.at(-1));assert(o.persist&&o.atProjectionBoundary&&o.skip&&o.final&&!o.syncOn&&!o.groupCall);
++ await f.store.persist();batch=safeDecisionBatch(drainCase43());o=unpack(batch.records.at(-1));assert(o.persist&&o.atProjectionBoundary&&o.syncOn&&o.groupCall&&o.groupResult&&o.mappedAfter&&!o.skip&&!o.priorError);endCase43();
++});

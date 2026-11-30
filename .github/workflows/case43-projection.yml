@@ -1,0 +1,112 @@
+name: 'Case 43: isolated projection decisions'
+on:
+  push:
+    branches: [diagnostic/case43-projection-20261130]
+permissions:
+  contents: read
+jobs:
+  one-pass:
+    if: github.repository == 'calvwng/arcify' && github.event.created == true && github.event.deleted == false && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    env:
+      CI: 'true'
+      ARCIFY_TEST_CASE43_DECISIONS: '1'
+      ARCIFY_PAIRED_RUN_MODE: full
+      ARCIFY_TEST_HEAD: e450979184b35a3ac7e2353595e441e14bad5755
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          path: diag
+      - uses: actions/checkout@v4
+        with:
+          ref: e450979184b35a3ac7e2353595e441e14bad5755
+          persist-credentials: false
+          path: arcify
+      - uses: actions/checkout@v4
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          persist-credentials: false
+          path: arcify-spotlight
+      - name: Verify parent, source tree and supplemental-only branch
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/diagnostic/case43-projection-20261130
+          jq -e --arg sha "$GITHUB_SHA" '.created == true and .deleted == false and .before == "0000000000000000000000000000000000000000" and .after == $sha' "$GITHUB_EVENT_PATH" >/dev/null
+          test "$(git -C diag rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C diag rev-list --parents -n 1 HEAD | wc -w)" = 2
+          test "$(git -C diag rev-parse HEAD^)" = "$ARCIFY_TEST_HEAD"
+          test "$(git -C arcify rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          test "$(git -C arcify rev-parse HEAD^{tree})" = 79aac5acb80f5ce95294b48aa912c691c4f0fced
+          test "$(git -C arcify-spotlight rev-parse HEAD)" = c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          test "$(git -C diag diff --name-status --no-renames HEAD^ HEAD | cut -f1 | sort -u)" = A
+          printf '%s\n' .github/workflows/case43-projection.yml scripts/case43-decisions.patch > "$RUNNER_TEMP/allow"
+          git -C diag diff --name-only HEAD^ HEAD | LC_ALL=C sort | diff -u "$RUNNER_TEMP/allow" -
+          echo 'a6747fcebc31b0e90ca406c15960a40456dcaa8855bdb54b77d4ab9d81f45563  diag/scripts/case43-decisions.patch' | sha256sum -c -
+          git -C arcify apply --check --index ../diag/scripts/case43-decisions.patch
+          git -C arcify apply --index ../diag/scripts/case43-decisions.patch
+          test "$(git -C arcify write-tree)" = 5bb62b63d20af952d05ecd36376c584270bb7cc8
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+      - name: Install locked dependencies and build test-only profile
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          set -euo pipefail
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+          node --test arcify/tests/unit/case43-diagnostic-only.test.js
+          npm test --prefix arcify/scripts/paired-chrome-runtime
+          node arcify/scripts/build-case43-runner.mjs
+          node --check arcify/scripts/.case43-paired-chrome-smoke.mjs
+          node --check arcify/scripts/.case43-paired-chrome-today-order.mjs
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+      - name: 'Run unchanged browser case sequence, retain only bounded aggregate decisions'
+        id: probe
+        working-directory: arcify
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          # Raw original fixture logs, profile, screenshots, and report remain on runner, never uploaded.
+          # A case failure is preserved; do not repeat input or mask its exit code.
+          xvfb-run --auto-servernum node scripts/.case43-paired-chrome-smoke.mjs ../arcify-spotlight > "$RUNNER_TEMP/case43-ephemeral-console.log" 2>&1
+      - name: Validate restricted export; no raw browser data
+        if: always()
+        working-directory: arcify
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/case43-only"
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';import {readFile,writeFile} from 'node:fs/promises';
+          import {COUNTERS} from './case43-diagnostic-schema.js';import {safeDecisionBatch,PHASES} from './scripts/case43-diagnostic-host.mjs';
+          const j=JSON.parse(await readFile('test-results/paired-chrome/case43-decisions.json','utf8'));
+          assert.equal(j.schema,1);assert.deepEqual(j.counters,COUNTERS);assert.equal(j.workerReloadGap,true);assert(Array.isArray(j.batches)&&j.batches.length>0&&j.batches.length<=18);
+          const gaps=['no-unique-existing-worker','no-existing-session','collector-unavailable','collector-or-schema-failed'];
+          const out=j.batches.map(({phase,...b})=>{assert(PHASES.includes(phase));if(Object.keys(b).length===1&&gaps.includes(b.gap))return {phase,gap:b.gap};return {phase,...safeDecisionBatch(b)};});
+          const report=JSON.parse(await readFile('test-results/paired-chrome/report.json','utf8'));
+          const c=report.checks.find(x=>x.caseIndex===43);assert(c&&['passed','failed','not_run'].includes(c.status));
+          assert.equal(report.environment.arcifyHead,process.env.ARCIFY_TEST_HEAD);assert.equal(report.environment.spotlightHead,'c3e4e4d374136e608d447716c0321b32b2aa8cfb');assert.equal(report.environment.chromeSandbox.validated,true);
+          const required=['42-bind','42-before-reload','42-after-reload','42-done','43-bind','43-after-settings','43-before-first','43-after-first'];
+          const critical=out.filter(b=>['43-after-settings','43-before-first','43-after-first'].includes(b.phase));
+          const missingRequired=required.filter(p=>out.filter(b=>b.phase===p&&!b.gap).length!==1);
+          const droppedCritical=critical.some(b=>b.gap||b.overflow>0||b.noIdentity>0||b.unsafe>0);
+          const reachedBoundary=critical.some(b=>b.records?.some(r=>r[COUNTERS.indexOf('atProjectionBoundary')+1]>0));
+          const complete=missingRequired.length===0&&!droppedCritical&&reachedBoundary;
+          const result={schema:1,coverage:{missingRequired,droppedCritical,reachedBoundary,complete},productBase:process.env.ARCIFY_TEST_HEAD,diagnosticHead:process.env.GITHUB_SHA,expectedWorkerReplacementBlindInterval:true,case43Status:c.status,counters:COUNTERS,batches:out};
+          await writeFile(process.env.RUNNER_TEMP+'/case43-only/decision-tallies.json',JSON.stringify(result));
+          assert(complete,'Incomplete decisions around the original entry point; preserve partial aggregate artifact, not a diagnosis');
+          NODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: case43-decisions-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/case43-only/decision-tallies.json
+          if-no-files-found: warn
+          retention-days: 7
