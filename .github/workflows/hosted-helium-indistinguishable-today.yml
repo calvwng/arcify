@@ -1,0 +1,36 @@
+name: Hosted Windows Helium 0.22.6.1 Today close and refill
+on:
+  push:
+    branches: [diagnostic/helium-02261-today-refill-20261204]
+permissions:
+  contents: read
+jobs:
+  helium-today:
+    if: github.repository == 'calvwng/arcify' && github.ref == 'refs/heads/diagnostic/helium-02261-today-refill-20261204'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - run: npm ci
+      - run: npm run build
+      - name: Fetch and verify the pinned Helium ZIP
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'helium_0.22.6.1_x64-windows.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'arcify-helium-0.22.6.1'
+          Invoke-WebRequest 'https://github.com/imputnet/helium-windows/releases/download/0.22.6.1/helium_0.22.6.1_x64-windows.zip' -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() -ne 'e8c2e72adfedf0b8c0ccf32f473b4c978d23f4d84834c10fa09393987327f5b6') { throw 'Unexpected Helium ZIP digest' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $bins = @(Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object { $_.Name -in @('chrome.exe', 'helium.exe') })
+          if ($bins.Count -ne 1) { throw 'Cannot identify exactly one Helium executable' }
+          if ($bins[0].VersionInfo.FileVersion -notmatch '^0\.22\.6\.1(\D|$)') { throw 'Unexpected Helium executable version' }
+          "HELIUM_BIN=$($bins[0].FullName)" >> $env:GITHUB_ENV
+      - run: node scripts/hosted-helium-indistinguishable-today.mjs
