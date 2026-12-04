@@ -536,3 +536,59 @@ test('newer same-route review invalidates older exact token, including its Open 
  await assert.rejects(f.action('openNew',{candidateToken:old.openNewToken}));noCreates(f);
  assert.deepEqual((await f.action('focusExisting',{candidateToken:fresh.candidates[0].candidateToken})).tabIds,[101,102]);
 });
+
+const selectColdReview = (f, review, action) => f.action(action, {
+    candidateToken: action === 'focusExisting' ? review.candidates[0].candidateToken : review.openNewToken
+});
+for (const action of ['focusExisting', 'openNew']) {
+    test(`ordinary review: unrelated titles and icons in another window keep ${action} usable`, async () => {
+        const f = await coldReview();
+        const other = {...f.tabs[2], id: 45, windowId: 21, index: 0, active: true};
+        f.tabs.push(other);
+        const review = await f.action('activate');
+        assert.equal(review.openReview, true);
+        for (const change of [{title: 'Other page'}, {favIconUrl: 'https://page.test/favicon.ico'}]) {
+            Object.assign(other, change);
+            emitUpdate(other.id, change);
+        }
+        const result = await selectColdReview(f, review, action);
+        if (action === 'focusExisting') {
+            assert.deepEqual(result.tabIds, [101, 102]);
+            noCreates(f);
+            assert.deepEqual(f.effects.filter(e => e[0] === 'update').map(e => e[1]), [101]);
+            assert.equal(f.session[SPLIT_PIN_SESSION_KEY], undefined);
+        } else {
+            assert.deepEqual(result.tabIds, [104, 105]);
+            assert.equal(f.effects.filter(e => e[0] === 'create').length, 2);
+            assert.deepEqual(f.tabs.slice(0, 2).map(t => t.splitViewId), [70, 70]);
+        }
+    });
+    for (const event of ['navigation ABA', 'replacement', 'candidate title', 'mixed status/title', 'malformed cosmetic']) {
+        test(`ordinary review: ${event} invalidates ${action} even if final pair looks unchanged`, async () => {
+            const f = await coldReview(), review = await f.action('activate');
+            if (event === 'navigation ABA') {
+                emitUpdate(101, {url: 'https://else.test/'}); emitUpdate(101, {url: f.tabs[0].url});
+            } else if (event === 'replacement') {
+                chrome.tabs.onReplaced.callbacks.forEach(fn => fn(999, 101));
+            } else if (event === 'candidate title') {
+                emitUpdate(101, {title: 'Changed row'});
+            } else if (event === 'mixed status/title') {
+                emitUpdate(45, {title: 'Unrelated', status: 'loading'});
+            } else {
+                emitUpdate(45, {favIconUrl: null});
+            }
+            await assert.rejects(selectColdReview(f, review, action), /changed/);
+            noCreates(f);
+            assert.equal(f.effects.filter(e => e[0] === 'update').length, 0);
+            assert.equal(f.session[SPLIT_PIN_FOCUS_LINKS_KEY], undefined);
+        });
+    }
+}
+test('explicit Attach still invalidates on unrelated cosmetic updates after ordinary review', async () => {
+    const f = await coldReview();
+    await f.action('activate');
+    const strict = await f.action('attachCandidates');
+    emitUpdate(45, {title: 'Other page'});
+    await assert.rejects(f.action('attach', {candidateToken: strict.candidates[0].candidateToken}), /changed/);
+    noCreates(f);
+});

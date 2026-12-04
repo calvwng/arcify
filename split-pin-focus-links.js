@@ -21,20 +21,31 @@ const changed = () => new Error('This pair or saved pin changed. Reopen Attach o
 const keyOf = r => `${r.windowId}:${r.bookmarkId}`;
 const entry = t => ({ tabId: t.id, url: t.url, index: t.index, groupId: t.groupId, pinned: t.pinned, splitViewId: t.splitViewId });
 export const focusTarget = t => ({ pin: clone(t.pin), recipe: clone(t.recipe), bookmark: Object.fromEntries(['id','parentId','title','url'].map(k => [k,t.bookmark[k]])), space: { id: t.space.id, bookmarkFolderId: t.space.bookmarkFolderId } });
+// There is one current chooser per worker/store. Starting another one retires
+// all earlier tokens and in-flight checks; strict Attach has no cosmetic exemption.
+function resetChoices(m, reviewPaneIds = null) {
+    m.choices.clear();
+    m.reviewPaneIds = reviewPaneIds;
+    return ++m.revision;
+}
 function manager(store) {
     if (managers.has(store)) return managers.get(store);
-    const m = { revision: 0, focusRevision: 0, loadingRevision: 0, choices: new Map() };
-    const invalidate = () => { m.revision++; m.choices.clear(); };
+    const m = { revision: 0, focusRevision: 0, loadingRevision: 0, choices: new Map(), reviewPaneIds: null };
     for (const [api, names] of [[chrome.tabs,['onUpdated','onRemoved','onReplaced','onAttached','onDetached','onMoved']], [chrome.bookmarks,['onChanged','onMoved','onRemoved']]]) {
         for (const name of names) {
             if (!api?.[name]?.addListener) throw new Error('Native lifecycle observation unavailable. No link changed.');
             api[name].addListener((tabId, change) => {
-                invalidate(); // Chooser/attach retains its original conservative fence.
                 const keys = object(change) ? Object.keys(change) : [];
                 const knownUpdate = api === chrome.tabs && name === 'onUpdated' &&
                     Number.isSafeInteger(tabId) && tabId > 0 && keys.length > 0 &&
                     keys.every(k => ['title', 'favIconUrl', 'status'].includes(k)) &&
                     keys.every(k => k === 'status' ? ['loading', 'complete'].includes(change[k]) : typeof change[k] === 'string');
+                // A title/favicon-only change on a tab outside every candidate
+                // cannot alter the normal-click choice. Status (including ABA),
+                // structural or unknown events, and changes to a displayed row
+                // still retire both buttons. Action-time checks are unchanged.
+                if (!(m.reviewPaneIds && knownUpdate && !own(change, 'status') && !m.reviewPaneIds.has(tabId)))
+                    resetChoices(m);
                 if (!knownUpdate) m.focusRevision++;
                 else if (own(change, 'status')) m.loadingRevision++;
                 // Only documented cosmetic strings are immaterial to focus. Status
@@ -172,8 +183,8 @@ export async function prepareSplitPinOpen(store, request, deps, target) {
         if (!same(focusTarget(await deps.resolve()),baseline) || own(await read(),keyOf(request)) ||
             await deps.live() || (await plausiblePairs(store,request,target)).length) throw changed();
     } };
-    const m = manager(store), revision = m.revision, review = crypto.randomUUID();
-    m.choices.clear();
+    const m = manager(store), review = crypto.randomUUID();
+    const revision = resetChoices(m, new Set(groups.flatMap(group => group.map(tab => tab.id))));
     const base = { request:scopeOf(request), target:baseline, priorPresent:false, review };
     const candidates = [];
     for (const group of groups.slice(0,99)) {
@@ -210,7 +221,7 @@ export async function acceptSplitPinOpenNew(store, request, deps) {
 export async function runSplitFocusAction(store, request, deps, currentIntent) {
     const m = manager(store), key = keyOf(request);
     if (request.action === 'attachCandidates') {
-        m.choices.clear(); const revision = m.revision;
+        const revision = resetChoices(m);
         const target = focusTarget(await deps.resolve()), links = await read();
         const base = { request: Object.fromEntries(['windowId','spaceId','bookmarkFolderId','bookmarkId'].map(k => [k,request[k]])), target, priorPresent: own(links,key), prior: links[key] };
         const tabs = await chrome.tabs.query({windowId:request.windowId}), pairs = new Map(), candidates = [];
