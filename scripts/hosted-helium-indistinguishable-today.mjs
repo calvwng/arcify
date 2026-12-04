@@ -151,7 +151,7 @@ try{
   stage='launch pinned Windows browser';
   await launch();
   stage='verify the Arcify options page as the warm test controller';
-  control=await openControl();
+  control=await openControl({relaunch:true});
   stage='create two isolated test windows';
   const warmPid=browser.process().pid;
   warmRoles=await control.evaluate(async urls=>{
