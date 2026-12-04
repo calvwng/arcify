@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture } from './today-recovery-fixture.js';
 import { explicitTodayEpochs } from '../../explicit-today-ownership.js';
-import { initializeDurableLayout, pendingLayoutWindowIds, readDurableLayout, sealDurableLayout } from '../../durable-today-layout.js';
+import { initializeDurableLayout, layoutEvidence, pendingLayoutWindowIds, readDurableLayout, sealDurableLayout } from '../../durable-today-layout.js';
 
 const priorURL='https://same.test/';
 const newURL='https://new-safe.test/standalone';
@@ -129,4 +129,23 @@ test('a pending navigation to the last slot stays deferred and leaves the tested
     assert.equal(next.groupId,-1);
     const committed=await readDurableLayout(f.local.spaceDurableTodayLayout);
     assert.deepEqual(committed.cohorts.find(c=>c.id===older.id),older);
+});
+
+test('an otherwise ready cold history becomes ambiguous if live projection creates another ordinary durable history',()=>{
+    const signature=[
+        {index:0,url:'https://synthetic.test/anchor',pinned:false},
+        {index:1,url:'https://synthetic.test/overlap',pinned:false},
+    ];
+    const old={id:'actual-old-history',signature,placements:[{index:1,spaceId:'old',order:0}],
+        binding:{epoch:{kind:'session',epoch:'prior'},windowId:9,tabIds:[901,902]},overrides:[]};
+    const current={id:'hypothetical-current-window-receipt',signature:structuredClone(signature),
+        placements:[{index:1,spaceId:'new',order:0}],
+        binding:{epoch:{kind:'session',epoch:'current'},windowId:10,tabIds:[1001,1002]},overrides:[]};
+    const nextCold=[{id:11,signature:structuredClone(signature)}];
+    const untouched=structuredClone(old);
+    assert.equal(layoutEvidence([old],nextCold)[0].status,'ready');
+    assert.deepEqual(layoutEvidence([old,current],nextCold).map(result=>result.status),['ambiguous','ambiguous']);
+    assert.deepEqual(old,untouched,'the loss of readiness needs no mutation to the old record');
+    assert.equal(layoutEvidence([old],nextCold)[0].status,'ready',
+        'leaving live projection proof outside cold-participating cohorts preserves the original case');
 });
