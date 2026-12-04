@@ -291,35 +291,67 @@ try{
   control=await openControl({relaunch:true});
   stage='verify no cross-assignment while identical histories remain pending';
   const warmSpaceIds=Object.fromEntries(Object.entries(seeds).map(([key,value])=>[key,value.spaceId]));
-  let count=0,first,last,holdStart=null;
-  try{
-    await until(async()=>{
-      const i=await inventory(true);count++;
-      const expectedSpaces=new Set(Object.values(warmSpaceIds));
-      const aliasWrites=i.fixtureAliases.filter(([,value])=>Boolean(value));
-      const fixtureIds=new Set(i.fixtureAliases.map(([id])=>id));
-      const spaceWrites=i.spaces.filter(s=>expectedSpaces.has(s.id))
-        .flatMap(s=>s.temporaryTabs.filter(id=>fixtureIds.has(id)).map(id=>[s.id,id]));
-      const geometry=Boolean(paired(i)&&i.readback.strips.length===4&&i.readback.strips.every(t=>t.at===0
-        ?t.committed==='shared'&&!t.pending&&!t.pinned&&!t.incognito
-        :t.at===1&&t.committed==='named-anchor'&&!t.pending&&!t.pinned&&!t.incognito));
-      const held=['named','rival'].every(role=>i.readback.pendingRows.filter(r=>r.label===role&&
-        r.route==='shared'&&r.space===warmSpaceIds[role]).length===1);
-      const evidence={geometry,held,warmSpaceIds,aliasWriteCount:aliasWrites.length,spaceWriteCount:spaceWrites.length,...i.readback};
-      last=evidence;first??=last;
-      assert.equal(aliasWrites.length,0,'Indistinguishable window received a guessed label');
-      assert.equal(spaceWrites.length,0,'Indistinguishable window received a guessed Space');
-      if(!geometry||!held){holdStart=null;return false;}
-      holdStart??=Date.now();
-      return Date.now()-holdStart>=5000;
-    },'both exact indistinguishable windows keep both recoveries queued for five seconds',22000);
-  }finally{
-    console.log(JSON.stringify({stage:'ambiguous ownership readback',scenario,warmPid,coldPid:browser.process().pid,observations:count,first,last}));
-  }
+  const observe=async()=>{
+    const i=await inventory(true);
+    const expectedSpaces=new Set(Object.values(warmSpaceIds));
+    const aliasWrites=i.fixtureAliases.filter(([,value])=>Boolean(value));
+    const fixtureIds=new Set(i.fixtureAliases.map(([id])=>id));
+    const spaceWrites=i.spaces.filter(s=>expectedSpaces.has(s.id))
+      .flatMap(s=>s.temporaryTabs.filter(id=>fixtureIds.has(id)).map(id=>[s.id,id]));
+    const geometry=Boolean(paired(i)&&i.readback.strips.length===4&&i.readback.strips.every(t=>t.at===0
+      ?t.committed==='shared'&&!t.pending&&!t.pinned&&!t.incognito
+      :t.at===1&&t.committed==='named-anchor'&&!t.pending&&!t.pinned&&!t.incognito));
+    const held=['named','rival'].every(role=>i.readback.pendingRows.filter(r=>r.label===role&&
+      r.route==='shared'&&r.space===warmSpaceIds[role]).length===1);
+    const evidence={geometry,held,warmSpaceIds,aliasWriteCount:aliasWrites.length,spaceWriteCount:spaceWrites.length,...i.readback};
+    assert.equal(aliasWrites.length,0,'Indistinguishable window received a guessed label');
+    assert.equal(spaceWrites.length,0,'Indistinguishable window received a guessed Space');
+    return evidence;
+  };
+  const stable=async(label,check,ms)=>{
+    let count=0,first,last,holdStart=null;
+    try{
+      return await until(async()=>{
+        const observed=await observe();count++;last=observed;first??=last;
+        if(!observed.held||!check(observed)){holdStart=null;return false;}
+        holdStart??=Date.now();
+        return Date.now()-holdStart>=ms&&observed;
+      },label,22000);
+    }finally{
+      console.log(JSON.stringify({stage:label,scenario,warmPid,coldPid:browser.process().pid,
+        observations:count,first,last}));
+    }
+  };
+  const cold=await stable('both exact indistinguishable windows keep both recoveries queued',i=>i.geometry,5000);
+  const target=cold.strips.find(t=>t.committed==='shared');
+  const anchor=cold.strips.find(t=>t.win===target.win&&t.committed==='named-anchor');
+  assert(target&&anchor);
+  stage='close just one disposable same-URL tab without claiming historical identity';
+  await control.evaluate(async ({target,anchor,urls})=>{
+    const tabs=await chrome.tabs.query({windowId:target.win});
+    if(tabs.length!==2||!tabs.some(t=>t.id===target.id&&t.index===0&&t.url===urls.shared&&!t.pendingUrl)||
+      !tabs.some(t=>t.id===anchor.id&&t.index===1&&t.url===urls['named-anchor']&&!t.pendingUrl))
+      throw Error('The exact disposable tab and companion changed before close');
+    await chrome.tabs.remove(target.id);
+  },{target,anchor,urls});
+  await stable('surviving window and the one-tab strip still keep both histories queued',
+    i=>i.strips.length===3&&!i.strips.some(t=>t.id===target.id)&&i.strips.some(t=>t.id===anchor.id&&t.at===0),2000);
+  stage='open one fresh same-URL replacement into the exact disposable slot';
+  const replacement=await control.evaluate(async ({target,anchor,urls})=>{
+    const tabs=await chrome.tabs.query({windowId:target.win});
+    if(tabs.length!==1||tabs[0].id!==anchor.id||tabs[0].index!==0||tabs[0].url!==urls['named-anchor']||tabs[0].pendingUrl)
+      throw Error('Disposable anchor changed before refill');
+    const tab=await chrome.tabs.create({windowId:target.win,index:0,active:true,url:urls.shared});
+    if(!tab||tab.id===target.id||tab.windowId!==target.win)throw Error('Expected a fresh exact tab identity');
+    return tab.id;
+  },{target,anchor,urls});
+  await stable('fresh same-URL replacement does not acquire either pending history',
+    i=>i.geometry&&i.strips.some(t=>t.id===replacement&&t.win===target.win&&t.at===0)&&
+      !i.strips.some(t=>t.id===target.id),5000);
   console.log(JSON.stringify({passed:true,scenario,version,warmPid,coldPid:browser.process().pid,extensionHash:hash,
     shutdown:'CDP Browser.close',passiveFixtureTargets,identicalWindows:2,retainedNamedHistories:2,
-    noGuessedLabel:true,noGuessedSpace:true,minimumContinuousHoldMs:5000,
-    scope:'Hosted Windows native Helium end-state with indistinguishable strips, not menu Exit or perpetual recovery'}));
+    noGuessedLabel:true,noGuessedSpace:true,minimumContinuousHoldMs:5000,replacementGuardPassed:true,
+    scope:'Hosted Windows native Helium indistinguishable strips and disposable same-slot refill, not menu Exit or perpetual recovery'}));
 }catch(e){console.error('Hosted Helium smoke stopped at: '+stage);throw e;}
 finally{
   try{if(browser)await close();}
