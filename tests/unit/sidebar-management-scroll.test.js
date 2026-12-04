@@ -46,7 +46,7 @@ const tabs = [
     { id: 2, windowId: 10, active: false, pinned: false, title: 'Inactive live bookmark', url: 'https://bookmark-30.test/' },
     { id: 3, windowId: 10, active: false, pinned: false, title: 'Temporary', url: 'https://temporary.test/' }
 ];
-let storedSpaces = [{ id: 'alpha', name: 'Alpha', color: 'blue', bookmarkFolderId: 'p', spaceBookmarks: [1, 2], temporaryTabs: [3] }];
+let storedSpaces = [{ id: 'alpha', name: 'Alpha', color: 'blue', icon: null, bookmarkFolderId: 'p', spaceBookmarks: [1, 2], temporaryTabs: [3] }];
 const bookmarks = Array.from({ length: 40 }, (_, index) => ({ id: `b${index}`, parentId: 'p', title: `Bookmark ${index}`, url: `https://bookmark-${index}.test/` }));
 const folders = [{ id: 'root', title: 'Arcify' }, { id: 'p', title: 'Alpha', parentId: 'root' }];
 const local = { spaces: storedSpaces, tabGroupImportDismissed: true,
@@ -69,6 +69,7 @@ const area = (state, areaName) => ({ async get(keys) {
     await onChanged.emit({ [key]: { oldValue } }, areaName);
 } });
 let beforeTree, beforeRemove, sessionEcho;
+const metadataRequests = [];
 Object.assign(globalThis, { window, document, Event: window.Event, Node: window.Node,
     localStorage: { getItem() { return null; }, setItem() {} },
     getComputedStyle: () => ({ getPropertyValue() { return ''; } }),
@@ -86,6 +87,11 @@ globalThis.chrome = {
             assert.equal(message.type, 'spaceStore');
             if (message.action === 'patch') {
                 storedSpaces = applySpacePatch(storedSpaces, message.before, message.after);
+                await onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
+            }
+            if (message.action === 'metadata') {
+                metadataRequests.push(structuredClone(message));
+                storedSpaces = storedSpaces.map(space => space.id === message.spaceId ? { ...space, ...message.changes } : space);
                 await onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
             }
             if (message.action === 'activate') {
@@ -433,6 +439,161 @@ test(`${mode} reveals the exact B-owned offscreen row once`,async()=>{
         folders.pop();
         await onChanged.emit({activeSpaces:{oldValue:{10:'beta'},newValue:{10:'alpha'}}},'session');
         await onChanged.emit({spaces:{newValue:structuredClone(storedSpaces)}},'local');
+        await wait(240);
+    }
+});
+
+for (const metadata of [{ name: 'Renamed Alpha' }, { icon: 'work' }]) {
+    const label = Object.keys(metadata)[0];
+    test(`passive Space ${label} keeps the long sidebar at the same management anchor`, async () => {
+        const before = structuredClone(storedSpaces);
+        try {
+            await activate(1);
+            const shell = document.querySelector('.space.active');
+            const viewport = content();
+            viewport.scrollTop = 783;
+            const anchor = row('b27');
+            assert(anchor);
+            const offset = anchor.getBoundingClientRect().top;
+            const link = anchor.querySelector('.tab-close, .tab-remove');
+            link.focus({ preventScroll: true });
+            const newTab = document.getElementById('newTabBtn');
+            const start = scrollWrites.length;
+
+            storedSpaces = before.map(space => space.id === 'alpha' ? { ...space, ...metadata } : space);
+            await onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
+            await wait(240);
+
+            assert.equal(content().scrollTop, 783, 'passive metadata edits must not jump to the top');
+            assert.equal(row('b27').getBoundingClientRect().top, offset);
+            assert(scrollWrites.slice(start).every(top => top === 783), 'no temporary jump');
+            assert.equal(document.querySelector('.space.active'), shell);
+            assert.equal(document.activeElement, row('b27').querySelector('.tab-close, .tab-remove'));
+            assert.equal(newTab.closest('.space'), shell);
+            assert.equal(document.getElementById('newTabBtn'), newTab);
+            assert.equal(live(1).classList.contains('active'), true);
+            assert(live(1).getBoundingClientRect().bottom < 0, 'active tab is still deliberately offscreen');
+            assert.equal(shell.querySelector('.space-name').value, metadata.name || before[0].name);
+            const icon = shell.querySelector('.space-icon');
+            assert.equal(icon.textContent, metadata.icon ? '💼' : '');
+            assert.equal(icon.hidden, !metadata.icon);
+        } finally {
+            storedSpaces = before;
+            await onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
+            await wait(240);
+        }
+    });
+}
+
+test('metadata adoption and concurrent insertion keep the same visible bookmark rather than a fixed pixel', async () => {
+    const before = structuredClone(storedSpaces);
+    const head = { id: 'newHead', parentId: 'p', title: 'New first bookmark', url: 'https://head.test/' };
+    try {
+        await activate(1);
+        const viewport = content();
+        viewport.scrollTop = 783;
+        const offset = row('b27').getBoundingClientRect().top;
+        bookmarks.unshift(head);
+        storedSpaces = before.map(space => space.id === 'alpha' ? { ...space, name: 'Updated alongside new bookmark' } : space);
+        const repaint = onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
+        await Promise.all([repaint, onMessage.emit({ action: 'arcifyBookmarksChanged' })]);
+        await wait(240);
+        assert(row('newHead'));
+        assert.equal(content().scrollTop, 813);
+        assert.equal(row('b27').getBoundingClientRect().top, offset);
+    } finally {
+        storedSpaces = before;
+        const i = bookmarks.indexOf(head); if (i >= 0) bookmarks.splice(i, 1);
+        await onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
+        await refresh();
+    }
+});
+
+test('committing a Space name in the actual header keeps the current scroll container', async () => {
+    const before = structuredClone(storedSpaces);
+    try {
+        await activate(1);
+        const viewport = content(), shell = viewport.closest('.space'), name = shell.querySelector('.space-name');
+        viewport.scrollTop = 783;
+        const trace = scrollWrites.length, writes = metadataRequests.length;
+        name.focus({ preventScroll: true });
+        name.dispatchEvent(new window.Event('focus'));
+        name.value = 'Renamed from sidebar';
+        name.dispatchEvent(new window.Event('change'));
+        name.dispatchEvent(new window.Event('blur'));
+        // After editing, the user has already moved keyboard focus. Both the
+        // save response and its echoed storage event must respect that action.
+        row('b27').querySelector('.tab-close, .tab-remove').focus({ preventScroll: true });
+        await wait(240);
+        assert.deepEqual(metadataRequests.slice(writes), [{
+            type: 'spaceStore', action: 'metadata', spaceId: 'alpha', changes: { name: 'Renamed from sidebar' }
+        }]);
+        assert.equal(content().scrollTop, 783);
+        assert(scrollWrites.slice(trace).every(top => top === 783), 'neither save response nor storage echo resets scroll');
+        assert(shell.querySelector('.space-name') === name);
+        assert(content() === viewport, 'The same mounted Space keeps its viewport');
+        assert.equal(document.activeElement, row('b27').querySelector('.tab-close, .tab-remove'));
+        assert(live(1).getBoundingClientRect().bottom < 0, 'the browser tab remains marked active but is not revealed');
+        assert.equal(name.value, 'Renamed from sidebar');
+        assert.equal(document.querySelector('#spaceSwitcher [data-space-id="alpha"]').getAttribute('aria-label'), 'Switch to space Renamed from sidebar');
+    } finally {
+        storedSpaces = before;
+        await onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
+        await wait(240);
+    }
+});
+
+test('external icon update does not overwrite a live Space name edit or force a reveal', async () => {
+    const before = structuredClone(storedSpaces);
+    await activate(1);
+    const viewport = content(), shell = viewport.closest('.space'), name = shell.querySelector('.space-name');
+    viewport.scrollTop = 783;
+    name.dispatchEvent(new window.Event('focus'));
+    name.value = 'Unsubmitted local draft';
+    try {
+        storedSpaces = before.map(space => space.id === 'alpha' ? { ...space, icon: 'work' } : space);
+        await onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
+        await wait(240);
+        assert.equal(name.value, 'Unsubmitted local draft');
+        assert.equal(shell.querySelector('.space-icon').hidden, true);
+        assert.equal(content().scrollTop, 783);
+        name.value = before.find(space => space.id === 'alpha').name;
+        name.dispatchEvent(new window.Event('blur'));
+        await wait(240);
+        assert.equal(shell.querySelector('.space-icon').textContent, '💼');
+        assert.equal(content().scrollTop, 783);
+    } finally {
+        name.dispatchEvent(new window.Event('blur'));
+        storedSpaces = before;
+        await onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
+        await wait(240);
+    }
+});
+
+test('a simultaneous rename and bookmark-root replacement cannot reuse the old scroll container', async () => {
+    const before = structuredClone(storedSpaces);
+    const alternate = { id: 'alternate', title: 'New root', parentId: 'root' };
+    const first = { id: 'fresh', parentId: alternate.id, title: 'New saved page', url: 'https://fresh.test/' };
+    try {
+        const prior = content();
+        prior.scrollTop = 783;
+        folders.push(alternate);
+        bookmarks.push(first);
+        storedSpaces = before.map(space => space.id === 'alpha' ? {
+            ...space, name: 'Different root', bookmarkFolderId: alternate.id, spaceBookmarks: []
+        } : space);
+        await onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
+        await wait(240);
+        assert.notEqual(content(), prior);
+        assert.equal(prior.isConnected, false);
+        assert.equal(content().scrollTop, 0);
+        assert(row(first.id));
+        assert.equal(row('b27'), null);
+    } finally {
+        storedSpaces = before;
+        folders.splice(folders.indexOf(alternate), 1);
+        bookmarks.splice(bookmarks.indexOf(first), 1);
+        await onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
         await wait(240);
     }
 });

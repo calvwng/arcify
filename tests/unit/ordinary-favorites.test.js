@@ -1413,3 +1413,115 @@ for(const reordered of [false,true])test('layout diagnostic uses actual quiet Fa
     assert.deepEqual({local,session,tabs,effects},before);
     assert.equal(s.result.favorites[0].tabId,101);assert(s.result.favorites[0].recovery);
 });
+
+const jointCases=[
+ ['separate-clear','separate','none','stable'],
+ ['same-strip-clear','same','none','stable'],
+ ['same-strip-fully-committed-then-different','same','full','stable','different'],
+ ['same-strip-fully-committed-then-closed','same','full','stable','close'],
+ ['separate-committed-twins','separate','full','stable'],
+ ['same-strip-committed-twins','same','full','stable'],
+ ['same-strip-nonadjacent-setup-gap','same','full','stable','setup-gap'],
+ ['same-strip-actual-adjacent-setup','same','full','stable','setup-adjacent'],
+ ['separate-unknown-rival-resolves-equal','separate','unknown','stable','equal'],
+ ['separate-unknown-rival-resolves-different','separate','unknown','stable','different'],
+ ['same-strip-unknown-rival-resolves-different','same','unknown','stable','different'],
+ ['same-strip-unknown-rival-closes','same','unknown','stable','close'],
+ ['separate-twins-favorite-undo','separate','full','undo'],
+];
+for(const [label,location,rival,behavior,end]of jointCases)test('Joint cold startup: '+label,async()=>{
+ const TWIN='https://example.test/qa/duplicate', FAV='https://planner.test/week/32', OTHER='https://other.test/distinct', SETUP='chrome://setup/';
+ const row=(id,windowId,index,url,title='Page')=>({id,windowId,index,...(url!==null?{url}:{}),title,pinned:false,incognito:false,status:url===null?'loading':'complete',groupId:-1});
+ const same=location==='same',targetWindow=11,favoriteWindow=same?11:33,pw=same?1:2;
+ const favorite=row(101,favoriteWindow,same?2:0,FAV,'Synthetic favorite Week 32');
+ local[FAVORITES_KEY]=[{id:'f',title:'Synthetic Favorite',url:'https://planner.test/',sourceBookmarkId:null}];
+ tabs=[row(2,1,0,TWIN,'Today raw slot A'),row(3,1,1,TWIN,'Today raw slot B'),
+       row(1,pw,same?2:0,FAV,'Synthetic favorite Week 32')];
+ local.spaces=[{...space('a',[2]),name:'Blue',spaceUuid:'a'},{...space('b',[3,1]),name:'Home',spaceUuid:'b'}];
+ session.activeSpaces={1:'b', ...(same?{}:{[pw]:'b'})};
+ const epoch={epoch:'qa-prior-browser',generation:'qa-extension'};
+ const ownershipPersistence={async load({session:s}){return s||{version:1,bindings:[],attempts:[]};},
+     async save({state}){session[FAVORITE_SESSION_KEY]=clone(state);},async browserIdentity(){return epoch;}};
+ const warm=stores({ownershipPersistence});warm.favorites.recovery.wait=async()=>{};
+ await warm.favorites.dispatch(await attachmentOffer(warm,1,'f',pw));
+ const {Utils}=await import('../../utils.js');
+ await Utils.setTabNameOverride(2,TWIN,'Today A kept');await Utils.setTabNameOverride(3,TWIN,'Today B kept');
+ await warm.spaces.run(()=>warm.spaces.persist());
+ assert.equal(local.favoriteRestartHints.entries.length,1);assert.equal(local.favoriteRestartHints.entries[0].url,FAV);
+ const roles=clone(local.spaceTabSnapshot.filter(r=>r.url===TWIN));
+ assert.deepEqual(roles.map(r=>[r.tabId,r.tabIndex,r.spaceId,r.nameOverride.name]),[[2,0,'a','Today A kept'],[3,1,'b','Today B kept']]);
+ assert.deepEqual(local.spaceWindowSnapshot.find(w=>w.key===roles[0].windowKey).tabs.map(t=>[t.index,t.url]),[[0,TWIN],[1,TWIN]]);
+ const actualContext=local.spaceDurableTodayLayout?.cohorts.find(c=>c.signature.some(t=>t.url===TWIN));
+ assert(actualContext);assert.deepEqual(actualContext.placements,[]);assert.deepEqual(actualContext.overrides,[]);
+ assert.equal(local.spaceExplicitTodayCheckpoint,null);
+ for(const k of Object.keys(session))delete session[k];
+ const d=[row(102,11,0,TWIN,'Today raw slot A'),row(103,11,1,TWIN,'Today raw slot B')];
+ const competing=rival!=='none'?[row(202,22,0,TWIN,'Rival raw slot X'),row(203,22,1,rival==='full'?TWIN:null,'Rival raw slot Y')]:[];
+ tabs=[...d,favorite,...competing];
+ if(end==='setup-gap')tabs.push(row(190,11,3,SETUP,'Browser Setup'));
+ if(end==='setup-adjacent'){favorite.index=3;tabs.push(row(190,11,2,SETUP,'Browser Setup'));}
+ const cold=stores({install:true});cold.favorites.recovery.wait=async()=>{};
+ effects.length=0;
+ const track=cold.spaces.track.bind(cold.spaces),metadataWrites=[],frames=[],decisions=[];
+ cold.spaces.track=(t,opts)=>{
+     if(t.id===102&&!cold.spaces.initialized){
+        const rs=opts?.restoreView;
+        if(rs?.tabs){frames.push({revision:rs.revision,current:cold.spaces.nativeRestoreRevision||0,
+          rows:rs.tabs.map(p=>[p.id,p.windowId,p.index,p.url||null])});}
+     }
+     const before=[...cold.spaces.restoreWindowKeys||[]];const active=cold.favorites.recovery.active;
+     const result=track(t,opts),after=[...cold.spaces.restoreWindowKeys||[]];
+     if(JSON.stringify(before)!==JSON.stringify(after))decisions.push({target:t.id,active,before:before.map(([id])=>id),after:after.map(([id])=>id),explicitView:!!opts?.restoreView});
+     return result;
+ };
+ hooks.localSet=v=>{
+   if(v.tabNameOverridesById&&Object.keys(v.tabNameOverridesById).length)metadataWrites.push(clone(v.tabNameOverridesById));
+ };
+ const result=await cold.favorites.dispatch(req('get',{windowId:favoriteWindow}));
+ await cold.idle();
+ assert(frames.length>0);
+ const first=frames[0];assert.equal(first.revision,first.current);
+ assert(first.rows.some(r=>r[0]===101&&r[3]===FAV));
+ assert(first.rows.some(r=>r[0]===102&&r[3]===TWIN));
+ for(const t of competing)assert(first.rows.some(r=>r[0]===t.id&&r[1]===22&&r[2]===t.index&&r[3]===(t.url||null)));
+ assert.equal(result.favorites.find(f=>f.id==='f').tabId,101);
+ assertGlobal(cold,101);
+ const expectedNames=Object.fromEntries(roles.map((r,i)=>[102+i,r.nameOverride]));
+ const roleState=()=>({old:cold.spaces.restoreQueue.filter(r=>r.url===TWIN).map(r=>r.tabId), names:clone(local.tabNameOverridesById||{}),
+    owned:d.map(t=>ownerOf(cold.spaces.spaces,t.id)?.id), reservations:[...cold.spaces.restoreWindowKeys].filter(([,key])=>key===roles[0].windowKey).map(([id])=>id)});
+ const before=roleState();
+ if(process.env.JOINT_EVIDENCE)console.log('JOINT '+label+' '+JSON.stringify({favAccepted:true,before,coherent:first.revision===first.current,decisions,first:frames[0],snapshotBeforeRelease:local.spaceTabSnapshot.filter(r=>r.url===TWIN).map(r=>[r.tabId,r.spaceId,r.tabIndex,r.nameOverride?.name])}));
+ const pending=()=>{
+    const value=roleState();assert.deepEqual(value.old,[2,3]);assert.deepEqual(value.names,{});
+    assert(!metadataWrites.some(set=>[102,103,202,203].some(id=>set[id])),'no transient guessed metadata write');
+    assert.deepEqual(value.reservations,[]);assert(value.owned[0]&&value.owned[0]===value.owned[1],'duplicate fallback remains provisional in one ordinary Space');
+    assert.deepEqual(local.spaceTabSnapshot.filter(r=>r.url===TWIN).map(r=>r.tabId).sort((a,b)=>a-b),[2,3]);
+ };
+ const restored=()=>{
+    const value=roleState();assert.deepEqual(value.old,[]);assert.deepEqual(value.names,expectedNames);
+    assert.deepEqual(value.owned,['a','b']);assert.deepEqual(value.reservations,[11]);
+ };
+ if(rival==='none')restored();
+ else if(rival!=='none')pending();
+ if(behavior==='undo'){
+    const {recovery}=result.favorites[0];assert(recovery);
+    await cold.favorites.dispatch(req('undoRecovery',{windowId:favoriteWindow,favoriteId:'f',tabId:101,token:recovery.token}));
+    assert(!cold.favorites.ownsTab(101));assert(ownerOf(cold.spaces.spaces,101));pending();
+ }
+ if(end==='equal'){
+    competing[1].url=TWIN;competing[1].status='complete';
+    chrome.tabs.onUpdated.emit(203,{url:TWIN,status:'complete'},competing[1]);await cold.idle();pending();
+ }else if(['different','close','setup-gap','setup-adjacent'].includes(end)){
+    if(end==='close'){tabs=tabs.filter(t=>t.windowId!==22);
+        for(const t of competing)chrome.tabs.onRemoved.emit(t.id,{windowId:22,isWindowClosing:true});
+    }else{
+        competing[1].url=OTHER;competing[1].status='complete';
+        chrome.tabs.onUpdated.emit(203,{url:OTHER,status:'complete'},competing[1]);
+    }
+    await cold.idle();
+    if(process.env.JOINT_EVIDENCE)console.log('JOINT_RELEASE '+label+' '+JSON.stringify(roleState()));
+    assertGlobal(cold,101);
+    if(end==='setup-gap')pending();else restored();
+ }
+ assert.deepEqual(effects,[],'startup and rollback never perform native mutations');
+});
