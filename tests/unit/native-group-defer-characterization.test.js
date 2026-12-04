@@ -76,3 +76,57 @@ test('when the current proved full binding exists, the same pending collision an
     const saved=await readDurableLayout(f.local.spaceDurableTodayLayout);
     assert.deepEqual(saved.cohorts.find(c=>c.id===older.id),older);
 });
+
+function settleMissingSlot(f,older,next,{pending=false}={}){
+    const slot=older.signature.at(-1);
+    assert.equal(slot.url,'https://not-present.test/old-anchor');
+    assert.equal(slot.index,next.index);
+    // Model the final native delivery: the prior slot appears at its exact
+    // position and moves the unrelated new tab to the following position.
+    next.index++;
+    f.tabs.push({...next,id:88,index:slot.index,url:slot.url,
+        ...(pending?{pendingUrl:'https://navigating.test/'}:{}),active:false,groupId:-1});
+    f.effects.length=0;
+}
+const physical=f=>f.tabs.filter(t=>t.windowId===affected).map(t=>[t.id,t.index,t.url,t.active]).sort((a,b)=>a[1]-b[1]);
+function affectedNativeWrites(f){
+    const tabIds=new Set(f.tabs.filter(x=>x.windowId===affected).map(x=>x.id));
+    const groups=new Set(f.groups.filter(g=>g.windowId===affected).map(g=>g.id));
+    return f.effects.filter(([kind,arg])=>kind==='group'&&arg.tabIds.some(id=>tabIds.has(id))||
+        kind==='move'&&[].concat(arg).some(id=>tabIds.has(id))||
+        (kind==='groupUpdate'||kind==='groupMove')&&groups.has(arg));
+}
+
+test('one exact late window slot permits normal grouping without editing the held history to force a pass',async()=>{
+    const f=fixture();
+    const {older,next}=await summary(f,true,true);
+    assert.deepEqual(affectedNativeWrites(f),[]);
+    assert.equal(next.groupId,-1);
+    settleMissingSlot(f,older,next);
+    const raw=physical(f);
+    await f.store.persist();
+    assert.equal(owner(f,next.id),'source');
+    assert.equal(next.groupId>=0,true);
+    assert.equal(groupCalls(f,next.id).length,1);
+    assert.equal(pendingLayoutWindowIds(f.store,f.tabs,await explicitTodayEpochs(f.store)).has(affected),false);
+    const committed=await readDurableLayout(f.local.spaceDurableTodayLayout);
+    const restored=committed.cohorts.find(c=>c.id===older.id);
+    assert(restored,'Do not delete the older record to enable grouping');
+    assert(!f.store.layoutPending.has(older.id));
+    assert.deepEqual(restored.signature,older.signature);
+    assert.equal(raw.find(x=>x[0]===88)[1],older.signature.at(-1).index);
+});
+
+test('a pending navigation to the last slot stays deferred and leaves the tested window’s native strip alone',async()=>{
+    const f=fixture();
+    const {older,next}=await summary(f,true,true);
+    settleMissingSlot(f,older,next,{pending:true});
+    const before=physical(f);
+    await f.store.persist();
+    assert.deepEqual(affectedNativeWrites(f),[]);
+    assert.deepEqual(physical(f),before);
+    assert.equal(owner(f,next.id),'source');
+    assert.equal(next.groupId,-1);
+    const committed=await readDurableLayout(f.local.spaceDurableTodayLayout);
+    assert.deepEqual(committed.cohorts.find(c=>c.id===older.id),older);
+});
