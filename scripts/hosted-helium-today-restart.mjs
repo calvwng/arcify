@@ -42,21 +42,37 @@ async function launch() {
   const id=new URL(t.url()).hostname;
   if(originalExtensionId)assert.equal(id,originalExtensionId,'extension identity changed');else originalExtensionId=id;
 }
-async function openControl() {
+async function openControl({relaunch=false}={}) {
   const url='chrome-extension://'+originalExtensionId+'/options.html#hosted-today-control';
+  // On cold launch, make the isolated window first. Navigate from an
+  // attached Page instead of racing Chrome's extension registration with
+  // the initial Target.createTarget navigation.
+  const initialUrl=relaunch?'about:blank#arcify-hosted-control':url;
   const cdp=await browser.target().createCDPSession();
   try {
-    await cdp.send('Target.createTarget',{url,newWindow:true,background:true});
-    const target=await browser.waitForTarget(t=>t.type()==='page'&&t.url()===url,{timeout:12000});
+    await cdp.send('Target.createTarget',{url:initialUrl,newWindow:true,background:true});
+    const target=await browser.waitForTarget(t=>t.type()==='page'&&t.url()===initialUrl,{timeout:12000});
     const page=await target.page();
     assert(page,'Missing options page controller');
-    await page.waitForFunction(()=>document.readyState!=='loading',{timeout:10000});
-    const runtime=await page.evaluate(()=>{
-      const c=globalThis.chrome;
-      if(!c?.runtime?.id||!c.tabs?.query||!c.windows?.getAll||!c.storage?.local?.get||!c.bookmarks?.get)
-        throw Error('Options page does not expose the required Arcify APIs');
-      return {id:c.runtime.id,name:c.runtime.getManifest().name,version:c.runtime.getManifest().version};
-    });
+
+    const runtime=await until(async()=>{
+      if(relaunch){
+        try{await page.goto(url,{waitUntil:'domcontentloaded',timeout:4000});}
+        catch(e){console.log(JSON.stringify({stage:'cold options navigation retry',error:e.name}));return false;}
+      }else await page.waitForFunction(()=>document.readyState!=='loading',{timeout:10000});
+      const context=await page.evaluate(()=>{
+        const c=globalThis.chrome;
+        const available=Boolean(c?.runtime?.id&&c.tabs?.query&&c.windows?.getAll&&c.storage?.local?.get&&c.bookmarks?.get);
+        return {protocol:location.protocol,available,
+          runtime:available?{id:c.runtime.id,name:c.runtime.getManifest().name,version:c.runtime.getManifest().version}:null};
+      });
+      if(!context.available){
+        console.log(JSON.stringify({stage:'options API not ready',protocol:context.protocol}));
+        if(!relaunch)throw Error('Options page does not expose the required Arcify APIs');
+        return false;
+      }
+      return context.runtime;
+    },'verified Arcify options APIs in the isolated controller',14000);
     assert.deepEqual(runtime,{id:originalExtensionId,name:manifest.name,version:manifest.version});
     return page;
   } finally {
@@ -196,7 +212,7 @@ try{
   const passiveFixtureTargets=browser.targets().filter(t=>t.type()==='page'&&Object.values(urls).includes(t.url())).length;
   console.log(JSON.stringify({stage:'before cold controller',passiveFixtureTargets}));
   stage='verify the Arcify options page as the cold test controller';
-  control=await openControl();
+  control=await openControl({relaunch:true});
   stage='validate restored ownership';
   const cold=await until(async()=>{
     const i=await inventory();
