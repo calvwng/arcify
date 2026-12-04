@@ -1,0 +1,45 @@
+name: Hosted Windows Helium 0.22.6.1 native sidebar saved Split View
+on:
+  push:
+    branches: [diagnostic/helium-native-sidebar-open-new-20261204]
+permissions:
+  contents: read
+jobs:
+  helium-today:
+    if: github.repository == 'calvwng/arcify' && github.ref == 'refs/heads/diagnostic/helium-native-sidebar-open-new-20261204'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - name: Verify exact reviewed Split View product parent
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse 'HEAD^') -ne 'a4bbd78f1e1ef00039a8232426c30656550fd7f8') { throw 'Unexpected product commit' }
+          if ((git rev-parse 'HEAD^^{tree}') -ne '16f8b90dc8381071d5c3b4433d34967c005d422f') { throw 'Unexpected product tree' }
+          $actual = @(git diff --name-only 'HEAD^' HEAD | Sort-Object) -join ','
+          if ($LASTEXITCODE -ne 0 -or $actual -ne '.github/workflows/hosted-helium-native-sidebar-open-new.yml,scripts/hosted-helium-native-sidebar-open-new.mjs') { throw 'Unexpected diagnostic scope' }
+      - run: npm ci
+      - run: npm run build
+      - name: Fetch and verify the pinned Helium ZIP
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'helium_0.22.6.1_x64-windows.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'arcify-helium-0.22.6.1'
+          Invoke-WebRequest 'https://github.com/imputnet/helium-windows/releases/download/0.22.6.1/helium_0.22.6.1_x64-windows.zip' -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() -ne 'e8c2e72adfedf0b8c0ccf32f473b4c978d23f4d84834c10fa09393987327f5b6') { throw 'Unexpected Helium ZIP digest' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $bins = @(Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object { $_.Name -in @('chrome.exe', 'helium.exe') })
+          if ($bins.Count -ne 1) { throw 'Cannot identify exactly one Helium executable' }
+          if ($bins[0].VersionInfo.FileVersion -notmatch '^0\.22\.6\.1(\D|$)') { throw 'Unexpected Helium executable version' }
+          "HELIUM_BIN=$($bins[0].FullName)" >> $env:GITHUB_ENV
+      - run: node scripts/hosted-helium-native-sidebar-open-new.mjs
