@@ -8,10 +8,16 @@ permissions:
 jobs:
   helium-today:
     if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'review/today-restore-windows-qa-20261204'
+    name: Helium Today restart (${{ matrix.scenario }})
     runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [one-history, two-histories]
     timeout-minutes: 20
     env:
       PUPPETEER_SKIP_DOWNLOAD: 'true'
+      ARCIFY_HELIUM_TODAY_CASE: ${{ matrix.scenario }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
