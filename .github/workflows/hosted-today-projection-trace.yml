@@ -1,0 +1,105 @@
+name: Hosted Today projection trace
+on:
+  push:
+    branches: [qa/today-native-group-trace-20261204]
+    paths:
+      - '.github/workflows/hosted-today-projection-trace.yml'
+      - 'scripts/hosted-today-projection-observer.mjs'
+permissions:
+  contents: read
+jobs:
+  paired-projection-trace:
+    name: Projection diagnosis (${{ matrix.revision }})
+    runs-on: ubuntu-24.04
+    if: github.repository == 'calvwng/arcify' && github.ref == 'refs/heads/qa/today-native-group-trace-20261204'
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [main, candidate]
+        include:
+          - revision: main
+            sha: e450979184b35a3ac7e2353595e441e14bad5755
+          - revision: candidate
+            sha: 8944e0cdff03d3e9e78b9908bef5faf887bda758
+    timeout-minutes: 20
+    env:
+      CI: 'true'
+      ARCIFY_TEST_HEAD: ${{ matrix.sha }}
+      ARCIFY_PR_HEAD: ${{ matrix.sha }}
+    steps:
+      - name: Check out the test-only observer
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: trace
+      - name: Check out the exact baseline or candidate revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+          path: arcify
+      - name: Check out reviewed Spotlight companion
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          persist-credentials: false
+          path: arcify-spotlight
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.5'
+          cache: npm
+          cache-dependency-path: |
+            arcify/package-lock.json
+            arcify/scripts/paired-chrome-runtime/package-lock.json
+            arcify-spotlight/package-lock.json
+      - name: Install locked dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+      - name: Verify isolated driver and sandbox defaults (no browser launch)
+        run: npm test --prefix arcify/scripts/paired-chrome-runtime
+      - name: Build the exact paired revisions
+        run: |
+          set -euo pipefail
+          test "$(git -C arcify rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          test "$(git -C arcify-spotlight rev-parse HEAD)" = "c3e4e4d374136e608d447716c0321b32b2aa8cfb"
+          printf 'Arcify: %s\n' "$ARCIFY_TEST_HEAD"
+          printf 'Spotlight: %s\n' "$(git -C arcify-spotlight rev-parse HEAD)"
+          printf 'Ubuntu image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          google-chrome --version
+          node --version
+          test -z "$(git -C arcify status --porcelain --untracked-files=no)"
+          node trace/scripts/hosted-today-projection-observer.mjs --hosted arcify
+          EXPECTED=$(printf '%s\n' durable-today-layout.js scripts/paired-chrome-smoke.mjs tab-group-sync.js)
+          test "$(git -C arcify diff --name-only | LC_ALL=C sort)" = "$EXPECTED"
+          node --check arcify/durable-today-layout.js
+          node --check arcify/tab-group-sync.js
+          node --check arcify/scripts/paired-chrome-smoke.mjs
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+      - name: Exercise the real pair with installed Chrome's namespace sandbox
+        working-directory: arcify
+        # channel: chrome uses the image's installed stable browser and its existing
+        # AppArmor allowance. The fixture requires actual Namespace/PID/network/
+        # seccomp sandbox evidence before installing either extension.
+        # Never install/repair/chmod/chown a privileged helper or change policy.
+        # Do not add sandbox/web-security disabling flags or modify runner policy.
+        # A browser launch denial must remain a failed run with its original error.
+        run: |
+          set -o pipefail
+          mkdir -p test-results/paired-chrome
+          xvfb-run --auto-servernum npm run test:paired-chrome -- ../arcify-spotlight 2>&1 | tee test-results/paired-chrome/runner.log
+      - name: Upload success or failure evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: paired-projection-trace-${{ matrix.revision }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: arcify/test-results/paired-chrome/
+          if-no-files-found: warn
+          retention-days: 14
