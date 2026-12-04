@@ -76,7 +76,15 @@ export async function exerciseSavedSplitReopen({ apiPage, sidebar, ui, menu, rea
     }, { windowId, bookmarkId: pin.bookmarkId });
     await sidebar.page.waitForFunction(selector => document.querySelector(selector)?.dataset.splitLive === 'false', { polling: 50 }, selector);
     const before = await read();
-    await ui(sidebar.page, 'Open exact pinned pair without guessing equal URLs', () => sidebar.page.click(selector));
+    const openFreshAfterReview = async label => ui(sidebar.page, label, async () => {
+        const idsBefore = (await read()).tabs.map(t=>t.id);
+        await sidebar.page.click(selector);
+        const control = '.split-pin-recovery-dialog[open] [data-action="openNewSplit"]';
+        await sidebar.page.waitForSelector(control,{visible:true});
+        assert.deepEqual((await read()).tabs.map(t=>t.id),idsBefore,'Opening the ordinary pin review must not create, move or close tabs.');
+        await sidebar.page.click(control);
+    });
+    await openFreshAfterReview('Explicitly open a new pair without guessing equal URLs');
     const after = await poll(read, state => {
         try { assertSavedSplitReopened(before, state, { recipe, spaceId, windowId }); return true; } catch { return false; }
     }, 'new native pair with exact saved URLs and original pages preserved');
@@ -154,7 +162,8 @@ export async function exerciseSavedSplitReopen({ apiPage, sidebar, ui, menu, rea
     });
     await apiPage.evaluate(id => chrome.bookmarks.remove(id), dragFolder.id);
     const beforeReopen = await read();
-    await ui(sidebar.page, 'Reopen same named pin after close', () => sidebar.page.click(selector));
+    // The original unclaimed native pair still exists, even though the fresh one closed.
+    await openFreshAfterReview('Explicitly reopen the same named pin with the original pair still present');
     const reopened = await poll(read, state => {
         try { assertSavedSplitReopened(beforeReopen, state, { recipe, spaceId, windowId }); return true; } catch { return false; }
     }, 'pinned pair reopened after close');

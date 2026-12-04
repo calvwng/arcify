@@ -8,6 +8,7 @@ export function createSplitFocusConfirmationUI({send, showPending, getFence, sch
         watching=null;
     }
     return {
+        isCurrent(attempt){return attempt===sequence;},
         begin(){stop();accepted=false;return ++sequence;},
         observeActivation({windowId,tabId}){
             if(watching?.windowId===windowId&&watching.tabId!==tabId){stop();sequence++;}

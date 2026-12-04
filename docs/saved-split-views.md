@@ -7,8 +7,15 @@ controls. The bookmark title is the pair's name. Closing the pair keeps its pin;
 Remove Pin deliberately removes only the shortcut, not its open pages.
 
 Clicking an intact, witnessed live pair focuses it without duplicating pages.
-Otherwise the existing guarded split engine creates exactly two new Today tabs
-and splits them before navigation. Equal URLs are never evidence of identity.
+If the pin has no live witness or advisory focus link, an ordinary click checks
+the current window for native pairs that resemble the saved pages. A possible
+match opens a review, not more tabs. **Focus existing** sets a session-only link
+and activates the exact chosen pair; it does not move the tabs out of Today.
+With multiple candidates, none is selected. **Cancel** changes nothing. **Open
+new** explicitly creates two new tabs while leaving existing ones untouched.
+When no possible match exists, clicking the closed pin reopens it normally.
+Loading or unavailable evidence is not silently treated as absence. Equal URLs
+may trigger review but never establish identity or grant ownership.
 The row replaces the two Today rows only while the background verifies an exact
 normal-window, same-Space, two-member native split witness. A closed member,
 changed split, missing receipt or uncertain metadata reveals Today rather than
@@ -101,8 +108,8 @@ offered in this bounded prototype.
 The advisory link survives service-worker suspension, not a cold browser restart
 or extension reload/update. A stale/pending/malformed scoped receipt blocks
 silent fresh opening. Review the chooser to reattach, or explicitly remove the
-link while keeping the panes. Only a later separate normal click opens fresh.
-Ordinary unlinked pins and existing strong witnesses retain their old behavior.
+link while keeping the panes. A later ordinary click checks for possible open
+pairs again. Existing strong witnesses retain their original behavior.
 Chooser capabilities expire in two minutes and on native/bookmark lifecycle
 changes; reopening a chooser invalidates older choices in that worker.
 
