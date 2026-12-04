@@ -15,12 +15,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: [main, candidate]
+        revision: [main]
         include:
           - revision: main
             sha: e450979184b35a3ac7e2353595e441e14bad5755
-          - revision: candidate
-            sha: 8944e0cdff03d3e9e78b9908bef5faf887bda758
     timeout-minutes: 20
     env:
       CI: 'true'

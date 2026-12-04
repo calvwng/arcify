@@ -89,7 +89,26 @@ stage('space-store.js',
             exactReplay:Boolean(currentReplay),replayedRows:currentReplay?.live?.length??0,
             witnessCount:this.explicitToday?.size??0,pending:this.layoutPending?.size??0,
             replayTransition:Boolean(this.currentLayoutTransition),
-            epochs:this.explicitTodayEpochs?.map(e=>e.kind)??[]});`);
+            epochs:this.explicitTodayEpochs?.map(e=>e.kind)??[]});
+        if(currentReplay){
+            const byId=new Map(currentReplay.live.map(record=>[record.tabId,record]));
+            const observed=live.filter(t=>!t.incognito&&!t.pinned&&this.isRestoreWindowMember?.(t)!==false
+                &&!this.isGlobalTab(t)&&!this.isTransientTab(t)&&!isStartupLauncherTab(t));
+            for(const win of new Set(observed.map(t=>t.windowId))){
+                const tabs=observed.filter(t=>t.windowId===win), rows=tabs.map(t=>byId.get(t.id));
+                const keys=new Set(rows.filter(Boolean).map(r=>r.windowKey).filter(Boolean));
+                const ids=new Set(tabs.map(t=>t.id));
+                const urlChanges=tabs.filter((t,i)=>rows[i]&&rows[i].url!==t.url).length;
+                const indexChanges=tabs.filter((t,i)=>rows[i]&&rows[i].tabIndex!==t.index).length;
+                const replayPins=rows.filter(r=>r?.section==='spaceBookmarks');
+                globalThis.__arcifyQaProjection?.('replay-window-coverage',{win,native:tabs.length,
+                    authenticatedRows:rows.filter(Boolean).length,savedPins:replayPins.length,
+                    savedPinsWithBinding:replayPins.filter(r=>r.pinnedState?.bookmarkId).length,
+                    distinctWindowKeys:keys.size,missingMembers:currentReplay.live.filter(r=>keys.has(r.windowKey)&&!ids.has(r.tabId)).length,
+                    urlChanges,indexChanges,pending:tabs.filter(t=>t.pendingUrl&&t.pendingUrl!==t.url).length,
+                    nativeSplit:tabs.filter(t=>Number.isInteger(t.splitViewId)&&t.splitViewId>=0).length});
+            }
+        }`);
 stage('durable-today-layout.js',
   "        if(pending.length&&!existing){\n            if(!fresh)for(const c of pending)",
   `        if(pending.length&&!existing){
