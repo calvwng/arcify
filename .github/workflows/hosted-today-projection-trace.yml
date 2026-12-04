@@ -76,10 +76,11 @@ jobs:
           node --version
           test -z "$(git -C arcify status --porcelain --untracked-files=no)"
           node trace/scripts/hosted-today-projection-observer.mjs --hosted arcify
-          EXPECTED=$(printf '%s\n' durable-today-layout.js scripts/paired-chrome-smoke.mjs tab-group-sync.js)
+          EXPECTED=$(printf '%s\n' durable-today-layout.js scripts/paired-chrome-smoke.mjs space-store.js tab-group-sync.js)
           test "$(git -C arcify diff --name-only | LC_ALL=C sort)" = "$EXPECTED"
           node --check arcify/durable-today-layout.js
           node --check arcify/tab-group-sync.js
+          node --check arcify/space-store.js
           node --check arcify/scripts/paired-chrome-smoke.mjs
           npm run build --prefix arcify
           npm run build --prefix arcify-spotlight

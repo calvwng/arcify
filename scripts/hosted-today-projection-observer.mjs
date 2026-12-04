@@ -76,6 +76,29 @@ stage('scripts/paired-chrome-smoke.mjs',
             void session.send('Runtime.enable').catch(()=>{});
         }`);
 
+stage('space-store.js',
+  "        const replay = await readSpaceContinuitySnapshot(identity, data[SPACE_CONTINUITY_KEY], data.spaceTabSnapshot);",
+  `        const replay = await readSpaceContinuitySnapshot(identity, data[SPACE_CONTINUITY_KEY], data.spaceTabSnapshot);
+        globalThis.__arcifyQaProjection?.('receipt-replay',{hasRecoveredIdentity:Boolean(identity),
+            hasDurableStamp:Boolean(data[SPACE_CONTINUITY_KEY]),accepted:Boolean(replay),
+            liveRows:replay?.live?.length??0,pendingRows:replay?.pending?.length??0});`);
+stage('space-store.js',
+  "        if(currentReplay)await stageCurrentLayoutAuthority(this,currentReplay.live,live,currentReplay.epoch);",
+  `        if(currentReplay)await stageCurrentLayoutAuthority(this,currentReplay.live,live,currentReplay.epoch);
+        globalThis.__arcifyQaProjection?.('initial-authority',{existingSession:Boolean(session.spaceSession),
+            exactReplay:Boolean(currentReplay),replayedRows:currentReplay?.live?.length??0,
+            witnessCount:this.explicitToday?.size??0,pending:this.layoutPending?.size??0,
+            replayTransition:Boolean(this.currentLayoutTransition),
+            epochs:this.explicitTodayEpochs?.map(e=>e.kind)??[]});`);
+stage('durable-today-layout.js',
+  "        if(pending.length&&!existing){\n            if(!fresh)for(const c of pending)",
+  `        if(pending.length&&!existing){
+            globalThis.__arcifyQaProjection?.('admission-after-overlap',{win:w.id,nativeCount:w.tabs.length,
+                pending:pending.length,explicitIntent:intent.length,exactCurrentOwners:w.tabs.filter(actualOwner).length,
+                anyCurrentOwners:w.tabs.filter(t=>explicitTodayOwner(store,t)).length,
+                allowFreshExplicit,provenContextOnly,knownReplayScope:Boolean(replayScope),fresh:Boolean(fresh)});
+            if(!fresh)for(const c of pending)`);
+
 for(const [file,replacements] of edits){
  const full=path.join(root,file);
  let source=await readFile(full,'utf8');
