@@ -16,7 +16,7 @@ const expectedLabelByRole={named:'Hosted QA Named Tab',rival:otherNamed?'Hosted 
 const expectedSpaceByRole={named:'Hosted QA Blue',rival:otherNamed?'Hosted QA Amber':null};
 const extension = path.resolve('dist');
 const hash = createHash('sha256').update(await readFile(path.join(extension, 'background.js'))).digest('hex');
-assert.equal(hash, '7bc7ced08d44b99d536472211804dbbca100019cf963951b40a4d1561a86f5ce');
+assert.equal(hash, 'f928b3cf6da77bd1086c8b5d184d4bde271af561823d7beccfc49a0cec3d5965');
 const profile = await mkdtemp(path.join(os.tmpdir(), 'arcify-hosted-helium-'));
 const server = createServer((req, res) => {
   if (!['/shared', '/named-anchor', '/rival-anchor'].includes(req.url)) {

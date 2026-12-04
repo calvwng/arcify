@@ -105,3 +105,41 @@ test('older unscoped and provisional current-only ordinary URL formats keep thei
     assert.equal(match([{...plain, windowKey:'a'}], [currentOnly], observed, 0), 0);
     assert.equal(match([{...plain, windowKey:'a', nameOverride:'No provisional authority'}], [currentOnly], observed, 0), -1);
 });
+
+test('unpositioned rival can veto a full indexed duplicate strip without being a candidate', () => {
+    const a=historical([F,F]), rows=[pending(1)], target=live([F,F]);
+    for(const b of [historical([F,F],'b'),historical([Y,F,F],'b')]){
+        const legacy={...b,tabs:b.tabs.map(({index,...row})=>row)};
+        assert.equal(match(rows,[a,legacy],target,1,false),-1);
+        assert.equal(match(rows,[a,legacy],target,1,true),-1);
+    }
+    assert.equal(match(rows,[a,{key:'b',tabs:[{url:Y},{url:X}]}],target,1,false),0);
+});
+
+test('unbound close veto is window/session-specific and only applies to unresolved duplicate histories', async () => {
+    const {holdUnboundLegacyDuplicateAfterClose: hold}=await import('../../space-restore.js');
+    const histories=[historical([F,F,X],'a'),historical([F,F,Y],'b'),historical([F],'unique')];
+    const q=[pending(1),pending(1,F,'b'),pending(0,F,'unique'),pending(2,X)];
+    const epoch='31353961-b8f1-44d8-b25e-c1306c99f218', marked=hold(q,histories,11,epoch,F,new Map());
+    const current=[...live([F,F,X],11),...live([F,F,Y],22)];
+    const check=(at,e=epoch,queue=marked)=>matchRestoreRecord(current[at],queue,histories,new Map(),current,{closeEpoch:e});
+    assert.equal(check(1),-1);
+    assert.equal(check(4),1,'independently anchored other window keeps its own same-URL row');
+    assert.equal(check(2),3,'unrelated URL in observed window remains eligible');
+    assert.equal(check(4,'new-session'),-1,'native window IDs cannot carry authority across cold restart');
+    assert.equal(check(4,null),-1);
+    assert.deepEqual(marked.slice(2),q.slice(2));
+    assert.deepEqual(hold(q,histories,11,epoch,F,new Map([[22,'b']]))[1],q[1],'already bound rival is untouched');
+    const {bindLegacyDuplicateCloseHolds:bind}=await import('../../space-restore.js');
+    const proven=bind(marked,'a',11,epoch);
+    assert.equal(proven[0].legacyDuplicateCloseHold,true);
+    assert.deepEqual(proven[1],marked[1],'newly identified primary does not make a rival hold permanent');
+    const twice=hold(marked,histories,22,epoch,F,new Map());
+    assert.equal(check(4,epoch,twice),-1);
+    assert.deepEqual(retainLegacyDuplicateCloseHolds(marked,twice)[0].legacyDuplicateCloseHold.windowIds,[11,22]);
+    assert.equal(check(4,epoch,retainLegacyDuplicateCloseHolds(q,marked)),1,'canonical checkpoint retains narrow scope');
+    for(const mark of [{epoch,windowIds:[]},{epoch,windowIds:[0]},true,false,null]){
+        const fault=marked.map(r=>({...r,legacyDuplicateCloseHold:mark}));
+        assert.equal(check(4,epoch,fault),-1);
+    }
+});

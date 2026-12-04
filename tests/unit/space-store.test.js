@@ -2147,3 +2147,167 @@ for (const outcome of ['same worker', 'stale session after worker replacement', 
         assert.deepEqual(mutations,[]);
     });
 }
+
+// Two same-URL rows arrive before their identifying third tab. A close and
+// exact same-slot refill must remain a different history from no close at all.
+for (const mode of ['no close', 'close/refill', 'worker restart, stale session', 'creation still queued']) {
+    test(`Unbound duplicate, replacement and late anchor: ${mode}`, async () => {
+        const F='https://restore.test/f', X='https://restore.test/x';
+        const row=(id,index,url=F)=>({id,index,windowId:11,url,status:'complete',pinned:false,incognito:false,groupId:-1});
+        const record={windowKey:'primary', tabId:11, tabIndex:1, url:F, spaceId:'b', section:'temporaryTabs', order:0,
+            nameOverride:{title:'Only original 11'}};
+        local.spaces=[space('a'),space('b')];
+        local.spaceTabSnapshot=[record];
+        local.spaceWindowSnapshot=[{key:'primary',tabs:[F,F,X].map((url,index)=>({url,index,pinned:false}))}];
+        session.spaceRestoreQueue=[record];
+        session.activeSpaces={11:'a'};
+        tabs=mode==='creation still queued'?[row(210,0)]:[row(210,0),row(211,1)];
+        let store=new SpaceStore();store.install();await store.dispatch({action:'get'});
+        assert.equal(store.restoreWindowKeys.size,0);
+        if(mode==='creation still queued'){
+            const victim={...row(211,1),url:'',pendingUrl:F};
+            tabs.push(victim);chrome.tabs.onCreated.emit(victim);
+            assert(!store.liveTabs.has(211),'creation has not yet been ingested');
+        }else assert(store.recoveryCandidates.has(211));
+        const before=structuredClone(session.spaceRestoreQueue);
+        if(mode !== 'no close'){
+            tabs=tabs.filter(t=>t.id!==211);
+            chrome.tabs.onRemoved.emit(211,{windowId:11,isWindowClosing:false});
+            assert.deepEqual(store.restoreQueue[0]?.legacyDuplicateCloseHold?.windowIds,[11]);
+            await store.chain;
+            assert.deepEqual(local.spaceTabSnapshot.find(r=>r.tabId===11)?.legacyDuplicateCloseHold?.windowIds,[11]);
+            if(mode.startsWith('worker restart')){
+                session.spaceRestoreQueue=before; // canonical local persisted before worker interruption
+                for(const event of Object.values(chrome.tabs))if(event.listeners)event.listeners=[];
+                store=new SpaceStore();store.install();await store.dispatch({action:'get'});
+                assert.deepEqual(store.restoreQueue[0]?.legacyDuplicateCloseHold?.windowIds,[11]);
+            }
+            const refill=row(999,1);
+            tabs.push(refill);chrome.tabs.onCreated.emit(refill);await store.chain;
+        }
+        assert.deepEqual(local.tabNameOverridesById||{},{}, 'not recovered before delayed anchor');
+        const anchor=row(220,2,X);
+        tabs.push(anchor);chrome.tabs.onCreated.emit(anchor);await store.chain;
+        if(mode==='no close'){
+            assert.deepEqual(local.tabNameOverridesById,{211:record.nameOverride});
+            assert.equal(ownerOf(store.spaces,211)?.id,'b');
+            assert.equal(store.restoreQueue.length,0);
+        }else{
+            assert.deepEqual(local.tabNameOverridesById||{},{});
+            assert.equal(ownerOf(store.spaces,999)?.id,'a');
+            assert.equal(ownerOf(store.spaces,210)?.id,'a');
+            assert.equal(store.restoreQueue.length,1);
+            assert.deepEqual(store.restoreQueue[0].nameOverride,record.nameOverride);
+        }
+        assert.deepEqual(mutations,[]);
+    });
+}
+
+
+test('Unbound close captured while initial storage read is still queued excludes same-slot refill', async () => {
+    const F='https://restore.test/early-f',X='https://restore.test/early-x';
+    const native=(id,index,url=F)=>({id,index,windowId:11,url,pinned:false,incognito:false,status:'complete',groupId:-1});
+    const record={windowKey:'w',tabId:11,tabIndex:1,url:F,spaceId:'b',section:'temporaryTabs',order:0,nameOverride:{title:'Original only'}};
+    local.spaces=[space('a'),space('b')];
+    local.spaceTabSnapshot=[record];session.spaceRestoreQueue=[record];session.activeSpaces={11:'a'};
+    local.spaceWindowSnapshot=[{key:'w',tabs:[F,F,X].map((url,index)=>({url,index,pinned:false}))}];
+    const store=new SpaceStore();store.install();
+    tabs=[native(210,0),native(211,1)];
+    chrome.tabs.onCreated.emit(tabs[1]);
+    tabs.pop();chrome.tabs.onRemoved.emit(211,{windowId:11,isWindowClosing:false});
+    tabs.push(native(999,1),native(220,2,X));
+    chrome.tabs.onCreated.emit(tabs[1]);chrome.tabs.onCreated.emit(tabs[2]);
+    await store.chain;
+    assert.deepEqual(local.tabNameOverridesById||{},{});
+    assert.equal(ownerOf(store.spaces,999)?.id,'a');
+    assert.deepEqual(store.restoreQueue.map(r=>r.tabId),[11]);
+    assert.deepEqual(mutations,[]);
+});
+
+for (const [prior, commit] of [['','committed'], ['https://restore.test/previous','committed'], ['https://restore.test/previous','pending'], ['https://restore.test/same','departed']]) {
+    test(`An existing row updated to an alias then removed before tracking cannot attest a fresh tab: ${prior || 'blank'} / ${commit}`, async () => {
+        const F='https://restore.test/same',X='https://restore.test/identifying';
+        const tab=(id,index,url)=>({id,index,url,windowId:11,pinned:false,incognito:false,groupId:-1,status:'complete'});
+        const original={windowKey:'original',tabId:11,tabIndex:1,url:F,spaceId:'b',section:'temporaryTabs',order:0,nameOverride:{title:'Original only'}};
+        local.spaces=[space('a'),space('b')]; local.spaceTabSnapshot=[original];
+        local.spaceWindowSnapshot=[{key:'original',tabs:[F,F,X].map((url,index)=>({index,url,pinned:false}))}];
+        session.spaceRestoreQueue=[original]; session.activeSpaces={11:'a'};
+        tabs=[tab(210,0,F),tab(211,1,prior)];
+        const store=new SpaceStore();store.install();await store.dispatch({action:'get'});
+        assert.equal(store.restoreWindowKeys.size,0);
+        assert(!store.pendingCreations.has(211),'this row was not a pending creation');
+        const before=store.liveTabs.get(211)?.url;
+        if(commit==='pending'){tabs[1].pendingUrl=F;chrome.tabs.onUpdated.emit(211,{pendingUrl:F},structuredClone(tabs[1]));}
+        else{tabs[1].url=commit==='departed'?'https://restore.test/other':F;chrome.tabs.onUpdated.emit(211,{url:tabs[1].url},structuredClone(tabs[1]));}
+        assert.equal(store.liveTabs.get(211)?.url,before,'the native update is still queued');
+        tabs.pop();chrome.tabs.onRemoved.emit(211,{windowId:11,isWindowClosing:false});
+        tabs.push(tab(999,1,F),tab(220,2,X));
+        chrome.tabs.onCreated.emit(tabs[1]);chrome.tabs.onCreated.emit(tabs[2]);
+        await store.chain;
+        assert.deepEqual(local.tabNameOverridesById||{},{});
+        assert.equal(ownerOf(store.spaces,999)?.id,'a');
+        assert.deepEqual(store.restoreQueue.map(r=>r.tabId),[11]);
+        assert.deepEqual(mutations,[]);
+    });
+}
+
+test('Moving a compromised duplicate strip cannot launder its late-arriving legacy identity', async () => {
+    const F='https://restore.test/move-f', X='https://restore.test/move-x', Y='https://restore.test/other';
+    const tab=(id,windowId,index,url)=>({id,windowId,index,url,pinned:false,incognito:false,groupId:-1,status:'complete'});
+    const record={windowKey:'original',tabId:11,tabIndex:1,url:F,spaceId:'b',section:'temporaryTabs',order:0,nameOverride:{title:'Original only'}};
+    local.spaces=[space('a'),space('b')];local.spaceTabSnapshot=[record];
+    local.spaceWindowSnapshot=[{key:'original',tabs:[F,F,X].map((url,index)=>({index,url,pinned:false}))}];
+    session.spaceSession=false;
+    const event=()=>({listeners:[],addListener(fn){this.listeners.push(fn)},emit(...args){for(const fn of this.listeners)fn(...args)}});
+    chrome.tabs.onDetached=event();chrome.tabs.onAttached=event();
+    chrome.tabs.get=async id=>structuredClone(tabs.find(t=>t.id===id));
+    tabs=[tab(210,1,0,F),tab(211,1,1,F)];
+    const store=new SpaceStore();store.install();await store.dispatch({action:'get'});
+    tabs=tabs.filter(t=>t.id!==211);chrome.tabs.onRemoved.emit(211,{windowId:1,isWindowClosing:false});await store.chain;
+    const refill=tab(999,1,1,F),filler=tab(212,1,2,Y);
+    tabs.push(refill,filler);chrome.tabs.onCreated.emit(refill);chrome.tabs.onCreated.emit(filler);await store.chain;
+    const carried=[tabs.find(t=>t.id===210),refill];
+    for(const [index,t] of carried.entries()){
+        chrome.tabs.onDetached.emit(t.id,{oldWindowId:1,oldPosition:t.index});
+        t.windowId=2;t.index=index;
+        chrome.tabs.onAttached.emit(t.id,{newWindowId:2,newPosition:index});
+    }
+    filler.index=0;await store.chain;
+    assert.deepEqual(store.restoreQueue[0]?.legacyDuplicateCloseHold?.windowIds,[1,2]);
+    const anchor=tab(220,2,2,X);tabs.push(anchor);chrome.tabs.onCreated.emit(anchor);await store.chain;
+    assert.deepEqual(local.tabNameOverridesById||{},{});
+    assert.equal(ownerOf(store.spaces,999)?.id,'a');
+    assert.deepEqual(store.restoreQueue.map(r=>r.tabId),[11]);
+    assert.deepEqual(mutations,[]);
+});
+
+for (const start of ['before initialization','after initialization']) {
+    test(`Rejected canonical veto write keeps the known close through a retry: ${start}`, async () => {
+        const F='https://restore.test/retry-f', X='https://restore.test/retry-x';
+        const tab=(id,index,url=F)=>({id,index,windowId:11,url,pinned:false,incognito:false,status:'complete',groupId:-1});
+        const record={windowKey:'w',tabId:11,tabIndex:1,url:F,spaceId:'b',section:'temporaryTabs',order:0,nameOverride:{title:'Original only'}};
+        local.spaces=[space('a'),space('b')];local.spaceTabSnapshot=[record];session.spaceRestoreQueue=[record];session.activeSpaces={11:'a'};
+        local.spaceWindowSnapshot=[{key:'w',tabs:[F,F,X].map((url,index)=>({url,index,pinned:false}))}];
+        let rejected=0;
+        const write=chrome.storage.local.set;
+        chrome.storage.local.set=async data=>{
+            if(!rejected && data.spaceTabSnapshot?.some(r=>r.legacyDuplicateCloseHold)){rejected++;throw Error('Synthetic one-time veto checkpoint rejection');}
+            await write(data);
+        };
+        tabs=[tab(210,0),tab(211,1)];
+        const store=new SpaceStore();store.install();
+        if(start==='after initialization')await store.dispatch({action:'get'});
+        else chrome.tabs.onCreated.emit(tabs[1]);
+        tabs.pop();chrome.tabs.onRemoved.emit(211,{windowId:11,isWindowClosing:false});
+        if(start==='after initialization')await store.chain;
+        tabs.push(tab(999,1),tab(220,2,X));chrome.tabs.onCreated.emit(tabs[1]);chrome.tabs.onCreated.emit(tabs[2]);
+        await store.chain;
+        assert.equal(rejected,1);
+        assert.deepEqual(local.tabNameOverridesById||{},{});
+        assert.equal(ownerOf(store.spaces,999)?.id,'a');
+        assert.deepEqual(store.restoreQueue.map(r=>r.tabId),[11]);
+        assert.deepEqual(local.spaceTabSnapshot.find(r=>r.tabId===11)?.legacyDuplicateCloseHold?.windowIds,[11]);
+        assert.equal(store.uncommittedLegacyCloseGuards.size,0,'guard retired after successful local write, not before');
+        assert.deepEqual(mutations,[]);
+    });
+}

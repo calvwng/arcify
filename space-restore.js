@@ -24,7 +24,26 @@ const committedInventory = tabs => readableStrip(tabs) && tabs.length > 0 && una
         && (row.pendingUrl === undefined || typeof row.pendingUrl === 'string')
         && (row.pinned === undefined || typeof row.pinned === 'boolean'));
 const closeHold = 'legacyDuplicateCloseHold';
-const closeHeld = row => row != null && Object.hasOwn(row, closeHold);
+const hasHold = row => row != null && Object.hasOwn(row, closeHold);
+const windowIdOk = id => Number.isSafeInteger(id) && id > 0;
+export const validLegacyCloseEpoch = epoch => typeof epoch === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(epoch);
+const validIds = ids => Array.isArray(ids) && ids.length > 0 && ids.every(windowIdOk) && new Set(ids).size === ids.length;
+const scopedHold = mark => mark && Object.keys(mark).every(k => ['epoch','windowIds','tabIds'].includes(k))
+    && validLegacyCloseEpoch(mark.epoch) && validIds(mark.windowIds) && (!Object.hasOwn(mark,'tabIds') || validIds(mark.tabIds));
+function mergeHolds(a, b) {
+    if (!scopedHold(a) || !scopedHold(b) || a.epoch !== b.epoch) return true;
+    const tabIds = [...new Set([...(a.tabIds || []), ...(b.tabIds || [])])];
+    return { epoch:a.epoch, windowIds:[...new Set([...a.windowIds, ...b.windowIds])], ...(tabIds.length ? {tabIds} : {}) };
+}
+function heldForWindow(row, windowId, epoch, peers = []) {
+    if (!hasHold(row)) return false;
+    const mark = row[closeHold];
+    // Numeric window IDs are meaningful only in the browser session that
+    // observed the close. A lost/older/malformed checkpoint is a veto, never
+    // evidence that this is a different, unaffected window.
+    return !scopedHold(mark) || mark.epoch !== epoch || !windowIdOk(windowId) || mark.windowIds.includes(windowId)
+        || Boolean(mark.tabIds?.some(id => peers.some(tab => tab.id === id)));
+}
 
 // Negative evidence can remain broad, but identity needs one unambiguous
 // stored strip. Unknown slots and repeated keys/indices cannot prove uniqueness.
@@ -47,15 +66,56 @@ export function holdLegacyDuplicateAfterClose(queue, savedWindows, key, url) {
         ? { ...row, [closeHold]: true } : row);
 }
 
+// Until a live window is identified, the observed close disqualifies it as
+// an ordinal witness, but says nothing about ownership in other live windows.
+export function holdUnboundLegacyDuplicateAfterClose(queue, savedWindows, windowId, epoch, url, boundKeys) {
+    const possible = new Set();
+    const otherKeys = new Set([...boundKeys].filter(([id]) => id !== windowId).map(([,key]) => key));
+    for (const [key, history] of historicalProofs(savedWindows)) {
+        if (!otherKeys.has(key) && history?.filter(row => row.url === url).length >= 2) possible.add(key);
+    }
+    const mark = validLegacyCloseEpoch(epoch) && windowIdOk(windowId) ? {epoch, windowIds:[windowId]} : true;
+    return queue.map(row => row?.url === url && possible.has(row.windowKey)
+        ? {...row, [closeHold]:hasHold(row) ? mergeHolds(row[closeHold], mark) : mark} : row);
+}
+
+// An outbound native tab can carry the compromised ordinal into another
+// window. Its ID only spreads an existing veto; it can never bind a history.
+export function moveLegacyDuplicateCloseHolds(queue, epoch, id, { from, to, urls } = {}) {
+    if (!windowIdOk(id)) return queue;
+    return queue.map(row => {
+        const mark = row[closeHold];
+        if (!scopedHold(mark) || mark.epoch !== epoch) return row;
+        if (windowIdOk(from) && mark.windowIds.includes(from) && (!urls || urls.has(row.url)) && !mark.tabIds?.includes(id))
+            return {...row, [closeHold]:{...mark, tabIds:[...(mark.tabIds || []),id]}};
+        if (windowIdOk(to) && mark.tabIds?.includes(id) && !mark.windowIds.includes(to))
+            return {...row, [closeHold]:{...mark, windowIds:[...mark.windowIds,to]}};
+        return row;
+    });
+}
+
+export function bindLegacyDuplicateCloseHolds(queue, key, windowId, epoch) {
+    return queue.map(row => row.windowKey === key && scopedHold(row[closeHold]) && heldForWindow(row,windowId,epoch)
+        ? {...row,[closeHold]:true} : row);
+}
+
 // The canonical local write runs before the same session's checkpoint. An
 // interrupted session write must not resurrect the exact local negative proof.
 export function retainLegacyDuplicateCloseHolds(queue, snapshot) {
     const identity = row => row && typeof row.windowKey === 'string' && row.windowKey && nonemptyUrl(row.url)
         && Number.isSafeInteger(row.tabId) && row.tabId >= 0 && rawIndex(row.tabIndex)
         ? JSON.stringify([row.windowKey, row.tabId, row.tabIndex, row.url, row.spaceId, row.section]) : null;
-    const held = new Set(snapshot.filter(closeHeld).map(identity).filter(Boolean));
-    return held.size ? queue.map(row => held.has(identity(row)) && row[closeHold] !== true
-        ? { ...row, [closeHold]: true } : row) : queue;
+    const held = new Map();
+    for (const row of snapshot.filter(hasHold)) {
+        const id = identity(row);
+        if (id) held.set(id, held.has(id) ? mergeHolds(held.get(id), row[closeHold]) : row[closeHold]);
+    }
+    return held.size ? queue.map(row => {
+        const key = identity(row);
+        if (!held.has(key)) return row;
+        const local = held.get(key);
+        return {...row, [closeHold]:hasHold(row) ? mergeHolds(row[closeHold], local) : (scopedHold(local) ? local : true)};
+    }) : queue;
 }
 
 
@@ -122,7 +182,7 @@ function couldBeUnpositionedHistory(saved, live, url) {
             && (!urlOf(candidate) || mayHaveUrl(candidate, row.url))));
 }
 
-export function matchRestoreRecord(tab, queue, savedWindows, windowKeys, liveTabs, { candidateKeys = null } = {}) {
+export function matchRestoreRecord(tab, queue, savedWindows, windowKeys, liveTabs, { candidateKeys = null, closeEpoch } = {}) {
     // An in-flight destination is not proof of a saved tab, even when its URL was unique.
     if (tab.incognito || !stableUrl(tab)) return -1;
     liveTabs = liveTabs.filter(tab => !tab.incognito);
@@ -217,6 +277,13 @@ export function matchRestoreRecord(tab, queue, savedWindows, windowKeys, liveTab
             && t.pendingUrl === tab.pendingUrl && Boolean(t.pinned) === Boolean(tab.pinned));
     const historicalMatches = histories.get(key)?.filter(row => row.url === url) || [];
     const queuedIndex = scoped[0]?.record.tabIndex;
+    const closeHeld = row => heldForWindow(row, tab.windowId, closeEpoch, liveWindow);
+    // Missing historical indices cannot disqualify a rival on either the
+    // unique-URL or the exact duplicate-slot path.
+    const noUnpositionedRival = () => evidenceWindows.every(other => other.key === key
+        || (exactRawIndices(other.tabs) && exactRawIndices(liveWindow))
+        || !couldBeUnpositionedHistory(other.tabs, liveWindow, url)
+        || (independentlyPresent.has(other.key) && independentlyPresent.get(other.key) !== tab.windowId));
     // One row left in the pending queue is not a unique original URL. Missing
     // duplicate neighbours can compact into its raw slot without being it. A
     // genuinely unique URL, unlike a duplicate, doesn't need raw slot identity.
@@ -224,17 +291,14 @@ export function matchRestoreRecord(tab, queue, savedWindows, windowKeys, liveTab
         && (queuedIndex === undefined || (rawIndex(queuedIndex)
             && (historicalMatches[0].index === undefined || queuedIndex === historicalMatches[0].index)))
         && committedInventory(liveWindow) && liveWindow.filter(t => t.url === url).length === 1
-        && evidenceWindows.every(other => other.key === key
-            || (exactRawIndices(other.tabs) && exactRawIndices(liveWindow))
-            || !couldBeUnpositionedHistory(other.tabs, liveWindow, url)
-            || (independentlyPresent.has(other.key) && independentlyPresent.get(other.key) !== tab.windowId))) return scoped[0].index;
+        && noUnpositionedRival()) return scoped[0].index;
     // Recheck even previously claimed windows: an earlier anchor is not
     // proof of a duplicate strip after a fresh rival appears. A discarded
     // member's known committed URL is still eligible.
     if (observed && exactRawIndices(liveWindow) && committed(liveWindow) && legacyCohortMatches(saved, liveEvidence.get(tab.windowId))
         && [...liveEvidence].every(([id, shape]) => id === tab.windowId || !legacyCohortMatches(saved, shape, true))) {
         const atIndex = scoped.filter(({ record }) => record.tabIndex === tab.index);
-        if (atIndex.length === 1 && !closeHeld(atIndex[0].record)) return atIndex[0].index;
+        if (atIndex.length === 1 && !closeHeld(atIndex[0].record) && noUnpositionedRival()) return atIndex[0].index;
     }
     // Older snapshots have no window context. Keep their unique-URL recovery,
     // but leave duplicates pending rather than applying arbitrary metadata.
