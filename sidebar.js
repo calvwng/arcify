@@ -3070,7 +3070,14 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, d
                 try {
                     const result=await chrome.runtime.sendMessage({...route,action:'activate',deferFocusConfirmation:true});
                     if(!result?.success)throw new Error(result?.error||'Split View action was not confirmed. Check the sidebar before retrying.');
-                    if(result.confirmationToken&&result.pendingMessage){
+                    if(result.openReview){
+                        const current=()=>splitFocusConfirmationUI.isCurrent(attempt)&&document.visibilityState!=='hidden'&&noticeFence===splitFocusNoticeFence();
+                        if(current()) await splitPinAttachUI.open(route.bookmarkId,{route,result,current,done:async reply=>{
+                            if(!current())return;
+                            if(reply.confirmationToken&&reply.pendingMessage)splitFocusConfirmationUI.accept(attempt,route,noticeFence,reply);
+                            else await refreshActiveSpaceUI();
+                        }});
+                    }else if(result.confirmationToken&&result.pendingMessage){
                         if(document.visibilityState!=='hidden')splitFocusConfirmationUI.accept(attempt,route,noticeFence,result);
                     }else await refreshActiveSpaceUI();
                 }

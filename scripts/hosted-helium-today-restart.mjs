@@ -16,7 +16,7 @@ const expectedLabelByRole={named:'Hosted QA Named Tab',rival:otherNamed?'Hosted 
 const expectedSpaceByRole={named:'Hosted QA Blue',rival:otherNamed?'Hosted QA Amber':null};
 const extension = path.resolve('dist');
 const hash = createHash('sha256').update(await readFile(path.join(extension, 'background.js'))).digest('hex');
-assert.equal(hash, 'f928b3cf6da77bd1086c8b5d184d4bde271af561823d7beccfc49a0cec3d5965');
+assert.equal(hash, '634d4a881d9d85659547052f051f2d0c34f2003251a3cf9afdb1089c6e16d852');
 const profile = await mkdtemp(path.join(os.tmpdir(), 'arcify-hosted-helium-'));
 const server = createServer((req, res) => {
   if (!['/shared', '/named-anchor', '/rival-anchor'].includes(req.url)) {
@@ -183,7 +183,7 @@ try{
       const folder=await chrome.bookmarks.create({parentId,title:spaceName});
       const target=(await request('get')).find(s=>s.bookmarkFolderId===folder.id);
       if(!target)throw Error('Test Space not found');
-  
+
       // Seed membership via the Space store instead of impersonating a native
       // sidebar move. This tests restart ownership, not the Move menu.
       await request('assign',{tabId:id,spaceId:target.id,pinned:false,newTodayTab:true});

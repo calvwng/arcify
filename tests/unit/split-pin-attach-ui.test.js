@@ -35,3 +35,28 @@ test('dialog name and existing scope warning stay associated through Escape and 
  }
  assert.deepEqual(f.calls.map(r=>r.action),['attachCandidates','attachCandidates']);
 });
+
+function ordinary(f,count=1,current=()=>true){
+ const route={...f.context,bookmarkId:'pin'},results=[];
+ const result={openReview:true,candidates:Array.from({length:count},(_,i)=>({candidateToken:'c'+i,entries:[{tabId:10+i,index:i,url:'https://same.test'}]})),openNewToken:'new',unavailable:!count};
+ return {route,results,open:()=>f.ui.open('pin',{route,result,current,done:r=>results.push(r)})};
+}
+test('one exact possible pair can be focused in one explicit click; no extra activate or implicit open',async()=>{
+ const f=fixture();const o=ordinary(f);await o.open();assert.equal(f.calls.length,0);assert.equal(f.button('Cancel').autofocus,true);
+ assert.match(f.document.getElementById(f.button('Focus existing').getAttribute('aria-describedby')).textContent,/Tab 10/);
+ f.button('Focus existing').click();await settle();assert.deepEqual(f.calls,[{type:'splitPinAction',action:'focusExisting',...o.route,candidateToken:'c0',deferFocusConfirmation:true}]);assert.equal(o.results.length,1);
+});
+test('ambiguous pairs have no default; Escape and Cancel issue no mutation; Open new sends one token',async()=>{
+ const f=fixture(),o=ordinary(f,2);await o.open();assert.equal(f.button('Focus existing').disabled,true);f.button('Cancel').click();await o.open();
+ f.document.querySelector('dialog').dispatchEvent(new f.window.Event('cancel'));assert.equal(f.calls.length,0);
+ await o.open();const b=f.button('Open new');b.click();b.click();await settle();assert.deepEqual(f.calls,[{type:'splitPinAction',action:'openNew',...o.route,candidateToken:'new'}]);
+});
+test('uncertain match leaves only explicit new or cancel; lost route rejects the old dialog',async()=>{
+ const f=fixture(),o=ordinary(f,0);await o.open();assert.equal(f.button('Focus existing').disabled,true);f.context.spaceId='other';
+ f.button('Open new').click();await settle();assert.equal(f.calls.length,0);assert.match(f.document.querySelector('[role=status]').textContent,/Space changed/);
+});
+test('stale visibility/Space generation cannot show a late ordinary review or submit after an ABA',async()=>{
+ const f=fixture();let generation=5;const o=ordinary(f,1,()=>generation===5);
+ generation++;await o.open();assert.equal(f.document.querySelector('dialog'),null);
+ const live=ordinary(f,1,()=>generation===6);await live.open();generation+=2;f.button('Focus existing').click();await settle();assert.equal(f.calls.length,0);assert.match(f.document.querySelector('[role=status]').textContent,/changed/);
+});
