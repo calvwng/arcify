@@ -116,44 +116,71 @@ try{
     Object.values(i.tabs).every(t=>!t.pinned&&!t.incognito&&!t.pendingUrl&&t.index===0);
   let warm=await until(async()=>{const i=await inventory();return paired(i)&&Object.values(i.tabs).every(t=>t.active)&&i;},'both warm strips load at raw index 0');
   stage='assign known label and Space';
-  await control.evaluate(async ({id,win,url})=>{
-    const request=async (action,extra={})=>{const out=await chrome.runtime.sendMessage({type:'spaceStore',action,...extra});assertOK(out);return out.spaces;};
-    function assertOK(x){if(!x?.success)throw Error('Arcify request failed: '+JSON.stringify(x));}
-    const spaces=await request('get');
-    const source=spaces[0];
+  const renameUrl='chrome-extension://'+originalExtensionId+'/options.html#hosted-today-rename';
+  const seed=await control.evaluate(async ({id,win,renameUrl})=>{
+    const request=async (action,extra={})=>{
+      const out=await chrome.runtime.sendMessage({type:'spaceStore',action,...extra});
+      if(!out?.success)throw Error('Arcify Space setup failed: '+JSON.stringify(out));
+      return out.spaces;
+    };
+    const source=(await request('get'))[0];
     const parentId=(await chrome.bookmarks.get(source.bookmarkFolderId))[0].parentId;
     const folder=await chrome.bookmarks.create({parentId,title:'Hosted QA Blue'});
     const target=(await request('get')).find(s=>s.bookmarkFolderId===folder.id);
     if(!target)throw Error('Test Space not found');
-    await request('activate',{windowId:win,spaceId:source.id});
-    const repr=(await chrome.storage.local.get('todayOrderRepresentation')).todayOrderRepresentation;
-    const move=await chrome.runtime.sendMessage({type:'moveTodayTabsToSpace',inverted:!!repr?.inverted,windowId:win,spaceId:source.id,
-      bookmarkFolderId:source.bookmarkFolderId,destinationSpaceId:target.id,destinationBookmarkFolderId:target.bookmarkFolderId,entries:[{tabId:id,url}]});
-    assertOK(move);
-    if(!move.batch?.completed?.includes(id)||move.batch?.uncertain)throw Error('Move did not commit');
+
+    // Seed membership via the Space store instead of impersonating a native
+    // sidebar move. This tests restart ownership, not the Move menu.
+    await request('assign',{tabId:id,spaceId:target.id,pinned:false,newTodayTab:true});
+    const assigned=(await request('get')).find(s=>s.id===target.id);
+    if(!assigned?.temporaryTabs?.includes(id))throw Error('Synthetic Today assignment was not persisted');
     await request('activate',{windowId:win,spaceId:target.id});
-    const req={type:'tabMenuAction',action:'describe',windowId:win,spaceId:target.id,bookmarkFolderId:target.bookmarkFolderId,tabId:id};
-    const describe=await chrome.runtime.sendMessage(req);
-    if(!describe?.expected)throw Error('Missing synthetic tab rename context');
-    const rename=await chrome.runtime.sendMessage({...req,action:'rename',expected:describe.expected,value:'Hosted QA Named Tab'});
-    assertOK(rename);
-  },{id:warm.tabs.named.id,win:warm.tabs.named.windowId,url:urls.shared});
+    // Rename checks the sender's window. The inactive options tab is a real
+    // extension page in the owning fixture window and is removed before restart.
+    const tab=await chrome.tabs.create({url:renameUrl,windowId:win,active:false});
+    return {tabId:tab.id,spaceId:target.id,bookmarkFolderId:target.bookmarkFolderId};
+  },{id:warm.tabs.named.id,win:warm.tabs.named.windowId,renameUrl});
+  stage='rename the synthetic tab from its owning window';
+  try {
+    const t=await browser.waitForTarget(t=>t.type()==='page'&&t.url()===renameUrl,{timeout:12000});
+    const page=await t.page();
+    assert(page,'Missing fixture rename page');
+    await page.evaluate(async ({seed,id,win,extensionId})=>{
+      const tab=await chrome.tabs.getCurrent();
+      if(chrome.runtime.id!==extensionId||tab?.id!==seed.tabId||tab.windowId!==win||tab.active)
+        throw Error('Rename page is not the inactive extension tab in the owning window');
+      const req={type:'tabMenuAction',action:'describe',windowId:win,spaceId:seed.spaceId,bookmarkFolderId:seed.bookmarkFolderId,tabId:id};
+      const describe=await chrome.runtime.sendMessage(req);
+      if(!describe?.success||!describe.expected)throw Error('Tab context failed: '+JSON.stringify(describe));
+      const response=await chrome.runtime.sendMessage({...req,action:'rename',expected:describe.expected,value:'Hosted QA Named Tab'});
+      if(!response?.success)throw Error('Arcify rename failed: '+JSON.stringify(response));
+    },{seed,id:warm.tabs.named.id,win:warm.tabs.named.windowId,extensionId:originalExtensionId});
+  } finally {
+    await control.evaluate(id=>chrome.tabs.remove(id),seed.tabId);
+  }
   const blue=i=>i.spaces.find(s=>s.name==='Hosted QA Blue')?.temporaryTabs??[];
   const correct=i=>alias(i,'named')==='Hosted QA Named Tab'&&blue(i).includes(i.tabs.named?.id);
   const safe=i=>!alias(i,'rival')&&!blue(i).includes(i.tabs.rival?.id);
+  stage='verify warm ownership after removing rename helper';
   warm=await until(async()=>{const i=await inventory();return paired(i)&&correct(i)&&safe(i)&&i;},'warm label and Space verified');
   stage='remove the controller and wait for the saved layout checkpoint';
   // Keep the page out of both fixture windows. Check the durable checkpoint
   // from that independent window, then close it before saving the session.
   // Product snapshots may include the controller window while it is open.
-  await until(async()=>control.evaluate(async ({ids})=>{
+  await until(async()=>control.evaluate(async ({ids,named,rival,spaceId})=>{
     const s=await chrome.storage.local.get(['spaceTabSnapshot','spaceWindowSnapshot']);
     const all=await chrome.tabs.query({});
     const current=await chrome.tabs.getCurrent();
     const windows=new Set(all.filter(t=>ids.includes(t.id)).map(t=>t.windowId));
+    const saved=ids.map(id=>s.spaceTabSnapshot?.find(r=>r.tabId===id));
+    const keyFor=id=>saved[ids.indexOf(id)]?.windowKey;
+    const stored=saved[ids.indexOf(named)];
     return current&&!windows.has(current.windowId)&&windows.size===2&&
-      ids.every(id=>s.spaceTabSnapshot?.some(r=>r.tabId===id))&&s.spaceWindowSnapshot?.length>=2;
-  },{ids:[...Object.values(warm.tabs),...Object.values(warm.roots)].map(t=>t.id)}),'four durable warm rows');
+      saved.every(r=>r?.windowKey)&&keyFor(named)!==keyFor(rival)&&
+      [keyFor(named),keyFor(rival)].every(key=>s.spaceWindowSnapshot?.some(r=>r.key===key))&&
+      stored?.spaceId===spaceId&&stored?.nameOverride?.name==='Hosted QA Named Tab';
+  },{ids:[...Object.values(warm.tabs),...Object.values(warm.roots)].map(t=>t.id),
+    named:warm.tabs.named.id,rival:warm.tabs.rival.id,spaceId:seed.spaceId}),'four durable warm rows with the expected label');
   await control.close();
   control=null;
   stage='confirm only the two fixture windows remain before shutdown';
