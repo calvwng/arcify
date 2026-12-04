@@ -126,6 +126,12 @@ try{
       return win.id;
     },urls);
     const warm=await fixturePage(win,'split-warm');
+    await until(async()=>warm.page.evaluate(async ({win,urls})=>{
+      const rows=(await chrome.tabs.query({windowId:win})).filter(t=>[urls['named-anchor'],urls['rival-anchor']].includes(t.url))
+        .sort((a,b)=>a.index-b.index);
+      return rows.length===3&&rows.every((t,i)=>t.index===i&&t.status==='complete'&&!t.pendingUrl&&
+        t.url===urls[i===0?'named-anchor':'rival-anchor']);
+    },{win,urls}),'three committed Windows fixture tabs and exact original order',20000);
     const proof=await warm.page.evaluate(async ({win,urls})=>{
       const msg=async (type,action,fields={})=>{
         const r=await chrome.runtime.sendMessage({type,action,...fields});
