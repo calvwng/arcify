@@ -1,0 +1,75 @@
+name: Hosted Windows Helium with both Arcify drafts
+on:
+  push:
+    branches: [diagnostic/arcify-windows-split-today-composition-20261204]
+permissions:
+  contents: read
+jobs:
+  helium-today:
+    if: github.repository == 'calvwng/arcify' && github.ref == 'refs/heads/diagnostic/arcify-windows-split-today-composition-20261204'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check out exact Today recovery product commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 476131fd9c6170ab64f51f6a7791fbe5783a4761
+          fetch-depth: 2
+          persist-credentials: false
+          path: today-product
+      - name: Verify and compose only the two reviewed product revisions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function RequireGit($actual, $expected) {
+            if ($LASTEXITCODE -ne 0 -or ([string]$actual).Trim() -ne $expected) { throw "Unexpected git identity: $actual (expected $expected)" }
+          }
+          RequireGit (git rev-parse 'HEAD^') 'a4bbd78f1e1ef00039a8232426c30656550fd7f8'
+          RequireGit (git rev-parse 'HEAD^^{tree}') '16f8b90dc8381071d5c3b4433d34967c005d422f'
+          RequireGit (git -C today-product rev-parse HEAD) '476131fd9c6170ab64f51f6a7791fbe5783a4761'
+          RequireGit (git -C today-product rev-parse 'HEAD^{tree}') '0aa3fe3fe1e3a8f009c13974204f67216b9b0184'
+          RequireGit (git -C today-product rev-parse 'HEAD^') 'e450979184b35a3ac7e2353595e441e14bad5755'
+          $expectedSupplemental = @('.github/workflows/hosted-helium-composed-today.yml', 'scripts/hosted-helium-composed-today.mjs')
+          $actualSupplemental = @(git diff --name-only 'HEAD^' HEAD | Sort-Object)
+          if ($LASTEXITCODE -ne 0 -or (($actualSupplemental -join ',') -ne ($expectedSupplemental -join ','))) { throw 'Unexpected diagnostic scope' }
+          $patch = Join-Path $env:RUNNER_TEMP 'arcify-today-composition.patch'
+          git -C today-product diff --full-index "--output=$patch" 'HEAD^' HEAD
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $patch).Length -eq 0) { throw 'Could not stage reviewed Today patch' }
+          $env:GIT_INDEX_FILE = Join-Path $env:RUNNER_TEMP 'arcify-composition.index'
+          try {
+            git read-tree 'HEAD^'
+            if ($LASTEXITCODE -ne 0) { throw 'Could not seed product-only index' }
+            git apply --cached --3way $patch
+            if ($LASTEXITCODE -ne 0) { throw 'Composition needs an unreviewed conflict resolution' }
+            RequireGit (git write-tree) '58a45ea9e9010a2b734305cc02b0c0f345a88a3f'
+          } finally { Remove-Item Env:GIT_INDEX_FILE }
+          git apply --index --3way $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Could not apply exact composed product' }
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected working-tree delta' }
+          "Exact composed app tree: 58a45ea9e9010a2b734305cc02b0c0f345a88a3f"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - run: npm ci
+      - run: npm run build
+      - name: Fetch and verify the pinned Helium ZIP
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'helium_0.21.3.1_x64-windows.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'arcify-helium-0.21.3.1'
+          Invoke-WebRequest 'https://github.com/imputnet/helium-windows/releases/download/0.21.3.1/helium_0.21.3.1_x64-windows.zip' -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() -ne 'fc39b124116dcfbb446ff37f5bc948e73c73ddb442c7f6df731f298c514cf79e') { throw 'Unexpected Helium ZIP digest' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $bins = @(Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object { $_.Name -in @('chrome.exe', 'helium.exe') })
+          if ($bins.Count -ne 1) { throw 'Cannot identify exactly one Helium executable' }
+          if ($bins[0].VersionInfo.FileVersion -notmatch '^0\.21\.3\.1(\D|$)') { throw 'Unexpected Helium executable version' }
+          "HELIUM_BIN=$($bins[0].FullName)" >> $env:GITHUB_ENV
+      - run: node scripts/hosted-helium-composed-today.mjs
