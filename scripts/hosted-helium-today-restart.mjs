@@ -209,13 +209,22 @@ try{
   const blue=i=>i.spaces.find(s=>s.name==='Hosted QA Blue')?.temporaryTabs??[];
   const correct=i=>alias(i,'named')==='Hosted QA Named Tab'&&blue(i).includes(i.tabs.named?.id);
   const safe=i=>!alias(i,'rival')&&!blue(i).includes(i.tabs.rival?.id);
+  stage='refresh the product checkpoint after removing the rename helper';
+  await control.evaluate(async ({windowId,spaceId,helperId})=>{
+    if((await chrome.tabs.query({windowId})).some(t=>t.id===helperId))
+      throw Error('The temporary rename helper is still present');
+    // Re-activate the already selected test Space through the ordinary app
+    // writer. This waits for a real persisted layout after helper teardown.
+    const saved=await chrome.runtime.sendMessage({type:'spaceStore',action:'activate',windowId,spaceId});
+    if(!saved?.success)throw Error('Arcify did not checkpoint the settled warm window');
+  },{windowId:warm.tabs.named.windowId,spaceId:seed.spaceId,helperId:seed.tabId});
   stage='verify warm ownership after removing rename helper';
   warm=await until(async()=>{const i=await inventory();return paired(i)&&correct(i)&&safe(i)&&i;},'warm label and Space verified');
   stage='remove the controller and wait for the saved layout checkpoint';
   // Keep the page out of both fixture windows. Check the durable checkpoint
   // from that independent window, then close it before saving the session.
   // Product snapshots may include the controller window while it is open.
-  await until(async()=>control.evaluate(async ({ids,named,rival,spaceId})=>{
+  const warmEvidence=await until(async()=>control.evaluate(async ({ids,named,rival,spaceId,urls})=>{
     const s=await chrome.storage.local.get(['spaceTabSnapshot','spaceWindowSnapshot']);
     const all=await chrome.tabs.query({});
     const current=await chrome.tabs.getCurrent();
@@ -223,12 +232,19 @@ try{
     const saved=ids.map(id=>s.spaceTabSnapshot?.find(r=>r.tabId===id));
     const keyFor=id=>saved[ids.indexOf(id)]?.windowKey;
     const stored=saved[ids.indexOf(named)];
-    return current&&!windows.has(current.windowId)&&windows.size===2&&
+    const exactStrip=(id,anchor)=>{
+      const tabs=s.spaceWindowSnapshot?.find(r=>r.key===keyFor(id))?.tabs;
+      return tabs?.length===2&&tabs.every((t,index)=>
+        t.index===index&&!t.pinned&&t.url===(index===0?urls.shared:urls[anchor]));
+    };
+    const complete=current&&!windows.has(current.windowId)&&windows.size===2&&
       saved.every(r=>r?.windowKey)&&keyFor(named)!==keyFor(rival)&&
-      [keyFor(named),keyFor(rival)].every(key=>s.spaceWindowSnapshot?.some(r=>r.key===key))&&
+      exactStrip(named,'named-anchor')&&exactStrip(rival,'rival-anchor')&&
       stored?.spaceId===spaceId&&stored?.nameOverride?.name==='Hosted QA Named Tab';
+    return complete?{namedRows:2,rivalRows:2,helperAbsent:true}:false;
   },{ids:[...Object.values(warm.tabs),...Object.values(warm.roots)].map(t=>t.id),
-    named:warm.tabs.named.id,rival:warm.tabs.rival.id,spaceId:seed.spaceId}),'four durable warm rows with the expected label');
+    named:warm.tabs.named.id,rival:warm.tabs.rival.id,spaceId:seed.spaceId,urls}),
+    'two exact durable warm strips with no rename helper and the expected label');
   await control.close();
   control=null;
   stage='confirm only the two fixture windows remain before shutdown';
@@ -236,7 +252,7 @@ try{
   assert.equal(pages.length,4,'Unexpected browser pages before restart');
   assert(pages.every(page=>Object.values(urls).includes(page.url())),'Unexpected nonfixture page before restart');
   stage='clean CDP close and cold relaunch';
-  console.log(JSON.stringify({stage,version,warmPid,shutdown:'CDP Browser.close; not the Helium menu Exit',warmNamesVerified:true}));
+  console.log(JSON.stringify({stage,version,warmPid,shutdown:'CDP Browser.close; not the Helium menu Exit',warmNamesVerified:true,warmEvidence}));
   assert.equal(await close(),warmPid);
   await launch();
   assert.notEqual(browser.process().pid,warmPid,'expected independent browser process');
