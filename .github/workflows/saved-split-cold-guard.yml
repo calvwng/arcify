@@ -1,0 +1,137 @@
+name: 'Arcify composition: Saved Split View after Today recovery changes'
+on:
+  push:
+    branches: [diagnostic/arcify-split-today-composition-20261204]
+permissions:
+  contents: read
+jobs:
+  native-cold-linked-split:
+    if: github.run_attempt == 1 && github.repository == 'calvwng/arcify' && github.event_name == 'push' && github.event.created == true && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {selection: left, control: explicit-open}
+    timeout-minutes: 25
+    env:
+      CI: 'true'
+      ARCIFY_GUARD_CONTROL: ${{ matrix.control }}
+      ARCIFY_CLOSE_SELECTION: ${{ matrix.selection }}
+      ARCIFY_PAIRED_RUN_MODE: split-cold-diagnostic
+      ARCIFY_TEST_HEAD: ${{ github.sha }}
+    steps:
+      - name: Check out exact authorized Arcify diagnostic commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+          path: arcify
+      - name: Check out exact Today recovery product commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 476131fd9c6170ab64f51f6a7791fbe5783a4761
+          fetch-depth: 2
+          persist-credentials: false
+          path: today-product
+      - name: Check out reviewed Spotlight companion
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          persist-credentials: false
+          path: arcify-spotlight
+      - name: Verify approved product parent and only supplemental files
+        working-directory: arcify
+        run: |
+          set -euo pipefail
+          mkdir -p test-results/native-cold-linked-split
+          printf '%s %s %s\n' "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" > test-results/native-cold-linked-split/run-custody.txt
+          test "$GITHUB_REF" = refs/heads/diagnostic/arcify-split-today-composition-20261204
+          jq -e --arg sha "$GITHUB_SHA" '.created == true and .deleted == false and .before == "0000000000000000000000000000000000000000" and .after == $sha' "$GITHUB_EVENT_PATH" >/dev/null
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD | wc -w)" = 2
+          test "$(git rev-parse HEAD^)" = a4bbd78f1e1ef00039a8232426c30656550fd7f8
+          test "$(git rev-parse HEAD^^{tree})" = 16f8b90dc8381071d5c3b4433d34967c005d422f
+          test "$(git -C ../arcify-spotlight rev-parse HEAD)" = c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          test "$(git diff --name-status --no-renames HEAD^ HEAD | cut -f1 | sort -u)" = A
+          git diff --name-only HEAD^ HEAD | LC_ALL=C sort > /tmp/native-cold-paths.txt
+          diff -u scripts/native-cold-allowed-paths.txt /tmp/native-cold-paths.txt
+          git diff --exit-code
+      - name: Apply both independently reviewed product changes in the disposable checkout
+        working-directory: arcify
+        run: |
+          set -euo pipefail
+          test "$(git -C ../today-product rev-parse HEAD)" = 476131fd9c6170ab64f51f6a7791fbe5783a4761
+          test "$(git -C ../today-product rev-parse HEAD^{tree})" = 0aa3fe3fe1e3a8f009c13974204f67216b9b0184
+          test "$(git -C ../today-product rev-parse HEAD^)" = e450979184b35a3ac7e2353595e441e14bad5755
+          patch="$RUNNER_TEMP/today-composition.patch"
+          git -C ../today-product diff --full-index HEAD^ HEAD > "$patch"
+          test -s "$patch"
+          product_index="$RUNNER_TEMP/arcify-composition.index"
+          test ! -e "$product_index"
+          GIT_INDEX_FILE="$product_index" git read-tree HEAD^
+          GIT_INDEX_FILE="$product_index" git apply --cached --3way "$patch"
+          test "$(GIT_INDEX_FILE="$product_index" git write-tree)" = 58a45ea9e9010a2b734305cc02b0c0f345a88a3f
+          git apply --index --3way "$patch"
+          diff -u <(git -C ../today-product diff --name-only HEAD^ HEAD | LC_ALL=C sort) <(git diff --cached --name-only | LC_ALL=C sort)
+          git diff --exit-code
+          echo "Exact composed app tree: 58a45ea9e9010a2b734305cc02b0c0f345a88a3f"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.23.5'
+          cache: npm
+          cache-dependency-path: |
+            arcify/package-lock.json
+            arcify/scripts/paired-chrome-runtime/package-lock.json
+            arcify-spotlight/package-lock.json
+      - name: Install only locked dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+      - name: Verify isolated runtime and generate supplemental runner
+        working-directory: arcify
+        run: |
+          npm test --prefix scripts/paired-chrome-runtime
+          node --check scripts/native-cold-link-tail.mjs
+          node scripts/build-native-cold-link-runner.mjs
+          node --check scripts/.native-cold-link-runner.mjs
+          git diff --exit-code
+      - name: Build exact verified composed product sources
+        run: |
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+          (
+            cd arcify/dist
+            find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > ../test-results/native-cold-linked-split/actual-arcify-dist.sha256
+          )
+      - name: Validate preinstalled native Split-capable Chrome
+        working-directory: arcify
+        run: |
+          set -o pipefail
+          mkdir -p test-results/native-cold-linked-split
+          node --input-type=module <<'NODE' | tee test-results/native-cold-linked-split/preinstalled-chrome.log
+          import assert from 'node:assert/strict';
+          import {CHROME_EXECUTABLE,inspectInstalledChromeRuntime,validateNamespaceLaunchEnvironment} from './scripts/paired-chrome-sandbox.mjs';
+          validateNamespaceLaunchEnvironment(process.env,process.getuid?.());
+          const runtime=await inspectInstalledChromeRuntime(CHROME_EXECUTABLE);
+          assert(Number(runtime.package.browserVersion.split('.')[0])>=155,'Preinstalled stable Chrome must support native split. No browser installation or policy changes.');
+          console.log('Compatible preinstalled stable Chrome', runtime.package.browserVersion);
+          NODE
+      - name: Verify explicit Open new from a saved pin beside a restored pair
+        timeout-minutes: 10
+        working-directory: arcify
+        run: |
+          set -o pipefail
+          xvfb-run --auto-servernum node scripts/.native-cold-link-runner.mjs ../arcify-spotlight 2>&1 | tee test-results/native-cold-linked-split/runner.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-guard-${{ matrix.selection }}-${{ matrix.control }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: arcify/test-results/native-cold-linked-split/
+          if-no-files-found: warn
+          retention-days: 14
