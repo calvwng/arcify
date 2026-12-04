@@ -22,7 +22,9 @@ const server = createServer((req, res) => {
 await new Promise((ok, no) => {server.once('error', no);server.listen(0,'127.0.0.1',ok);});
 const base = 'http://127.0.0.1:' + server.address().port;
 const urls = Object.fromEntries(['shared','named-anchor','rival-anchor'].map(k => [k, base+'/'+k]));
-let browser, worker, version, originalExtensionId;
+let browser, control, version, originalExtensionId;
+const manifest=JSON.parse(await readFile(path.join(extension,'manifest.json'),'utf8'));
+assert.equal(manifest.options_page,'options.html');
 const delay = ms => new Promise(r=>setTimeout(r,ms));
 async function until(fn, label, ms = 14000) {
   const end=Date.now()+ms;
@@ -37,9 +39,29 @@ async function launch() {
   version=await browser.version();
   assert.match(version,/157\.0\.8103\.78/, 'unexpected Chromium build');
   const t=await browser.waitForTarget(t=>t.type()==='service_worker'&&/^chrome-extension:\/\/[a-p]{32}\/background\.js$/.test(t.url()),{timeout:20000});
-  worker=await t.worker();assert(worker,'Arcify worker missing');
   const id=new URL(t.url()).hostname;
   if(originalExtensionId)assert.equal(id,originalExtensionId,'extension identity changed');else originalExtensionId=id;
+}
+async function openControl() {
+  const url='chrome-extension://'+originalExtensionId+'/options.html#hosted-today-control';
+  const cdp=await browser.target().createCDPSession();
+  try {
+    await cdp.send('Target.createTarget',{url,newWindow:true,background:true});
+    const target=await browser.waitForTarget(t=>t.type()==='page'&&t.url()===url,{timeout:12000});
+    const page=await target.page();
+    assert(page,'Missing options page controller');
+    await page.waitForFunction(()=>document.readyState!=='loading',{timeout:10000});
+    const runtime=await page.evaluate(()=>{
+      const c=globalThis.chrome;
+      if(!c?.runtime?.id||!c.tabs?.query||!c.windows?.getAll||!c.storage?.local?.get||!c.bookmarks?.get)
+        throw Error('Options page does not expose the required Arcify APIs');
+      return {id:c.runtime.id,name:c.runtime.getManifest().name,version:c.runtime.getManifest().version};
+    });
+    assert.deepEqual(runtime,{id:originalExtensionId,name:manifest.name,version:manifest.version});
+    return page;
+  } finally {
+    await cdp.detach();
+  }
 }
 async function close() {
   const p=browser.process();assert(p&&p.pid);
@@ -53,9 +75,11 @@ async function close() {
   browser=null;return p.pid;
 }
 async function inventory(){
-  return worker.evaluate(async urls=>{
+  return control.evaluate(async urls=>{
     const all=await chrome.tabs.query({});
+    const current=await chrome.tabs.getCurrent();
     const scoped=all.filter(t=>Object.values(urls).includes(t.url));
+    if(scoped.some(t=>t.windowId===current?.windowId))throw Error('Controller window contaminated the fixtures');
     const state=await chrome.storage.local.get(['tabNameOverridesById','spaces']);
     const roots={named:scoped.find(t=>t.url===urls['named-anchor']),rival:scoped.find(t=>t.url===urls['rival-anchor'])};
     const tabs=Object.fromEntries(Object.entries(roots).filter(([,v])=>v).map(([k,v])=>[k,scoped.find(t=>t.windowId===v.windowId&&t.url===urls.shared)]));
@@ -69,23 +93,30 @@ let stage='prelaunch';
 try{
   stage='launch pinned Windows browser';
   await launch();
+  stage='verify the Arcify options page as the warm test controller';
+  control=await openControl();
   stage='create two isolated test windows';
   const warmPid=browser.process().pid;
-  await worker.evaluate(async urls=>{
+  await control.evaluate(async urls=>{
     await chrome.storage.sync.set({syncTabGroups:false,startupLauncherEnabled:false,onboardingCompleted:true});
+    const current=await chrome.tabs.getCurrent();
+    if(!current)throw Error('Cannot identify the controller tab');
     const older=await chrome.windows.getAll({});
+    const controller=await chrome.tabs.query({windowId:current.windowId});
+    if(controller.length!==1||controller[0].id!==current.id)
+      throw Error('The controller is not in its own window');
     const a=await chrome.windows.create({url:[urls.shared,urls['named-anchor']],focused:true});
     await chrome.windows.create({url:[urls.shared,urls['rival-anchor']],focused:true});
-    for(const w of older)await chrome.windows.remove(w.id);
+    if([a.id,current.windowId].some(id=>id==null)||a.id===current.windowId)
+      throw Error('Missing separate windows');
+    for(const w of older)if(w.id!==current.windowId)await chrome.windows.remove(w.id);
     await chrome.windows.update(a.id,{focused:true});
   },urls);
   const paired=i=>i.scopedCount===4&&i.tabs.named&&i.tabs.rival&&i.tabs.named.windowId!==i.tabs.rival.windowId&&
     Object.values(i.tabs).every(t=>!t.pinned&&!t.incognito&&!t.pendingUrl&&t.index===0);
   let warm=await until(async()=>{const i=await inventory();return paired(i)&&Object.values(i.tabs).every(t=>t.active)&&i;},'both warm strips load at raw index 0');
   stage='assign known label and Space';
-  const control=await browser.newPage();
-  await control.goto('chrome-extension://'+originalExtensionId+'/options.html', {waitUntil:'domcontentloaded'});
-  try { await control.evaluate(async ({id,win,url})=>{
+  await control.evaluate(async ({id,win,url})=>{
     const request=async (action,extra={})=>{const out=await chrome.runtime.sendMessage({type:'spaceStore',action,...extra});assertOK(out);return out.spaces;};
     function assertOK(x){if(!x?.success)throw Error('Arcify request failed: '+JSON.stringify(x));}
     const spaces=await request('get');
@@ -106,22 +137,39 @@ try{
     if(!describe?.expected)throw Error('Missing synthetic tab rename context');
     const rename=await chrome.runtime.sendMessage({...req,action:'rename',expected:describe.expected,value:'Hosted QA Named Tab'});
     assertOK(rename);
-  },{id:warm.tabs.named.id,win:warm.tabs.named.windowId,url:urls.shared}); }
-  finally { await control.close(); }
+  },{id:warm.tabs.named.id,win:warm.tabs.named.windowId,url:urls.shared});
   const blue=i=>i.spaces.find(s=>s.name==='Hosted QA Blue')?.temporaryTabs??[];
   const correct=i=>alias(i,'named')==='Hosted QA Named Tab'&&blue(i).includes(i.tabs.named?.id);
   const safe=i=>!alias(i,'rival')&&!blue(i).includes(i.tabs.rival?.id);
   warm=await until(async()=>{const i=await inventory();return paired(i)&&correct(i)&&safe(i)&&i;},'warm label and Space verified');
-  stage='wait for the saved layout checkpoint';
-  await until(async()=>worker.evaluate(async ({ids})=>{
+  stage='remove the controller and wait for the saved layout checkpoint';
+  // Keep the page out of both fixture windows. Check the durable checkpoint
+  // from that independent window, then close it before saving the session.
+  // Product snapshots may include the controller window while it is open.
+  await until(async()=>control.evaluate(async ({ids})=>{
     const s=await chrome.storage.local.get(['spaceTabSnapshot','spaceWindowSnapshot']);
-    return ids.every(id=>s.spaceTabSnapshot?.some(r=>r.tabId===id))&&s.spaceWindowSnapshot?.length===2;
+    const all=await chrome.tabs.query({});
+    const current=await chrome.tabs.getCurrent();
+    const windows=new Set(all.filter(t=>ids.includes(t.id)).map(t=>t.windowId));
+    return current&&!windows.has(current.windowId)&&windows.size===2&&
+      ids.every(id=>s.spaceTabSnapshot?.some(r=>r.tabId===id))&&s.spaceWindowSnapshot?.length>=2;
   },{ids:[...Object.values(warm.tabs),...Object.values(warm.roots)].map(t=>t.id)}),'four durable warm rows');
+  await control.close();
+  control=null;
+  stage='confirm only the two fixture windows remain before shutdown';
+  const pages=await browser.pages();
+  assert.equal(pages.length,4,'Unexpected browser pages before restart');
+  assert(pages.every(page=>Object.values(urls).includes(page.url())),'Unexpected nonfixture page before restart');
   stage='clean CDP close and cold relaunch';
   console.log(JSON.stringify({stage,version,warmPid,shutdown:'CDP Browser.close; not the Helium menu Exit',warmNamesVerified:true}));
   assert.equal(await close(),warmPid);
   await launch();
   assert.notEqual(browser.process().pid,warmPid,'expected independent browser process');
+  // Observe native restored targets before opening a new control window.
+  const passiveFixtureTargets=browser.targets().filter(t=>t.type()==='page'&&Object.values(urls).includes(t.url())).length;
+  console.log(JSON.stringify({stage:'before cold controller',passiveFixtureTargets}));
+  stage='verify the Arcify options page as the cold test controller';
+  control=await openControl();
   stage='validate restored ownership';
   const cold=await until(async()=>{
     const i=await inventory();
@@ -129,7 +177,7 @@ try{
     return paired(i)&&correct(i)&&i;
   },'restored label and Space in owning window',20000);
   console.log(JSON.stringify({passed:true,version,extensionId:originalExtensionId,warmPid,coldPid:browser.process().pid,
-    shutdown:'CDP Browser.close',extensionHash:hash,restoredWindows:2,syntheticFixtureTabs:cold.scopedCount,
+    shutdown:'CDP Browser.close',extensionHash:hash,passiveFixtureTargets,restoredWindows:2,syntheticFixtureTabs:cold.scopedCount,
     namedLabelRestored:true,namedSpaceRestored:true,rivalNotAssigned:true,scope:'Hosted Windows native Helium post-startup smoke; not first-decision telemetry or menu Exit'}));
 }catch(e){console.error('Hosted Helium smoke stopped at: '+stage);throw e;}
 finally{
