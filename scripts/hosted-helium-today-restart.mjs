@@ -90,19 +90,51 @@ async function close() {
   assert.equal(p.signalCode,null);
   browser=null;return p.pid;
 }
-async function inventory(){
-  return control.evaluate(async urls=>{
+async function inventory(diagnostics=false){
+  return control.evaluate(async ({urls,diagnostics})=>{
     const all=await chrome.tabs.query({});
     const current=await chrome.tabs.getCurrent();
     const scoped=all.filter(t=>Object.values(urls).includes(t.url));
     if(scoped.some(t=>t.windowId===current?.windowId))throw Error('Controller window contaminated the fixtures');
-    const state=await chrome.storage.local.get(['tabNameOverridesById','spaces']);
+    const keys=['tabNameOverridesById','spaces'];
+    if(diagnostics)keys.push('spaceTabSnapshot','spaceWindowSnapshot');
+    const state=await chrome.storage.local.get(keys);
     const roots={named:scoped.find(t=>t.url===urls['named-anchor']),rival:scoped.find(t=>t.url===urls['rival-anchor'])};
     const tabs=Object.fromEntries(Object.entries(roots).filter(([,v])=>v).map(([k,v])=>[k,scoped.find(t=>t.windowId===v.windowId&&t.url===urls.shared)]));
     const aliases=state.tabNameOverridesById??{};
-    return {roots,tabs,scopedCount:scoped.length,fixtureAliases:scoped.map(t=>[t.id,aliases[t.id]??null]),
+    let readback;
+    if(diagnostics){
+      // Every raw slot is represented, including blank/pending/browser-owned
+      // rows. Do not publish arbitrary URLs, page titles, or arbitrary labels.
+      const route=value=>{
+        if(!value)return null;
+        for(const [key,url] of Object.entries(urls))if(value===url)return key;
+        if(['chrome://setup/','chrome://newtab/','about:blank'].includes(value))return value;
+        if(value.startsWith(chrome.runtime.getURL('options.html')))return 'arcify-options';
+        return 'other';
+      };
+      const label=value=>value==='Hosted QA Named Tab'?'expected':value?'other':null;
+      const row=r=>({id:r.tabId??null,key:r.windowKey??null,at:r.tabIndex??null,route:route(r.url),
+        space:r.spaceId??null,section:r.section??null,label:label(r.nameOverride?.name),
+        closeHold:r.legacyDuplicateCloseHold===true,ownership:r.currentOwnership?.version??null});
+      const sess=await chrome.storage.session.get(['spaceRestoreQueue','spaceWindowKeys','spaceRestoreWindowKeys','spaceRecoveryCandidates']);
+      const fixture=r=>Object.values(urls).includes(r.url);
+      readback={controllerWindow:current?.windowId??null,
+        // Keep anchor-less windows too: a lazy/uncommitted anchor must not hide its strip.
+        strips:all.filter(t=>t.windowId!==current?.windowId).map(t=>({win:t.windowId,id:t.id,at:t.index,
+          committed:route(t.url),pending:route(t.pendingUrl),pinned:t.pinned,incognito:t.incognito,
+          active:t.active,discarded:t.discarded??null,status:t.status??null,label:label(aliases[t.id]?.name),
+          spaceIds:(state.spaces??[]).filter(s=>s.temporaryTabs?.includes(t.id)).map(s=>s.id)}))
+          .sort((a,b)=>a.win-b.win||a.at-b.at),
+        durableRows:(state.spaceTabSnapshot??[]).filter(fixture).map(row),
+        durableStrips:(state.spaceWindowSnapshot??[]).filter(w=>w.tabs?.some(fixture)).map(w=>({key:w.key,role:w.recoveryRole??null,
+          slots:w.tabs.map(t=>({at:t.index,committed:route(t.url),pending:route(t.pendingUrl),pinned:t.pinned}))})),
+        pendingRows:(sess.spaceRestoreQueue??[]).filter(fixture).map(row),currentKeys:sess.spaceWindowKeys??[],
+        recoveredKeys:sess.spaceRestoreWindowKeys??[],candidateIds:sess.spaceRecoveryCandidates??[]};
+    }
+    return {readback,roots,tabs,scopedCount:scoped.length,fixtureAliases:scoped.map(t=>[t.id,aliases[t.id]??null]),
       spaces:(state.spaces??[]).map(s=>({id:s.id,name:s.name,temporaryTabs:s.temporaryTabs??[]}))};
-  },urls);
+  },{urls,diagnostics});
 }
 const alias=(i,k)=>i.fixtureAliases.find(([id])=>id===i.tabs[k]?.id)?.[1]?.name;
 let stage='prelaunch';
@@ -214,11 +246,35 @@ try{
   stage='verify the Arcify options page as the cold test controller';
   control=await openControl({relaunch:true});
   stage='validate restored ownership';
-  const cold=await until(async()=>{
-    const i=await inventory();
-    if(i.tabs.rival)assert(safe(i),'wrong-window label or Space assignment');
-    return paired(i)&&correct(i)&&i;
-  },'restored label and Space in owning window',20000);
+  // Pure readback only. Do not refresh/switch/activate fixture tabs. Use
+  // the original gate below, not these explanatory fields, for the verdict.
+  const explain=i=>{
+    const host=k=>i.roots[k]?.windowId??null;
+    const side=k=>{
+      const t=i.tabs[k];
+      return {anchorWindow:host(k),sharedTab:t?.id??null,rawZero:t?t.index===0:null,
+        normalUnpinned:t?!t.pinned&&!t.incognito:null,noPending:t?!t.pendingUrl:null,
+        expectedLabel:t?alias(i,k)==='Hosted QA Named Tab':null,anyLabel:t?Boolean(alias(i,k)):null,
+        inBlue:t?blue(i).includes(t.id):null,inSeededSpace:t?Boolean(i.spaces.find(s=>s.id===seed.spaceId)?.temporaryTabs.includes(t.id)):null};
+    };
+    return {committedFixtureRows:i.scopedCount,expectedRows:4,paired:Boolean(paired(i)),
+      distinctAnchorWindows:host('named')!==null&&host('rival')!==null?host('named')!==host('rival'):null,
+      warmSpaceId:seed.spaceId,observedBlueIds:i.spaces.filter(s=>s.name==='Hosted QA Blue').map(s=>s.id),
+      named:side('named'),rival:side('rival'),...i.readback};
+  };
+  let cold,first,last,count=0;
+  try{
+    cold=await until(async()=>{
+      const i=await inventory(true);
+      last=explain(i);first??=last;count++;
+      if(i.tabs.rival)assert(safe(i),'wrong-window label or Space assignment');
+      return paired(i)&&correct(i)&&i;
+    },'restored label and Space in owning window',20000);
+  }finally{
+    console.log(JSON.stringify({stage:'cold ownership readback',warmPid,coldPid:browser.process().pid,
+      observations:count,expected:{sharedIndex:0,namedLabel:'expected',namedInBlue:true,rivalHasLabel:false,rivalInBlue:false},
+      first,last:count>1?last:undefined}));
+  }
   console.log(JSON.stringify({passed:true,version,extensionId:originalExtensionId,warmPid,coldPid:browser.process().pid,
     shutdown:'CDP Browser.close',extensionHash:hash,passiveFixtureTargets,restoredWindows:2,syntheticFixtureTabs:cold.scopedCount,
     namedLabelRestored:true,namedSpaceRestored:true,rivalNotAssigned:true,scope:'Hosted Windows native Helium post-startup smoke; not first-decision telemetry or menu Exit'}));
