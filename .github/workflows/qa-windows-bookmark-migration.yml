@@ -1,0 +1,101 @@
+name: Windows Helium synthetic bookmark migration
+on:
+  pull_request:
+    branches: [qa/migration-bookmark-rehearsal-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+env:
+  PUPPETEER_SKIP_DOWNLOAD: 'true'
+  ARCIFY_PRODUCT_HEAD: 5205d8060748048948a3b51b4d8ec16d483494ab
+  ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+  ARCIFY_VERIFIED_WORKER_DIGEST: 1da3e67d886c6579c80eaada11a60a0ed1d80b4ebe0906a77fd92261f8642922
+jobs:
+  product:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/windows-helium-migration-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    outputs:
+      tar_digest: ${{ steps.package.outputs.tar_digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 5205d8060748048948a3b51b4d8ec16d483494ab
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - id: package
+        name: Build unmodified product and seal complete runtime
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ARCIFY_PRODUCT_HEAD"
+          test "$(git rev-parse HEAD^{tree})" = b0aec9659762cad16eadc58de5c3e602e64c596a
+          npm ci
+          npm run build
+          echo "$ARCIFY_VERIFIED_WORKER_DIGEST  dist/background.js" | sha256sum -c -
+          tar -czf "$RUNNER_TEMP/arcify-product.tgz" -C dist .
+          echo "tar_digest=$(sha256sum "$RUNNER_TEMP/arcify-product.tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sealed-product
+          path: ${{ runner.temp }}/arcify-product.tgz
+          retention-days: 3
+          if-no-files-found: error
+  helium:
+    needs: product
+    runs-on: windows-2025
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Verify QA-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          git merge-base --is-ancestor "$ARCIFY_PRODUCT_HEAD" HEAD
+          printf '%s\n' '.github/workflows/qa-windows-bookmark-migration.yml' 'scripts/qa-windows-bookmark-picker.ps1' 'scripts/qa-windows-bookmark-rehearsal.mjs' | diff - <(git diff --name-only "$ARCIFY_PRODUCT_HEAD" HEAD)
+          node --check 'scripts/qa-windows-bookmark-rehearsal.mjs'
+          npm ci
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: sealed-product
+          path: ${{ runner.temp }}/sealed
+      - name: Verify immutable browser and product archives
+        shell: pwsh
+        env:
+          EXPECTED_PRODUCT_ARCHIVE: ${{ needs.product.outputs.tar_digest }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tar = Join-Path $env:RUNNER_TEMP 'sealed/arcify-product.tgz'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $tar).Hash.ToLowerInvariant() -ne $env:EXPECTED_PRODUCT_ARCHIVE) { throw 'Unexpected product archive digest' }
+          if (Test-Path dist) { throw 'Unexpected preexisting build' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          tar -xzf $tar -C dist
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot unpack verified product' }
+          $zip = Join-Path $env:RUNNER_TEMP 'helium_0.22.7.1_x64-windows.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'verified-helium'
+          Invoke-WebRequest 'https://github.com/imputnet/helium-windows/releases/download/0.22.7.1/helium_0.22.7.1_x64-windows.zip' -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() -ne '3e78fd83315fd12c8e65ff6860eaf0af6e6e470ad045de15e79037f19145b449') { throw 'Unexpected official Helium ZIP digest' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $bins = @(Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object { $_.Name -in @('chrome.exe', 'helium.exe') })
+          if ($bins.Count -ne 1) { throw 'Cannot identify exactly one Helium executable' }
+          if ($bins[0].VersionInfo.FileVersion -notmatch '^0\.22\.7\.1(\D|$)') { throw 'Unexpected Helium executable version' }
+          "HELIUM_BIN=$($bins[0].FullName)" >> $env:GITHUB_ENV
+          Write-Host "Official Helium $($bins[0].VersionInfo.FileVersion); sealed product $env:EXPECTED_PRODUCT_ARCHIVE; worker $env:ARCIFY_VERIFIED_WORKER_DIGEST"
+      - name: Import only the checked-in synthetic bookmarks through the owned native file picker
+        run: node scripts/qa-windows-bookmark-rehearsal.mjs
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-helium-migration-receipt
+          path: test-results/bookmark-migration-win/receipt.json
+          retention-days: 7
+          if-no-files-found: warn

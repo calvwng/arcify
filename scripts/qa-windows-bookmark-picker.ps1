@@ -1,0 +1,51 @@
+param([Parameter(Mandatory=$true)][int]$ChromePid,[Parameter(Mandatory=$true)][string]$Sample)
+$ErrorActionPreference='Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Not a disposable hosted run' }
+if ((Resolve-Path -LiteralPath $Sample).Path -cne (Resolve-Path -LiteralPath "$env:GITHUB_WORKSPACE/docs/fixtures/arc-migration-rehearsal.html").Path) { throw 'Unexpected file' }
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type 'using System; using System.Runtime.InteropServices; using System.Text; public static class OwnedChromeWindow {
+[DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h,uint op);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+[DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h,StringBuilder b,int n);
+}'
+$ae=[Windows.Automation.AutomationElement]
+$scope=[Windows.Automation.TreeScope]
+$all=[Windows.Automation.Condition]::TrueCondition
+function Buttons($window) { @($window.FindAll($scope::Descendants,$all) | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and $_.Current.AutomationId -eq '1' -and $_.Current.Name.Replace('&','') -eq 'Open' }) }
+function VerifyOwner($dlg) {
+ if($dlg.Current.ProcessId -ne $ChromePid -or $dlg.Current.ClassName -ne '#32770' -or $dlg.Current.Name -ne 'Open'){return $false}
+ $owner=[OwnedChromeWindow]::GetWindow([IntPtr]$dlg.Current.NativeWindowHandle,4)
+ if($owner -eq [IntPtr]::Zero){return $false}
+ [uint32]$processOwnerId=0;[void][OwnedChromeWindow]::GetWindowThreadProcessId($owner,[ref]$processOwnerId)
+ $title=New-Object Text.StringBuilder 512;[void][OwnedChromeWindow]::GetWindowText($owner,$title,512)
+ return ($processOwnerId -eq $ChromePid -and $title.ToString() -match '(?i)Bookmarks.*Helium')
+}
+$end=(Get-Date).AddSeconds(22)
+$owned=@()
+do {
+ $top=@($ae::RootElement.FindAll($scope::Children,$all))
+ $ourWindows=@($top | Where-Object {$_.Current.ProcessId -eq $ChromePid})
+ $cand=@($ourWindows)
+ $dialogCondition=New-Object Windows.Automation.PropertyCondition($ae::ClassNameProperty, '#32770')
+ foreach($parentWindow in $ourWindows){$cand+=@($parentWindow.FindAll($scope::Descendants,$dialogCondition))}
+ $map=@{};foreach($candidate in $cand){if(VerifyOwner $candidate){$map[[string]$candidate.Current.NativeWindowHandle]=$candidate}}
+ $owned=@($map.Values)
+ if($owned.Count -gt 0){break}
+ Start-Sleep -Milliseconds 200
+}while((Get-Date) -lt $end)
+if($owned.Count -ne 1){$diag=@($top | Where-Object {$_.Current.ProcessId -eq $ChromePid} | ForEach-Object {"$($_.Current.ClassName):$($_.Current.Name)"}); throw ('No exactly owned Open dialog for synthetic browser. Its windows: '+($diag -join ', '))}
+$dlg=$owned[0]
+$allEl=@($dlg.FindAll($scope::Descendants,$all))
+$fn=@($allEl | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::ComboBox -and $_.Current.AutomationId -eq '1148'})
+if($fn.Count -eq 1){$edits=@($fn[0].FindAll($scope::Descendants,$all) | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit})}
+elseif($fn.Count -eq 0){$edits=@($allEl | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit -and $_.Current.Name -match '^File name:?'})}
+else{throw 'Multiple file name controls'}
+if($edits.Count -ne 1){throw 'No unique editable file name'}
+$buttons=@(Buttons $dlg);if($buttons.Count -ne 1){throw 'No unique visible Open command'}
+if(-not (VerifyOwner $dlg)){throw 'Owner changed before fixture selection'}
+$v=$edits[0].GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+$v.SetValue($Sample)
+if($v.Current.Value -cne $Sample){throw 'Picker text mismatch'}
+if(-not (VerifyOwner $dlg)){throw 'Owner changed before submit'}
+$buttons[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+Write-Output 'Selected exact repository fixture via owned Windows native dialog.'
