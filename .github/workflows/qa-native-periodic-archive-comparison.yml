@@ -1,0 +1,49 @@
+name: Disposable native periodic archive comparison
+on:
+  pull_request:
+    branches: [review/observed-auto-archive-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  native-archive:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-archive-periodic-comparison-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [passive, space-read]
+    env:
+      CI: 'true'
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_ARCHIVE_ARM: ${{ matrix.arm }}
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install locked dependencies and build exact candidate
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          npm ci
+          npm ci --prefix scripts/paired-chrome-runtime
+          npm test --prefix scripts/paired-chrome-runtime
+          node --check scripts/packaged-natural-archive.mjs
+          npm run build
+          echo 'e4343761df9012b59b94ecdfe892aa600582ac7e4af9f8463aed0cdff1bf9ec7  dist/background.js' | sha256sum --check
+      - name: Run regular alarm with the native sandbox
+        run: xvfb-run --auto-servernum node scripts/packaged-natural-archive.mjs
+      - name: Retain synthetic checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: natural-archive-${{ matrix.arm }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/archive-periodic-qa/receipt.json
+          if-no-files-found: warn
+          retention-days: 7
