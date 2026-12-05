@@ -15,6 +15,7 @@
 import { Logger } from './logger.js';
 import { normalizeCustomTint, normalizeSpaceColor } from './space-colors.js';
 import { normalizeSpaceIcon } from './space-icons.js';
+import { readBookmarkSpaces } from './onboarding-bookmarks.js';
 
 const LocalStorage = {
     // Durable space IDs anchored to bookmark folders. SpaceStore owns live membership;
@@ -109,29 +110,17 @@ const LocalStorage = {
 
     // Get all space names from Arcify bookmark folders (source of truth)
     getSpaceNames: async function () {
-        let spaceNames = new Set(); // Use Set to automatically deduplicate
-
         try {
-            // Get the Arcify folder
-            const arcifyFolder = await this.getOrCreateArcifyFolder();
-            if (arcifyFolder) {
-                // Get all children of the Arcify folder
-                const children = await chrome.bookmarks.getChildren(arcifyFolder.id);
-
-                // Filter for folders only (not bookmarks) and extract names
-                const folders = children.filter(item => !item.url);
-                folders.forEach(folder => {
-                    spaceNames.add(folder.title);
-                });
-
-                Logger.log('Found spaces from Arcify bookmark folders:', spaceNames.size);
-            }
+            // Options only displays names. Creating a folder here can race the
+            // first Space writer and leave two indistinguishable Arcify roots.
+            const { names } = await readBookmarkSpaces();
+            const spaceNames = [...new Set(names)].sort();
+            Logger.log('Found spaces from Arcify bookmark folders:', spaceNames.length);
+            return spaceNames;
         } catch (bookmarkError) {
             Logger.log('Could not get spaces from bookmark folders:', bookmarkError);
+            return [];
         }
-
-        // Return sorted array of unique space names
-        return Array.from(spaceNames).sort();
     }
 }
 
