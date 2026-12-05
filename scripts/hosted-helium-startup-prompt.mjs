@@ -34,14 +34,14 @@ async function until(fn, label, limit = 14000) {
     while (Date.now() < end) { const result = await fn(); if (result) return result; await wait(200); }
     throw Error('Timed out: ' + label);
 }
-async function launch() {
+async function launch(loadExtension = true) {
     browser = await puppeteer.launch({ executablePath, headless: true, pipe: true, userDataDir: profile,
         waitForInitialPage: false, enableExtensions: true,
         ignoreDefaultArgs: ['about:blank','--enable-unsafe-extension-debugging'],
-        args: ['--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-sync','--restore-last-session','--disable-extensions-except='+extension,'--load-extension='+extension] });
+        args: ['--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-sync','--restore-last-session',...(loadExtension?['--disable-extensions-except='+extension,'--load-extension='+extension]:[])] });
     const version = await browser.version();
     assert.match(version, /158\.0\.8127\.107/);
-    return { version, pid: browser.process().pid };
+    return { version, pid: browser.process().pid, explicitLoad: loadExtension };
 }
 async function worker() {
     const target = await browser.waitForTarget(t => t.type() === 'service_worker' && /^chrome-extension:\/\/[a-p]{32}\/background\.js$/.test(t.url()), { timeout: 20000 });
@@ -119,9 +119,10 @@ try {
     receipt.stage = 'warm synthetic inventory';
     receipt.before = await until(async()=>{const s=await state();return rows(s).length===4&&rows(s).every(t=>t.status==='complete'&&!t.pending)&&s;}, 'four complete synthetic tabs');
     verifyRestored(receipt.before); assert.equal(receipt.before.enabled,scenario==='enabled'); await save();
-    receipt.stage = 'cold browser restart'; const warmPid = await close(); receipt.cold = await launch(); assert.notEqual(receipt.cold.pid,warmPid); await save();
+    receipt.stage = 'cold browser restart'; const warmPid = await close(); receipt.cold = await launch(false); assert.notEqual(receipt.cold.pid,warmPid); await save();
     // No controller, focus, navigation, or worker attachment during the entire five-second startup opportunity.
     await wait(7500);
+    receipt.coldTargetTypes=browser.targets().map(t=>({ type:t.type(), knownExtension:t.url().startsWith('chrome-extension://'+extensionId+'/'), fixture:urls.includes(t.url()) })); await save();
     receipt.stage = 'read native startup outcome'; receipt.after = await until(async()=>{const s=await state();receipt.lastObserved=s;await save();return s.diagnostic&&rows(s).length===4?s:null;},'startup diagnostic and restored fixture',12000); await save();
     verifyRestored(receipt.after); assert.equal(receipt.after.runtime.id,extensionId); assert.equal(receipt.after.runtime.version,manifest.version);
     assert.equal(receipt.after.enabled,scenario==='enabled');
