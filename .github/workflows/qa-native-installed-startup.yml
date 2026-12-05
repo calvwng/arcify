@@ -1,0 +1,49 @@
+name: Native folder-installed Chrome two-window startup
+on:
+  pull_request:
+    branches: [review/startup-prompt-window-scope-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  native-startup:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-folder-startup-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [enabled, disabled]
+    env:
+      CI: 'true'
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_STARTUP_ARM: ${{ matrix.arm }}
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install locked dependencies and build exact candidate
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          npm ci
+          npm ci --prefix scripts/paired-chrome-runtime
+          npm test --prefix scripts/paired-chrome-runtime
+          node --check scripts/packaged-installed-startup.mjs
+          npm run build
+          echo 'd9a09561543bf1f7ea7418a08d28870ad8534d2ac30f6808cf8b844d82a18e71  dist/background.js' | sha256sum --check
+      - name: Verify actual startup delivery, opt-in focus and Enter
+        run: xvfb-run --auto-servernum node scripts/packaged-installed-startup.mjs
+      - name: Retain synthetic checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installed-startup-${{ matrix.arm }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/installed-startup-qa/receipt.json
+          if-no-files-found: warn
+          retention-days: 7
