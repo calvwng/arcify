@@ -36,6 +36,11 @@ matching control, or a preceding one. Hidden descendants of collapsed folders
 are excluded. Restoration uses `preventScroll` and does not steal focus from
 unrelated UI. Existing edit-session and drag guards still protect active work.
 
+When a collapsed folder's visible live pins already match their stored position
+anchors and projection order, refresh leaves those exact rows attached. The
+focused action does not blur just because an unrelated Today row arrived.
+Actual projection changes still follow the folder's visibility and ordering rules.
+
 When the background publishes closed-tab membership before the sidebar finishes
 its removal handler, the active Space retains the bound row until the guaranteed
 repaint can replace it by bookmark identity. This preserves its own keyboard
@@ -48,7 +53,8 @@ focus across either event ordering, without retaining stale rows after repaint.
   close, saved bookmark removal, temporary-tab close, repeated bottom clamping,
   focus, background-first membership updates, delayed reads, loading events,
   genuine activation, activation before row adoption, and Space name/icon edits
-  preserving the visible anchor through metadata and bookmark refresh.
+  preserving the visible anchor through metadata and bookmark refresh, plus a
+  passive Today refresh retaining the original projected live row without detaching it.
 - `node --test tests/unit/sidebar-viewport.test.js` covers nested-folder anchors,
   native anchoring, replaced focus controls, collapsed-folder focus exclusion,
   unrelated focus, deleted anchors, superseded reveal and hidden-row expansion.

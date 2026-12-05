@@ -1623,6 +1623,33 @@ function projectFolderTab(tab, target) {
     target.appendChild(tab);
 }
 
+// Re-appending even the same focused element blurs it in Chrome. Leave an
+// already-correct projection attached after an unrelated sidebar refresh.
+function hasCurrentCollapsedProjection(folder, content, projection) {
+    const current = [...projection.children];
+    const positions = projectedTabAnchors.get(content);
+    const isLiveRow = row => row.matches?.('.tab:not(.bookmark-only)') && row.dataset.tabId;
+    const projectedByAnchor = new Map();
+    for (const row of current) {
+        if (!isLiveRow(row)) return false;
+        const key = row.dataset.bookmarkId || row.dataset.tabId;
+        const anchor = positions?.get(key);
+        if (anchor?.parentNode !== content || anchor.bookmarkKey !== key || projectedByAnchor.has(anchor)) return false;
+        projectedByAnchor.set(anchor, row);
+    }
+    const live = [...content.childNodes].map(node => projectedByAnchor.get(node) || node).filter(isLiveRow);
+    const byTabId = new Map(live.map(row => [row.dataset.tabId, row]));
+    if (byTabId.size !== live.length) return false;
+    let expected = live;
+    if (!showAllOpenTabsInCollapsedFolders) {
+        const shown = collapsedFolderShownTabs.get(folder);
+        // The slow path must still seed newly active tabs and their order.
+        if (byTabId.has(String(activeChromeTabId)) && !shown?.has(activeChromeTabId)) return false;
+        expected = [...(shown || [])].map(id => byTabId.get(String(id))).filter(Boolean);
+    }
+    return current.length === expected.length && current.every((row, index) => row === expected[index]);
+}
+
 function syncCollapsedFolderTabs(folderElement) {
     if (!folderElement) return;
     const collapsedContainer = folderElement.querySelector('.folder-collapsed-tabs');
@@ -1631,7 +1658,7 @@ function syncCollapsedFolderTabs(folderElement) {
 
     const isCollapsed = folderElement.classList.contains('collapsed');
 
-    if (isCollapsed) {
+    if (isCollapsed && !hasCurrentCollapsedProjection(folderElement, folderContent, collapsedContainer)) {
         // If any bookmark-only tabs ended up in the collapsed container (e.g., tab got closed while collapsed),
         // move them back into the real folder content so the collapsed view only shows open tabs.
         Array.from(collapsedContainer.querySelectorAll('.tab.bookmark-only')).forEach(el => {
@@ -1674,7 +1701,7 @@ function syncCollapsedFolderTabs(folderElement) {
                 });
             }
         }
-    } else {
+    } else if (!isCollapsed) {
         // Expanded: move everything back into the folder content.
         Array.from(collapsedContainer.querySelectorAll(':scope > .tab')).forEach(t => restoreProjectedTab(t, folderContent));
     }
