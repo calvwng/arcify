@@ -1,3 +1,4 @@
+import {useNativeHeaderViewport,readEmbeddedSettingsGeometry,embeddedControlReady} from './paired-chrome-little-arc-settings-refresh.mjs';
 import assert from 'node:assert/strict';
 import {writeFile,mkdir} from 'node:fs/promises';
 import path from 'node:path';
@@ -14,13 +15,25 @@ export async function exerciseDirectHandoff({flow,apiPage,ui,poll,read,trace,res
    assert.equal(await flow.controller.$eval('#direct-mode',el=>el.checked),false);
    await flow.controller.click('#direct-mode');await flow.controller.waitForFunction(()=>document.querySelector('#direct-mode-status').textContent.includes('Direct placement enabled'));
  });
- await save('settings enabled');
+ await save('settings enabled');await useNativeHeaderViewport({first:flow,raw:read,poll,checkpoint,ui});
  const frame=await poll(()=>flow.page.frames().filter(x=>x.url()==='chrome-extension://'+spotlightId+'/little-arc-header.html'),v=>v.length===1,'real paired header').then(x=>x[0]);
+ const view=()=>frame.evaluate(()=>({selected:document.querySelector('#space').value,w:document.querySelector('#window').value,label:document.querySelector('#review').textContent,disabled:document.querySelector('#review').disabled,status:document.querySelector('#status').textContent,menu:document.querySelector('#space-picker').hidden,more:document.querySelector('#advanced').hidden}));
+ const ready=async sel=>{let last,prev;await poll(async()=>{last=await readEmbeddedSettingsGeometry(frame,sel);return last},v=>{const sig=JSON.stringify(v),stable=sig===prev;prev=sig;return stable&&embeddedControlReady(v)},'visible stable header control '+sel);};
+ const state=async stage=>save(stage,{view:await view(),actions:(await trace()).filter(e=>e.type==='external'&&e.data.message.type==='arcify-little-arc-header-v1').map(e=>e.data.message.action)});
  await ui(flow.page,'Select the destination on the real Little Arc header',async()=>{
-   if(await frame.$eval('#expanded',el=>el.hidden)) await frame.click('#reopen');
-   if(await frame.$eval('#advanced',el=>el.hidden))await frame.click('#more');await frame.click('#refresh');
-   await frame.waitForFunction(()=>!document.querySelector('#space-menu-toggle').disabled); const name=(await read()).spaces.find(s=>s.id===fixture.spaces.work)?.name;assert(name);await frame.click('#space-menu-toggle');const ids=await frame.evaluate(name=>[...document.querySelectorAll('#space-results [role=option]')].filter(el=>el.querySelector('[aria-hidden]')&&el.querySelector('[id$="-label"]')?.textContent===name).map(el=>el.id),name);assert.equal(ids.length,1);assert.match(ids[0],/^space-option-\d+$/);await frame.click('#'+ids[0]);await frame.waitForFunction(()=>!document.querySelector('#review').disabled&&document.querySelector('#review').textContent.startsWith('Open in '));
-   assert.equal(await frame.$eval('#window',el=>el.value),String(w));assert.equal(await frame.$eval('#space',el=>el.value),fixture.spaces.work);
+  await state('initial header');
+  if(await frame.$eval('#expanded',el=>el.hidden)){await ready('#reopen');await frame.click('#reopen');}
+  if((await view()).more){await ready('#more');await frame.click('#more');}
+  const reads=() => trace().then(events=>events.filter(e=>e.type==='external'&&['inspect','inspectSpaceIcons'].includes(e.data.message.action)).length);
+  const before=await reads();await ready('#refresh');await frame.click('#refresh');
+  await poll(reads,n=>n>before,'a new genuine header choices request after enabling direct mode');await state('after header refresh');
+  if((await view()).selected!==fixture.spaces.work){
+   const name=(await read()).spaces.find(s=>s.id===fixture.spaces.work)?.name;assert(name);await ready('#space-menu-toggle');await frame.click('#space-menu-toggle');await frame.waitForFunction(()=>!document.querySelector('#space-picker').hidden);
+   const ids=await frame.evaluate(name=>[...document.querySelectorAll('#space-results [role=option]')].filter(el=>el.querySelector('[id$="-label"]')?.textContent===name).map(el=>el.id),name);
+   assert.equal(ids.length,1);assert.match(ids[0],/^space-option-\d+$/);await frame.click('#'+ids[0]);
+  }
+  await state('selected header');let last;try{await poll(async()=>last=await view(),v=>v.label.startsWith('Open in ')&&!v.disabled&&v.selected===fixture.spaces.work&&v.w===String(w),'direct destination label and confirmed IDs',5000);}catch(error){await save('unready label',{last});throw error;}
+  await ready('#review');
  });
  const draft=await flow.page.evaluate(readPage);assert(draft.sameDocument&&draft.value&&draft.notes);
  await reset();
