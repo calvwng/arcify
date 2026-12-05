@@ -627,7 +627,9 @@ test('a passive Today repaint does not detach an unchanged live pin from its col
         const oldValue = structuredClone(storedSpaces);
         tabs.push(temporary);
         storedSpaces[0].temporaryTabs.push(temporary.id);
-        await onChanged.emit({ spaces: { oldValue, newValue: structuredClone(storedSpaces) } }, 'local');
+        await onChanged.emit({ spaces: { oldValue, newValue: structuredClone(storedSpaces) },
+            spaceDurableTodayLayout: { oldValue: {}, newValue: { generation: 2 } },
+            spaceExplicitTodayCheckpoint: { oldValue: {}, newValue: { generation: 2 } } }, 'local');
         await until(() => live(temporary.id));
         await wait(0); // The observer and the refresh's post-render projection both settle.
         assert.equal(live(1), original, 'The committed saved section must have reused the same live pin');

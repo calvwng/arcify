@@ -50,13 +50,13 @@ test('plan is observational until commit and preserves exact unchanged rows',()=
 
 test('only exact-area bookkeeping leaves structure revision intact while fencing in-flight reads',()=>{
     let listener;const revisions=observeSavedSectionChanges({storage:{onChanged:{addListener(fn){listener=fn;}}}});
-    for(const [key,area] of [['tabLastActivity','local'],['favoriteContinuity','local'],['favoriteContinuityReceipt','session']]) {
+    for(const [key,area] of [['tabLastActivity','local'],['favoriteContinuity','local'],['favoriteContinuityReceipt','session'],['spaceDurableTodayLayout','local'],['spaceExplicitTodayCheckpoint','local']]) {
         const before=revisions.current();listener({[key]:{newValue:{}}},area);
         assert.equal(revisions.current(),before+1);assert.equal(revisions.structureCurrent(),0);
     }
     let structure=0;
     for(const [changes,area] of [
-        [{favoriteContinuityReceipt:{}},'local'],[{favoriteContinuity:{}},'session'],[{tabLastActivity:{}},'sync'],
+        [{spaceDurableTodayLayout:{}},'session'],[{spaceExplicitTodayCheckpoint:{}},'sync'],[{spaceDurableTodayLayout:{},pinnedTabStatesById:{}},'local'],[{favoriteContinuityReceipt:{}},'local'],[{favoriteContinuity:{}},'session'],[{tabLastActivity:{}},'sync'],
         [{favoriteContinuity:{},pinnedTabStatesById:{}},'local'],[{favoriteContinuityReceipt:{},favoriteSession:{}},'session'],
         [{favoriteContinuity:{},persistentFavorites:{}},'local'],[{favoriteContinuity:{},unknown:{}},'local']
     ]) {const before=revisions.current();listener(changes,area);assert.equal(revisions.current(),before+1);assert.equal(revisions.structureCurrent(),++structure);}
