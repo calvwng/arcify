@@ -1,0 +1,45 @@
+name: Hosted observed idle archive QA
+on:
+  pull_request:
+    branches: [review/observed-auto-archive-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  observed-archive:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/observed-auto-archive-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CI: 'true'
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install locked dependencies and validate fixture
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci
+          npm ci --prefix scripts/paired-chrome-runtime
+          npm test --prefix scripts/paired-chrome-runtime
+          node --test tests/unit/packaged-observed-auto-archive-scenario.test.js tests/unit/startup-launcher-background.test.js tests/unit/archive-store.test.js tests/unit/saved-row-refresh.test.js
+          npm run build
+      - name: Exercise installed Chrome with its namespace sandbox
+        run: |
+          set -o pipefail
+          mkdir -p test-results/observed-auto-archive
+          xvfb-run --auto-servernum node scripts/packaged-observed-auto-archive.mjs 2>&1 | tee test-results/observed-auto-archive/runner.log
+      - name: Retain synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: observed-auto-archive-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/observed-auto-archive/receipt.json
+          if-no-files-found: warn
+          retention-days: 7
