@@ -1,0 +1,70 @@
+name: Exact current-main native archive gate
+on:
+  pull_request:
+    branches: [review/auto-archive-validated-composed-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  exact-native:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/archive-main-a1fc5daa-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [passive, no-page-alarm, native-split, pending]
+    env:
+      CI: 'true'
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_PRODUCT_HEAD: a8a8784f4a8e1fcdee1b7cefcd41c50e7ae9494f
+      ARCIFY_ARCHIVE_ARM: ${{ matrix.arm }}
+      ARCIFY_PENDING_LANE: candidate
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Verify composed product tree and exact reviewed blobs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          git merge-base --is-ancestor "$ARCIFY_PRODUCT_HEAD" HEAD
+          printf '%s\n' '.github/workflows/qa-final-combined-native-archive.yml' 'scripts/packaged-final-combined-archive.mjs' 'scripts/packaged-final-combined-pending.mjs' | diff - <(git diff --name-only "$ARCIFY_PRODUCT_HEAD" HEAD)
+          test "$(git hash-object archive-store.js)" = d1a77832c23bac959db0cf9ccf020a4aa678ec4f
+          test "$(git hash-object background.js)" = eb7614b3e1dac2ab9938a55423e055c71b8c7f9f
+          test "$(git hash-object docs/auto-archive-activity.md)" = 7db776d1abdd45569207a356d7fe1b8e77f025be
+          test "$(git hash-object sidebar-saved-section.js)" = fc7c89c3d1a28ddab4a185d1528b6d38feb80fc6
+          test "$(git hash-object tests/unit/saved-row-refresh.test.js)" = 14512a13cd40ad5c679954938840a4a868ec1416
+          test "$(git hash-object tests/unit/startup-launcher-background.test.js)" = 5584635c01c94256c71d917ee3f95d73da91bd27
+          test "$(git hash-object localstorage.js)" = 9cdcc7e299861936070f3674c0b3622991fa3cba
+          test "$(git hash-object tests/unit/localstorage-option-root.test.js)" = 22b00f8f259d12ec07404e11061a000522365b47
+          node --check "scripts/packaged-final-combined-archive.mjs"
+          node --check "scripts/packaged-final-combined-pending.mjs"
+          npm ci
+          npm ci --prefix scripts/paired-chrome-runtime
+          npm test --prefix scripts/paired-chrome-runtime
+          node --test tests/unit/startup-launcher-background.test.js tests/unit/archive-store.test.js tests/unit/native-split-safety.test.js tests/unit/saved-row-refresh.test.js tests/unit/localstorage-option-root.test.js
+          npm run build
+          printf 'ARCIFY_VERIFIED_WORKER_DIGEST=%s\n' "$(sha256sum dist/background.js | cut -d' ' -f1)" >> "$GITHUB_ENV"
+      - name: Natural periodic archive with genuine native controls
+        if: matrix.arm != 'pending'
+        run: xvfb-run --auto-servernum node "scripts/packaged-final-combined-archive.mjs"
+      - name: Genuine earlier pending navigation and later ordinary Today tab
+        if: matrix.arm == 'pending'
+        run: xvfb-run --auto-servernum node "scripts/packaged-final-combined-pending.mjs"
+      - name: Preserve strict exact-package native receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-combined-archive-${{ matrix.arm }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            test-results/archive-periodic-qa/receipt.json
+            test-results/pending-native-archive-qa/receipt.json
+          if-no-files-found: warn
+          retention-days: 7
