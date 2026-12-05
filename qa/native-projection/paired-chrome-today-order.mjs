@@ -608,6 +608,8 @@ export async function prepareMatchedProjectionHistory({apiPage,oldState,oldInput
     const {data}=await checkedInputs(inputs), ledger=data.spaceDurableTodayLayout;
     await record({phase:'history-before-preparation',arm,oldEpoch,newEpoch,oldState,now,inputs});
     if(arm==='full')return; // Product-issued proof only. No positive authority is fabricated.
+    const alreadyIncomplete=await qualifyMatchedProjection(now,inputs,windowId,'incomplete');
+    if(alreadyIncomplete.qualified){await record({phase:'natural-incomplete-history',verdict:alreadyIncomplete});return;}
     const retired=new Set((ledger.retirements||[]).map(r=>r.cohortId));
     const removing=new Set(ledger.cohorts.filter(c=>c.binding?.windowId===windowId&&!retired.has(c.id)).map(c=>c.id));
     const retained=ledger.cohorts.filter(c=>!removing.has(c.id));
