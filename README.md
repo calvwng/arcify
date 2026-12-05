@@ -255,11 +255,15 @@ mirrors extension membership, names, colors, and order into per-window groups.
 Extension data remains authoritative, so native group edits are overwritten while
 sync is enabled. Disabling it leaves the current native groups unchanged.
 
-Chrome tab IDs change across browser sessions. Live IDs are kept in extension
-storage during a session; after a browser restart, saved URL records reconnect
-restored tabs and recover space order. Identical URLs in different spaces are
-matched in saved occurrence order because Chrome does not expose a durable tab ID.
-Space definitions and bookmarks remain available even when tabs are not restored.
+Changing browsers? Start with the [Arc migration checklist](docs/arc-migration.md)
+to keep an independent backup and check a small sample before importing widely.
+Bookmarks preserve saved links, not live tabs or their original identities.
+
+Chrome tab IDs can change after a browser restart. Arcify uses saved evidence
+to recover Space membership where it can; do not rely on a duplicate URL or
+its position alone to identify a restored tab. Ambiguous cases may stay
+unassigned or await review. Space definitions and saved bookmarks remain even
+if a live tab cannot be reattached.
 
 Pinned tabs are backed by bookmarks in **Arcify → space name**, regardless of the
 tab-group sync setting. Startup and opening the sidebar discover existing space
