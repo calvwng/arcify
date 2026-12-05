@@ -1,0 +1,73 @@
+name: Native group projection receipt QA
+on:
+  pull_request:
+    branches: [review/paired-spotlight-8-pin-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  projection-observe:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-group-projection-observe-20261205'
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CI: 'true'
+      ARCIFY_PAIRED_RUN_MODE: full
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out exact QA head
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          path: arcify
+      - name: Check out reviewed Spotlight companion
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: df3b38e9d41eb8ada553f64efda6e033f815ab70
+          persist-credentials: false
+          path: arcify-spotlight
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install locked dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+      - name: Verify isolated driver and fixture syntax
+        run: |
+          npm test --prefix arcify/scripts/paired-chrome-runtime
+          node --check arcify/scripts/paired-chrome-today-move.mjs
+          node --check arcify/scripts/paired-chrome-smoke.mjs
+      - name: Build exact product revisions
+        run: |
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+          # QA may modify exactly the external test harness and its workflow, never product files.
+          git -C arcify fetch --no-tags origin a6d1f4f6470c36d5cdea730bf8db23aeddce7037
+          git -C arcify diff --exit-code FETCH_HEAD HEAD -- . ':!scripts/paired-chrome-today-move.mjs' ':!scripts/paired-chrome-smoke.mjs' ':!.github/workflows/hosted-projection-observe.yml'
+          sha256sum arcify/dist/background.js arcify/dist/sidebar.js
+      - name: Exercise installed Chrome with its existing namespace sandbox
+        working-directory: arcify
+        # Preserve every existing sandbox and browser identity check.
+        run: |
+          set -o pipefail
+          mkdir -p test-results/paired-chrome
+          xvfb-run --auto-servernum npm run test:paired-chrome -- ../arcify-spotlight 2>&1 | tee test-results/paired-chrome/runner.log
+      - name: Retain synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: projection-observe-${{ matrix.sample }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: arcify/test-results/paired-chrome/
+          if-no-files-found: warn
+          retention-days: 7

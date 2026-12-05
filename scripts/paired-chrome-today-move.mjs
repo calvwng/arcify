@@ -193,7 +193,7 @@ export function assertTodayMoveReload(before, after, ids) {
 
 /** Native input never foregrounds a sidebar tab or fabricates a user gesture. */
 export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pageForUrl, ui, screenshot, snapshot, poll, fixture,
-    arcifyId, spotlightId, search, reloadArcify, groupSync, record = async () => {} }) {
+    arcifyId, spotlightId, search, reloadArcify, groupSync, readProjectionInputs, observeGroupConsole, record = async () => {} }) {
     assert.equal(process.env.GITHUB_ACTIONS, 'true'); assert.equal(process.env.CI, 'true'); assert.notEqual(process.getuid?.(), 0);
     const nonce = randomBytes(16).toString('hex'), windowId = fixture.windowA;
     const representation = await apiPage.evaluate(async () => (await chrome.storage.local.get('todayOrderRepresentation')).todayOrderRepresentation);
@@ -207,6 +207,24 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
     let native, spotlight, pinId, primaryError;
     const evidence = { nonce, groupSync, inverted, nativePanel: true, checkpoints: [] };
     const checkpoint = async (phase, data) => { evidence.checkpoints.push({ phase, ...data }); await record(structuredClone(evidence)); };
+    // QA-only: synthetic profile, bounded allowlisted persisted inputs; never send
+    // an extra model command, attach a new worker, retry an action, or change clocks.
+    let groupObserver, moveBaseline, lastAssertion;
+    const capture = async (phase) => {
+        if (!groupSync || !readProjectionInputs) return;
+        try {
+            const inputs = await apiPage.evaluate(readProjectionInputs);
+            const native = await apiPage.evaluate(async windowId => {
+                const [tabs, groups, session] = await Promise.all([
+                    chrome.tabs.query({windowId}),chrome.tabGroups.query({windowId}),
+                    chrome.storage.session.get(['spaceGroupProjection'])]);
+                return {windowId,tabs:tabs.map(({id,index,groupId,splitViewId,active,pinned})=>({id,index,groupId,splitViewId,active,pinned})),
+                    groups:groups.map(({id,windowId,collapsed})=>({id,windowId,collapsed})),
+                    projection:Object.entries(session.spaceGroupProjection||{}).filter(([key])=>key.endsWith(':'+windowId))};
+            },windowId);
+            await checkpoint('projection-diagnostic',{stage:phase,windowId,inputs,native,warning:groupObserver?.snapshot(),lastAssertion,moveBaseline});
+        } catch(error) { evidence.diagnosticError=String(error.message||error).slice(0,500); }
+    };
     const option = async (key, value) => {
         await ui(apiPage, `Set ${key} for Today Move`, async () => { if (await apiPage.$eval(`#${key}`, node => node.checked) !== value) await apiPage.click(`label.toggle-label[for="${key}"]`); });
         await poll(() => apiPage.evaluate(key => chrome.storage.sync.get(key), key), data => (key === 'syncTabGroups' ? Boolean(data[key]) : data[key] !== false) === value, `${key} persisted`);
@@ -255,18 +273,24 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
         }
         await picker(ids[0]);
         const before = await read();
+        moveBaseline={sourceId:source.id,destinationId:destination.id,windowId,inverted,groupSync,tabIds:[...ids],projection:before.projection};
+        lastAssertion=null;
+        await capture('before-native-move');
         await apiPage.evaluate(() => { globalThis.__todayMoveNativeTrace.events.length = 0; });
         await input('Choose the existing destination Space', () => native.page.click(todayMoveDestination(destination.id)));
         const request = { tabIds: ids, sourceId: source.id, destinationId: destination.id, windowId, inverted, groupSync };
         await native.page.waitForFunction(count => { const status = document.getElementById('favoritesDropStatus'); return !document.getElementById('favoritesDropNotice')?.hidden && new RegExp(`^Moved ${count} tabs? to Today`).test(status?.textContent || ''); }, { polling: 50 }, ids.length);
-        const after = await poll(read, state => { try { assertTodayMoved(before, state, request); return true; } catch { return false; } }, 'exact identity/order move and settled native projection');
+        const after = await poll(read, state => { try { assertTodayMoved(before, state, request); return true; } catch (err) { lastAssertion={message:String(err.message||err).slice(0,1024),operator:err.operator}; return false; } }, 'exact identity/order move and settled native projection');
+        await capture('strict-native-move-confirmed');
         const proof = assertTodayMoved(before, after, request), trace = await native.page.evaluate(start => globalThis.__todayMoveTrace.slice(start), traceStart);
         assertTodayMoveTrace(trace, { tabIds: ids, contextTabId: ids[0], destinationId: destination.id, multi });
         const nativeEvents = await apiPage.evaluate(() => globalThis.__todayMoveNativeTrace.events); assertTodayMoveNativeQuiet(nativeEvents);
         await checkpoint(multi ? 'multi-moved' : 'active-single-moved', { before, after, proof, trace, nativeEvents }); return after;
     };
     try {
-        await option('syncTabGroups', groupSync); await option('invertTabOrder', groupSync);
+        if(groupSync && observeGroupConsole) groupObserver=await observeGroupConsole();
+        await capture('before-enabling-preference');
+        await option('syncTabGroups', groupSync); await capture('after-enabling-preference'); await option('invertTabOrder', groupSync);
         // Seed in canonical append order through the public prospective setting.
         // Today representation is frozen; never rewrite migration metadata.
         await option('todayNewTabsAtTop', inverted);
@@ -387,10 +411,11 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
         await checkpoint('witnessed-extension-reload', { lifecycle: reloaded.evidence, before: beforeReload, after: afterReload, reloadedSource });
         return evidence;
     } catch (error) {
-        primaryError = error; await checkpoint('today-move-failed', { error: { message: error.message, stack: error.stack }, seed }).catch(() => {});
+        primaryError = error; await capture('failed-before-cleanup'); await checkpoint('today-move-failed', { error: { message: error.message, stack: error.stack }, seed }).catch(() => {});
         if (native?.page) await screenshot(native.page, `today-move-sync-${groupSync}-failure-native-panel`, false).catch(() => {});
         throw error;
     } finally {
+        groupObserver?.close();
         await finishBookmarkFixture([
             async () => { if (native) await native.close(); },
             () => apiPage.evaluate(async ids => { const live = new Set((await chrome.tabs.query({})).map(tab => tab.id)); const present = ids.filter(id => live.has(id)); if (present.length) await chrome.tabs.remove(present); }, owned),
