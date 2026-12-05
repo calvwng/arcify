@@ -48,7 +48,7 @@ try{
         // One input is exactly bound; two older saved memberships intentionally
         // have no bookmark ID. Never manufacture a result or change the backend.
         const key='pinnedTabStatesById',data=(await chrome.storage.local.get(key))[key]||{};
-        assert(Object.keys(data).every(id=>!tabs.slice(0,2).some(t=>t.id===Number(id))),'Fresh ambiguous controls must be unbound');
+        if(!Object.keys(data).every(id=>!tabs.slice(0,2).some(t=>t.id===Number(id))))throw Error('Fresh ambiguous controls must be unbound');
         await chrome.storage.local.set({[key]:{...data,[tabs[2].id]:{bookmarkId:marks[2].id,pinnedUrl:url}}});
         return {win:me.windowId,space:space.id,marks:marks.map(m=>m.id),tabs:tabs.map(t=>t.id)};
     },url);
@@ -77,7 +77,11 @@ try{
     const first=await check();receipt.checks.push('two ambiguous nested bookmarks remained closed, two focus-only open rows remained Pinned, exact C and ordinary Today were correct');await save();
     const activated=[];
     for(let i=0;i<2;i++){
-        await first.sidebar.bringToFront();await first.sidebar.waitForFunction(()=>document.visibilityState==='visible');
+        await first.sidebar.bringToFront();
+        await first.sidebar.waitForFunction(async win=>{
+            const t=await chrome.tabs.getCurrent(),w=await chrome.windows.get(win),[active]=await chrome.tabs.query({windowId:win,active:true});
+            return document.visibilityState==='visible'&&document.hasFocus()&&t?.windowId===win&&t.id===active?.id&&t.active&&w.focused;
+        },{},f.win);
         const rows=await first.sidebar.$$(first.pins+' .unresolved-saved-pin');assert.equal(rows.length,2);
         try{await rows[i].click();}finally{await Promise.all(rows.map(r=>r.dispose()));}
         await controller.waitForFunction(async({win,tabs})=>tabs.includes((await chrome.tabs.query({windowId:win,active:true}))[0]?.id),{}, {win:f.win,tabs:f.tabs.slice(0,2)});
