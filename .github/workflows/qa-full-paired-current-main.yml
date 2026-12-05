@@ -1,4 +1,4 @@
-name: Full current-main paired Chrome regressions
+name: Exact baseline main paired Chrome regressions
 on:
   pull_request:
     branches: [review/little-arc-direct-focus-20261205]
@@ -12,15 +12,15 @@ jobs:
     timeout-minutes: 18
     env:
       CI: 'true'
-      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
-      ARCIFY_PR_HEAD: ${{ github.event.pull_request.head.sha }}
-      PRODUCT: f572b314160c6e9047eaa12c57b5cae9c16cc71c
+      ARCIFY_TEST_HEAD: 0aeb4055ba1a70634444e88136f852177b8f6df9
+      ARCIFY_PR_HEAD: 0aeb4055ba1a70634444e88136f852177b8f6df9
+      PRODUCT: 0aeb4055ba1a70634444e88136f852177b8f6df9
       ARCIFY_SPOTLIGHT_HEAD: df3b38e9d41eb8ada553f64efda6e033f815ab70
       PUPPETEER_SKIP_DOWNLOAD: 'true'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: 0aeb4055ba1a70634444e88136f852177b8f6df9
           path: arcify
           fetch-depth: 0
           persist-credentials: false
@@ -38,7 +38,7 @@ jobs:
           set -eu
           test "$(git -C arcify rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
           test "$(git -C arcify-spotlight rev-parse HEAD)" = "$ARCIFY_SPOTLIGHT_HEAD"
-          git -C arcify diff --exit-code "$PRODUCT" HEAD -- . ':!.github/workflows/qa-full-paired-current-main.yml'
+          git -C arcify diff --exit-code "$PRODUCT" HEAD -- .
           npm ci --prefix arcify
           npm ci --prefix arcify/scripts/paired-chrome-runtime
           npm test --prefix arcify/scripts/paired-chrome-runtime
@@ -62,7 +62,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: full-paired-current-main-${{ github.run_id }}-${{ github.run_attempt }}
+          name: full-paired-baseline-main-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             arcify/test-results/paired-chrome/report.json
           if-no-files-found: warn
