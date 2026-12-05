@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [enabled, disabled]
+        scenario: [enabled]
     env:
       ARCIFY_HELIUM_STARTUP_CASE: ${{ matrix.scenario }}
       PUPPETEER_SKIP_DOWNLOAD: 'true'

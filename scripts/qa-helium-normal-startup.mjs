@@ -21,7 +21,11 @@ const manifest=JSON.parse(await readFile(path.join(extension,'manifest.json'),'u
 const profile=await mkdtemp(path.join(os.tmpdir(),'arcify-normal-install-'));
 const out=path.resolve('test-results/helium-normal-startup');await mkdir(out,{recursive:true});
 const receipt={product:'08c960a0b007d297800ec5a9fcb125b273431741',qaHead:process.env.ARCIFY_TEST_HEAD,scenario,digest,scope:'Fresh disposable automated Windows Helium (not a stock manual launch). Normal Extension Manager Load unpacked through owned native folder chooser; ordinary Exit menu and relaunch, no reinstallation, real OS Enter if prompt ready.',status:'inconclusive',actions:[],stages:[]};
-const save=()=>writeFile(path.join(out,'receipt.json'),JSON.stringify(receipt,null,2));
+let saveTail=Promise.resolve();
+const save=()=>{
+ const snapshot=JSON.stringify(receipt,null,2),next=saveTail.then(()=>writeFile(path.join(out,'receipt.json'),snapshot));
+ saveTail=next.catch(()=>{});return next;
+};
 const stage=async value=>{receipt.stage=value;receipt.stages.push(value);console.log('ARCIFY_NATIVE_STARTUP_STAGE '+value);await save()};
 const server=createServer((q,s)=>{if(!['/a1','/a2','/b1','/b2'].includes(q.url)){s.writeHead(404).end();return}
  s.writeHead(200,{'Content-Type':'text/html','Content-Security-Policy':"default-src 'none'",'Cache-Control':'no-store'}).end('<title>Arcify startup fixture</title>')});
@@ -43,13 +47,13 @@ async function launch(){
  const version=await browser.version();assert.match(version,/158\.0\.8127\.107/);
  return {version,pid:browser.process().pid};
 }
-async function nativeAction(mode){
+async function nativeAction(mode,{requireInvoked=true}={}){
  const exe='powershell.exe',args=['-NoProfile','-NonInteractive','-File',path.resolve('scripts/qa-native-helium-ui.ps1'),'-Mode',mode,'-BrowserPid',String(browser.process().pid)];
  if(mode==='Picker')args.push('-ExpectedFolder',extension);
  const {stdout,stderr}=await promisify(execFile)(exe,args,{timeout:30000,maxBuffer:1024*1024,windowsHide:true});
  let result;try{result=JSON.parse(stdout.trim())}catch{throw Error('No parseable native UI receipt: '+stdout.slice(0,300)+' '+stderr.slice(0,300))}
  receipt.actions.push(result);console.log('ARCIFY_NATIVE_ACTION '+JSON.stringify(result));await save();
- assert.equal(result.status,'invoked',result.error||'Native UI action not confirmed');return result;
+ if(requireInvoked)assert.equal(result.status,'invoked',result.error||'Native UI action not confirmed');return result;
 }
 async function newPage(url){
  const p=await timeout(browser.newPage(),10000,'new ordinary tab');
@@ -138,11 +142,17 @@ try{
  await stage('genuine Load unpacked button and native owned folder chooser');
  const load=await manager.waitForSelector('extensions-manager >>> extensions-toolbar >>> #loadUnpacked',{visible:true,timeout:10000});
  const loadLabel=await load.evaluate(e=>({label:e.innerText.trim(),disabled:e.disabled}));assert.equal(loadLabel.label,'Load unpacked');assert(!loadLabel.disabled);
- // One real click. The renderer may withhold its acknowledgement while a
- // native modal is open; concurrently verify/operate only the owned chooser.
- const clickOutcome=load.click().then(()=>({acknowledged:true}),error=>({acknowledged:false,error:String(error.message).slice(0,200)}));
- try{await nativeAction('Picker');receipt.loadClick=await timeout(clickOutcome,10000,'Load unpacked click acknowledgement');assert(receipt.loadClick.acknowledged,receipt.loadClick.error)}
- finally{await load.dispose()}
+ // The first run saw no verified native dialog after browser DOM input.
+ // This comparison invokes the same observed control through ordinary native
+ // accessibility only, once; passively observe all owned visible windows in the
+ // chooser process. Do not focus, type or choose in an unverified dialog.
+ await load.dispose();
+ const direct=nativeAction('Load',{requireInvoked:false});
+ await wait(200);
+ const picker=nativeAction('Picker',{requireInvoked:false});
+ const outcomes=await Promise.allSettled([direct,picker]);
+ receipt.loadAndPicker=outcomes.map(o=>o.status==='fulfilled'?o.value:{status:'failed',error:String(o.reason?.message||o.reason).slice(0,300)});await save();
+ assert(outcomes.every(o=>o.status==='fulfilled'&&o.value.status==='invoked'),'Both native Load and owned Select Folder must be verified');
  await stage('verify warm exact enabled extension card');
  receipt.installed=await extensionCard(manager);extensionId=receipt.installed.id;await save();
  const control=await newPage('chrome-extension://'+extensionId+'/options.html');
@@ -224,7 +234,7 @@ try{
  console.log('ARCIFY_NATIVE_STARTUP_RECEIPT '+JSON.stringify(receipt));
 }catch(e){receipt.status='inconclusive';receipt.error=String(e.message).slice(0,600);console.error(receipt.error);process.exitCode=1;}
 finally{
- try{if(browser){const p=browser.process();await browser.close();if(p.exitCode===null)await timeout(new Promise(r=>p.once('exit',r)),10000,'cleanup exit')}}catch(e){receipt.cleanupError=String(e.message).slice(0,400);receipt.status='inconclusive-cleanup';process.exitCode=1;}
+ try{if(browser){const p=browser.process();await timeout(browser.close(),10000,'cleanup browser close');if(p.exitCode===null)await timeout(new Promise(r=>p.once('exit',r)),10000,'cleanup exit')}}catch(e){receipt.cleanupError=String(e.message).slice(0,400);receipt.status='inconclusive-cleanup';process.exitCode=1;}
  server.closeAllConnections?.();server.close();
  try{await rm(profile,{recursive:true,force:true,maxRetries:5,retryDelay:250});receipt.disposed=true}catch(e){receipt.cleanupError=String(e.message).slice(0,400);receipt.status='inconclusive-cleanup';process.exitCode=1}
  await save();console.log('ARCIFY_NATIVE_STARTUP_FINAL '+JSON.stringify(receipt));
