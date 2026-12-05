@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readSourceText } from '../source-text.js';
 import { themeRestorationState, readThemeFixtureState, chooseThemeMarkerRequest, THEME_MODES, THEME_EXTREMES, parseThemeRgb, computedThemeContrast, assertThemeSample,
     assertThemeResolved, assertThemeNativeProjection, assertThemeMetadataSaved, assertThemeFixtureRestored, setThemeGroupSync, restoreThemeNativeFixture, restoreThemeLastTabs, assertThemeModeSaved, assertThemeReload, assertThemeKeyboardTrace,
-    assertThemeFocusKept, assertThemeNativeHost, assertThemeHeaderGeometry, assertThemeHeaderSaved, assertThemeFirstPaint, chooseThemeMode, replaceThemeHex, THEME_HEX_INPUT } from '../../scripts/paired-chrome-space-theme.mjs';
+    assertThemeFocusKept, assertThemeNativeHost, assertThemeHeaderGeometry, assertThemeHeaderSaved, assertThemeFirstPaint, chooseThemeMode, replaceThemeHex, THEME_HEX_INPUT, restoreThemeLegacySync, THEME_LEGACY_SYNC_KEYS } from '../../scripts/paired-chrome-space-theme.mjs';
 
 const sample = () => ({ selector: '.actual', count: 1, connected: true, visible: true, unobscured: true, opacity: 1,
     color: 'rgb(255, 255, 255)', backgrounds: ['rgba(0, 0, 0, 0)', 'rgb(0, 0, 0)'],
@@ -277,4 +277,23 @@ test('theme cleanup cannot run when exact restoration target derivation fails', 
     const source = await readSourceText(new URL('../../scripts/paired-chrome-space-theme.mjs', import.meta.url));
     assert.match(source, /beforeFixture = await read\(\);\s+original = themeRestorationState\(beforeFixture, target\.id\);/);
     assert.match(source, /finally \{\s+if \(original\) await finishBookmarkFixture\(\[/);
+});
+
+test('theme checkbox cleanup neither creates nor rewrites a separately committed archive interval', async () => {
+    const receipt = saved => ({ wrote: true, trace: [{ type: 'change', trusted: true }], sync: {
+        ...Object.fromEntries(THEME_LEGACY_SYNC_KEYS.map(key => [key, false])), ...saved,
+    } });
+    for (const [before, after] of [[{}, {}], [{ autoArchiveIdleMinutes: 7 }, { autoArchiveIdleMinutes: 7 }]]) {
+        const data = receipt(after), writes = [];
+        await restoreThemeLegacySync({ evaluate: async (_fn, arg) => arg ? writes.push(arg) : data.sync }, before, data);
+        assert.equal(writes.length, 1);
+        assert.equal('autoArchiveIdleMinutes' in writes[0].set, false);
+        assert.equal(writes[0].remove.includes('autoArchiveIdleMinutes'), false);
+    }
+    for (const [before, after] of [[{}, { autoArchiveIdleMinutes: 15 }], [{ autoArchiveIdleMinutes: 7 }, {}],
+        [{ autoArchiveIdleMinutes: 1440 }, { autoArchiveIdleMinutes: 15 }]]) {
+        const data = receipt(after); let wrote = false;
+        await assert.rejects(() => restoreThemeLegacySync({ evaluate: async (_fn, arg) => arg ? (wrote = true) : data.sync }, before, data), /archive interval/);
+        assert.equal(wrote, false);
+    }
 });

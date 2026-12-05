@@ -267,8 +267,9 @@ export function assertThemeHeaderSaved(before, after, { spaceId, changes }) {
     assert.deepEqual(after, expected, 'Header evidence may edit only exact UUID icon/name metadata and the matching bookmark/native group title.');
 }
 
-// The legacy checkbox saves this complete form, even in a previously sparse profile.
-export const THEME_LEGACY_SYNC_KEYS = ['defaultSpaceName', 'startupLauncherEnabled', 'startupPromptEnabled', 'autoArchiveEnabled', 'autoArchiveIdleMinutes',
+// The checkbox saves these form preferences, even in a previously sparse profile.
+// The separately committed archive interval is not owned by this fixture.
+export const THEME_LEGACY_SYNC_KEYS = ['defaultSpaceName', 'startupLauncherEnabled', 'startupPromptEnabled', 'autoArchiveEnabled',
     'ordinaryFavoriteTabs', 'syncTabGroups', 'invertTabOrder', 'todayNewTabsAtTop', 'showAllOpenTabsInCollapsedFolders', 'colorOverrides', 'debugLoggingEnabled'];
 
 /** Passive receipt for the genuine legacy save, including a new toast mutation. */
@@ -310,6 +311,10 @@ export async function restoreThemeLegacySync(apiPage, original, receipt) {
     assert(receipt?.wrote && receipt.trace.some(event => event.type === 'change' && event.trusted));
     const current = await apiPage.evaluate(() => chrome.storage.sync.get(null));
     assert.deepEqual(current, receipt.sync, 'Refuse cleanup after an unowned sync change.');
+    assert.equal(Object.hasOwn(receipt.sync, 'autoArchiveIdleMinutes'), Object.hasOwn(original, 'autoArchiveIdleMinutes'),
+        'An unrelated checkbox must not materialize or remove the archive interval.');
+    assert.deepEqual(receipt.sync.autoArchiveIdleMinutes, original.autoArchiveIdleMinutes,
+        'An unrelated checkbox must not replace the archive interval.');
     const set = {}, remove = [];
     for (const key of THEME_LEGACY_SYNC_KEYS) {
         assert(Object.hasOwn(receipt.sync, key), `Observed form save is missing ${key}.`);

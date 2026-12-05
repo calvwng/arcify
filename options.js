@@ -1,3 +1,4 @@
+import { bindArchiveIntervalInput } from './archive-interval-input.js';
 import { mountStartupPromptDiagnostic } from './startup-prompt-diagnostic-ui.js';
 import { normalizeColorOverrides, DEFAULT_SPACE_COLORS } from './space-colors.js';
 import { mountRecoveryVisibility } from './recovery-visibility-ui.js';
@@ -73,8 +74,6 @@ function applyColorOverrides(colorOverrides) {
 // Function to save options to chrome.storage
 async function saveOptions() {
   const defaultSpaceNameSelect = document.getElementById('defaultSpaceName');
-  const autoArchiveIdleMinutesInput = document.getElementById('autoArchiveIdleMinutes');
-  if (autoArchiveIdleMinutesInput && !autoArchiveIdleMinutesInput.disabled && !autoArchiveIdleMinutesInput.reportValidity()) return;
 
   // Collect color overrides (only non-default values)
   const colorOverrides = {};
@@ -90,7 +89,6 @@ async function saveOptions() {
     startupLauncherEnabled: getCheckboxValue(document.getElementById('startupLauncherEnabled'), false),
     startupPromptEnabled: getCheckboxValue(document.getElementById('startupPromptEnabled'), false),
     autoArchiveEnabled: getCheckboxValue(document.getElementById('autoArchiveEnabled'), false),
-    autoArchiveIdleMinutes: parseInt(autoArchiveIdleMinutesInput?.value, 10) || 360,
     ordinaryFavoriteTabs: getCheckboxValue(document.getElementById('ordinaryFavoriteTabs'), false),
     syncTabGroups: getCheckboxValue(document.getElementById('syncTabGroups'), false),
     invertTabOrder: getCheckboxValue(document.getElementById('invertTabOrder'), true),
@@ -257,9 +255,6 @@ function setupAutoSave() {
     saveOptions();
   });
 
-  // Auto-save for number input (with debounce)
-  addListenerIfExists('autoArchiveIdleMinutes', 'input', debouncedSave);
-
   // Auto-save for color pickers (with debounce)
   COLOR_NAMES.forEach(colorName => {
     addListenerIfExists(getColorPickerId(colorName), 'input', debouncedSave);
@@ -274,6 +269,13 @@ document.addEventListener('DOMContentLoaded', async () => {
   try {
     await restoreOptions();
     setupAutoSave();
+    // A partially typed interval must not shorten the cleanup schedule while
+    // someone is still entering a value or changing an unrelated preference.
+    const interval = document.getElementById('autoArchiveIdleMinutes');
+    if (interval) bindArchiveIntervalInput(interval, async minutes => {
+      await Utils.setArchiveTime(minutes);
+      showToast();
+    }, () => showToast('Could not confirm the new interval. Reload Settings to check.'));
   } catch (error) {
     Logger.error('Could not load settings:', error);
     showToast('Settings could not load. Reload this page before making changes.');
