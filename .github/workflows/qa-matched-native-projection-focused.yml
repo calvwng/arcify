@@ -1,0 +1,99 @@
+name: QA only matched projection supplemental
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/qa-matched-native-projection-focused.yml'
+      - 'qa/native-projection/**'
+permissions:
+  contents: read
+jobs:
+  matched-native-projection:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    strategy:
+      fail-fast: false
+      matrix:
+        product:
+          - '0aeb4055ba1a70634444e88136f852177b8f6df9'
+          - '5efd9c81e024add1198060045e086da5963d6c06'
+        arm: [incomplete, full]
+    env:
+      CI: 'true'
+      ARCIFY_TEST_HEAD: ${{ matrix.product }}
+      ARCIFY_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_MATCHED_PROJECTION_ARM: ${{ matrix.arm }}
+      ARCIFY_PAIRED_RUN_MODE: matched-projection
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.product }}
+          persist-credentials: false
+          path: arcify
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: harness
+      - uses: actions/checkout@v4
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          persist-credentials: false
+          path: arcify-spotlight
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            arcify/package-lock.json
+            arcify/scripts/paired-chrome-runtime/package-lock.json
+            arcify-spotlight/package-lock.json
+      - name: Verify exact product IDs and unchanged harness inputs
+        run: |
+          set -eu
+          test "$(git -C arcify rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          test "$(git -C arcify-spotlight rev-parse HEAD)" = c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          git -C harness diff --name-only 0aeb4055ba1a70634444e88136f852177b8f6df9 HEAD | sort > /tmp/qa-paths
+          printf '%s\n' .github/workflows/qa-matched-native-projection-focused.yml qa/native-projection/paired-chrome-smoke.mjs qa/native-projection/paired-chrome-today-order.mjs qa/native-projection/paired-chrome-run-plan.mjs | sort >/tmp/expected-qa-paths
+          diff -u /tmp/expected-qa-paths /tmp/qa-paths
+          # All other shared fixture scripts and dependency locks must be byte-identical.
+          diff -qr harness/scripts arcify/scripts | grep -v 'paired-chrome-tab-menu.mjs' > /tmp/harness-diff || true
+          test ! -s /tmp/harness-diff
+          cmp harness/durable-today-layout.js arcify/durable-today-layout.js
+          cmp harness/explicit-today-ownership.js arcify/explicit-today-ownership.js
+      - name: Install locked dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+      - name: Verify the isolated test driver and sandbox defaults
+        run: npm test --prefix arcify/scripts/paired-chrome-runtime
+      - name: Build exact products before installing the identical QA-only harness
+        run: |
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+          mkdir -p arcify/test-results/paired-chrome
+          (git -C arcify rev-parse HEAD; git -C arcify-spotlight rev-parse HEAD; git -C harness rev-parse HEAD; google-chrome --version;
+           cd arcify; find dist -type f -print0 | sort -z | xargs -0 sha256sum) >arcify/test-results/paired-chrome/build-receipt.txt
+          cp harness/qa/native-projection/paired-chrome-{smoke,today-order,run-plan}.mjs arcify/scripts/
+          cp harness/scripts/paired-chrome-tab-menu.mjs arcify/scripts/
+          sha256sum arcify/scripts/paired-chrome-{smoke,today-order,tab-menu,run-plan}.mjs >>arcify/test-results/paired-chrome/build-receipt.txt
+          node --check arcify/scripts/paired-chrome-smoke.mjs
+          node --check arcify/scripts/paired-chrome-today-order.mjs
+      - name: Exercise installed Chrome on the unchanged strict native gate
+        working-directory: arcify
+        run: |
+          set -o pipefail
+          xvfb-run --auto-servernum npm run test:paired-chrome -- ../arcify-spotlight 2>&1 | tee test-results/paired-chrome/runner.log
+      - name: Upload full evidence on failure, inconclusive, or pass
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: focused-matched-${{ matrix.product }}-${{ matrix.arm }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: arcify/test-results/paired-chrome/
+          if-no-files-found: warn
+          retention-days: 14
