@@ -94,8 +94,10 @@ try{
  assert.equal(tool('xclip','-selection','clipboard','-o'),file);
  tool('xdotool','key','End');sameChooser();tool('xdotool','key','Return');await new Promise(r=>setTimeout(r,1700));
  if(isOwnedPicker(focused())){sameChooser();await mark('GTK still had its file chooser after location entry; using Open mnemonic');tool('xdotool','key','alt+o');}
- await poll(async()=>{try{return Number(focused().id)===Number(owner)}catch{return false}},10);
- await mark('Exact scratch path verified and native chooser returned to bookmark manager',{title:chooser.title});
+ // Window managers may return focus to a different window or to the X root.
+ // The observation below sends no input and must not be used as evidence of import.
+ let finalFocus;try{finalFocus=focused()}catch(e){finalFocus={error:String(e)}}
+ await mark('Exact scratch path verified; observing bookmark model without further picker input',{initialPicker:chooser.title,finalFocus,windowTree:tool('xwininfo','-root','-tree').slice(0,2400)});
  const lookup=()=>sidebar.evaluate(async()=>{const a=(await chrome.bookmarks.search({title:'Sample Migration Space'})).filter(n=>!n.url&&n.title==='Sample Migration Space');if(a.length>1)throw Error('Duplicate fixture folder');return a[0]?.id});
  let folder;try{folder=await poll(lookup);}catch(err){const tree=await sidebar.evaluate(()=>chrome.bookmarks.getTree());await mark('No synthetic folder under expected name after dialog closed',{scratchTree:tree});throw err;}
  const tree=await sidebar.evaluate(async folder=>{const [t]=await chrome.bookmarks.getSubTree(folder);const rows=[];function walk(n,p){for(const c of n.children??[]){const path=[...p,c.title];rows.push({id:c.id,path:path.join('/'),url:c.url??null});walk(c,path)}}walk(t,[]);return rows;},folder);
