@@ -18,7 +18,7 @@ import { isProtectedFavorite } from './favorite-safety.js';
 import { LocalStorage } from './localstorage.js';
 import { checkpointSavedMove, recoverSavedMoveData, finishSavedMoveRecovery, recoverSavedMove } from './saved-move-store.js';
 import { withSavedMoveLock, SAVED_MOVE_JOURNAL_KEY } from './saved-move-lock.js';
-import { captureWindowTabs, matchRestoreRecord } from './space-restore.js';
+import { captureWindowTabs, keepRestoreEvidenceWindows, matchRestoreRecord, validLegacyCloseEpoch, bindLegacyDuplicateCloseHolds, moveLegacyDuplicateCloseHolds, holdLegacyDuplicateAfterClose, holdUnboundLegacyDuplicateAfterClose, retainLegacyDuplicateCloseHolds } from './space-restore.js';
 import { SPACE_CONTINUITY_KEY, createSpaceContinuityStamp, readSpaceContinuitySnapshot, createSpaceRankCheckpoint, readSpaceRankCheckpoint } from './space-continuity.js';
 import { EXPLICIT_TODAY_CHECKPOINT, restoreExplicitToday, explicitTodayEpochs, explicitTodayOwner, explicitSnapshotWitness, createExplicitCheckpoint } from './explicit-today-ownership.js';
 import { DURABLE_LAYOUT_KEY, initializeDurableLayout, restoreDurableLayout, captureDurableLayout, layoutCandidate, durableRestartQueue, layoutContainsCurrent, pendingLayoutWindowIds, layoutRetired, assertDurableLayoutReadable, observeDurableIndividualClose, stageDurableExhaustion, invalidateDurableCloseEvidence } from './durable-today-layout.js';
@@ -30,6 +30,11 @@ const sections = ['spaceBookmarks', 'temporaryTabs'];
 export const tabIds = space => sections.flatMap(key => space?.[key] || []);
 export const ownerOf = (spaces, tabId) => spaces.find(space => tabIds(space).includes(tabId));
 const clone = value => structuredClone(value);
+const hasRestoreUrl = (queue, tab) => queue.some(record => record.url && (record.url === tab?.url || record.url === tab?.pendingUrl));
+// A historical row may be matched only against its own fresh native fields.
+const sameRestoreTab = (a, b) => a && b && a.id === b.id && a.windowId === b.windowId
+    && a.index === b.index && a.url === b.url && a.pendingUrl === b.pendingUrl
+    && Boolean(a.pinned) === Boolean(b.pinned) && Boolean(a.incognito) === Boolean(b.incognito);
 
 // The service worker is the only writer. UI patches express changes relative to the
 // panel's previous view, so a stale panel cannot erase tabs created in another window.
@@ -131,7 +136,7 @@ export class SpaceStore {
         await this.readTodayPlacement();
         const data = await chrome.storage.local.get(['spaces', 'spaceModelVersion', 'spaceTabSnapshot', 'spaceWindowSnapshot', 'archivedTabs', 'spaceRankCheckpoint', SPACE_CONTINUITY_KEY, SAVED_MOVE_JOURNAL_KEY, EXPLICIT_TODAY_CHECKPOINT, DURABLE_LAYOUT_KEY]);
         await assertDurableLayoutReadable(data);
-        const session = await chrome.storage.session.get(['spaceSession', 'spaceRestoreQueue', 'activeSpaces', 'restoredTabRanks', 'spaceWindowKeys', 'spaceRestoreWindowKeys', 'spaceRecoveryCandidates', 'spaceSavedMoveSession']);
+        const session = await chrome.storage.session.get(['spaceSession', 'spaceRestoreQueue', 'activeSpaces', 'restoredTabRanks', 'spaceWindowKeys', 'spaceRestoreWindowKeys', 'spaceRecoveryCandidates', 'spaceSavedMoveSession', 'spaceLegacyCloseEpoch']);
         this.provisional = new Set();
         this.recoveryCandidates = new Set(session.spaceSession ? session.spaceRecoveryCandidates || [] : []);
         const savedMoveRecovery = await recoverSavedMoveData(this, data, session);
@@ -144,6 +149,8 @@ export class SpaceStore {
         this.savedWindows = data.spaceWindowSnapshot || [];
         this.windowKeys = new Map(session.spaceSession ? session.spaceWindowKeys || [] : []);
         this.restoreWindowKeys = new Map(session.spaceSession ? session.spaceRestoreWindowKeys || [] : []);
+        this.legacyCloseEpoch = session.spaceSession && validLegacyCloseEpoch(session.spaceLegacyCloseEpoch)
+            ? session.spaceLegacyCloseEpoch : crypto.randomUUID();
         this.restoredMetadata = [];
         // Use the local ordering checkpoint only in a live browser session and
         // only when it matches the exact durable snapshot. Legacy/older writers
@@ -152,8 +159,7 @@ export class SpaceStore {
         this.restoredRanks = new Map(rankCheckpoint ?? session.restoredTabRanks ?? []);
         this.active = session.activeSpaces || {};
         this.defaultSpaceName = (await chrome.storage.sync.get('defaultSpaceName')).defaultSpaceName || 'Home';
-        let live = await this.queryTabs({});
-        this.liveTabs = new Map(live.map(t => [t.id, t]));
+        let live = await this.refreshLiveTabs();
         let currentReplay=null;
         if (data.spaceModelVersion !== 2) {
             const idMap = new Map();
@@ -203,8 +209,11 @@ export class SpaceStore {
                 this.restoredMetadata.push(record);
             }
         } else {
-            this.restoreQueue = session.spaceRestoreQueue || [];
+            this.restoreQueue = retainLegacyDuplicateCloseHolds(session.spaceRestoreQueue || [], data.spaceTabSnapshot || []);
         }
+        // A transient rejected checkpoint can rebuild this queue in the same
+        // worker. Replay known native vetoes before any new legacy placement.
+        for (const guard of this.uncommittedLegacyCloseGuards || []) guard();
         try {
             await this.archiveStore.listUnlocked();
             await this.archiveStore.initializeClaimsUnlocked();
@@ -213,8 +222,7 @@ export class SpaceStore {
             // unrelated Spaces. Never replace malformed data with an empty list.
             console.warn('Archive initialization deferred:', error.message);
         }
-        const restoreKeys = new Set([...this.restoreQueue.map(t => t.windowKey), ...this.restoreWindowKeys.values()]);
-        this.savedWindows = this.savedWindows.filter(w => restoreKeys.has(w.key));
+        this.savedWindows = keepRestoreEvidenceWindows(this.savedWindows, this.restoreQueue, this.restoreWindowKeys.values());
         await this.discoverBookmarkSpaces();
         if (!this.spaces.length) {
             this.spaces.push(await this.makeSpace(this.defaultSpaceName));
@@ -227,8 +235,7 @@ export class SpaceStore {
             // settings and native reads. Resolve pending creations at the same
             // fresh boundary as a warm onCreated event.
             await this.readTodayPlacement();
-            live = await this.queryTabs({});
-            this.liveTabs = new Map(live.map(tab => [tab.id, tab]));
+            live = await this.refreshLiveTabs();
         }
         const valid = new Set(live.map(t => t.id));
         for (const space of this.spaces) for (const key of sections) space[key] = (space[key] || []).filter(id => valid.has(id));
@@ -239,13 +246,16 @@ export class SpaceStore {
         // An onCreated event can wake a cold worker whose initial query already
         // contains that tab. Adopt/restore older tabs first, then consume the
         // exact creation intent once; real restoration still takes precedence.
-        for (const tab of live.filter(tab => !this.pendingCreations.has(tab.id))) this.track(tab, { nativeTabs: live });
+        // Explicit/durable recovery awaited other APIs after the initial tab query.
+        // Use a separate all-window read for legacy matching, not for creation placement.
+        const restoreView = this.restoreQueue.length ? await this.readRestoreView({ optionalNativeRead: true }) : null;
+        for (const tab of live.filter(tab => !this.pendingCreations.has(tab.id))) this.track(tab, { nativeTabs: live, restoreView });
         // Creation arrival order is intentional even if Chrome enumerates its
         // native strip differently (or places each new native tab at index 0).
         const initializedCreations = [...this.pendingCreations];
         for (const id of initializedCreations) {
             const tab = this.liveTabs.get(id);
-            if (tab) this.track(tab, { nativeTabs: live, created: true });
+            if (tab) this.track(tab, { nativeTabs: live, created: true, restoreView });
             else this.pendingCreations.delete(id);
         }
         this.initialized = true;
@@ -315,6 +325,11 @@ export class SpaceStore {
     isGlobalTab(tabOrId) { return this.favoriteStore?.ownsTab(tabOrId) || false; }
     isTransientTab(tabOrId) { return this.transientWindows?.isExcluded(tabOrId) || false; }
     isTransientWindow(windowId) { return this.transientWindows?.isTransientWindow(windowId) || false; }
+    // Use the same native cohort for snapshot capture and restore matching.
+    // Keep native indices: ignoring our helper is not permission to renumber tabs.
+    isRestoreWindowMember(tab) {
+        return !this.isGlobalTab(tab) && !this.isTransientTab(tab) && !isStartupLauncherTab(tab);
+    }
     observeTab(tab) {
         // Keep only ephemeral identity evidence for private tabs. In spanning
         // mode Chrome sends their events to this worker; they must never enter
@@ -326,12 +341,32 @@ export class SpaceStore {
         }
         this.transientWindows?.observe(tab); return tab;
     }
-    async queryTabs(query = {}) {
-        const tabs = await chrome.tabs.query(query);
+    async queryTabs(query = {}, { optionalNativeRead = false } = {}) {
+        let tabs;
+        try { tabs = await chrome.tabs.query(query); }
+        catch (error) {
+            if (optionalNativeRead) return null;
+            throw error;
+        }
+        // An optional native read may defer a legacy match, not a containment error.
         for (const tab of tabs) this.observeTab(tab);
         await this.transientWindows?.flushObservedUnlocked();
         return tabs.filter(tab => !tab.incognito);
     }
+    async refreshLiveTabs() {
+        const revision = this.nativeRestoreRevision || 0;
+        const tabs = await this.queryTabs({});
+        this.liveTabs = new Map(tabs.map(tab => [tab.id, tab]));
+        this.cachedRestoreRevision = revision;
+        return tabs;
+    }
+    async readRestoreView({ optionalNativeRead = false } = {}) {
+        const revision = this.nativeRestoreRevision || 0;
+        const tabs = await this.queryTabs({}, { optionalNativeRead });
+        return tabs && { revision, tabs, byId: this.restoreQueue?.length ? new Map(tabs.map(tab => [tab.id, tab])) : null };
+    }
+    // Invalidate synchronously at native event arrival, not when its queued handler runs.
+    invalidateRestoreView() { this.nativeRestoreRevision = (this.nativeRestoreRevision || 0) + 1; }
     excludeTransientMembership(spaces = this.spaces) {
         for (const space of spaces || []) {
             for (const section of sections) space[section] = (space[section] || []).filter(id => !this.isTransientTab(id));
@@ -448,7 +483,7 @@ export class SpaceStore {
         }
         for (const id of beforeIds) if (!ids.includes(id)) this.restoredRanks.delete(id);
     }
-    track(tab, { nativeTabs = null, created = false } = {}) {
+    track(tab, { nativeTabs = null, created = false, restoreView } = {}) {
         this.observeTab(tab);
         for (const nativeTab of nativeTabs || []) this.observeTab(nativeTab);
         if (created && this.initialized) this.pendingCreations.delete(tab.id);
@@ -491,11 +526,36 @@ export class SpaceStore {
         const validQueue = this.restoreQueue.filter(t => this.spaces.some(s => s.id === t.spaceId));
         this.restoreQueue = validQueue;
         const restoreKeys = new Set([...validQueue.map(t => t.windowKey), ...this.restoreWindowKeys.values()]);
-        const restoredIndex = this.layoutProvisional?.has(tab.id) ? -1 : matchRestoreRecord(tab, validQueue, this.savedWindows.filter(w => restoreKeys.has(w.key)), this.restoreWindowKeys, [...this.liveTabs.values()].filter(tab => !this.isGlobalTab(tab) && !this.isTransientTab(tab)));
+        // Initial tracking, queued native events, and pending recovery supply their
+        // own all-window read. An unavailable or changed one must never fall back
+        // to an older cache. Existing synchronous reconciliation may use its
+        // current cache only if no relevant native notification has invalidated it.
+        const revision = this.nativeRestoreRevision || 0;
+        let peers;
+        if (validQueue.length && !this.layoutProvisional?.has(tab.id)) {
+            if (restoreView === undefined && (this.cachedRestoreRevision || 0) === revision)
+                peers = [...this.liveTabs.values()];
+            else if (restoreView?.revision === revision && sameRestoreTab(restoreView.byId?.get(tab.id), tab))
+                peers = restoreView.tabs;
+        }
+        // A native inventory can nominate a possible historical window, but a
+        // rejected or unrelated target is not authority to reserve any window.
+        // Commit only the binding used by an actually admitted historical row.
+        const proposedKeys = peers && new Map(this.restoreWindowKeys);
+        const restoredIndex = peers ? matchRestoreRecord(tab, validQueue, this.savedWindows,
+            proposedKeys, peers.filter(tab => this.isRestoreWindowMember(tab)), { candidateKeys: restoreKeys, closeEpoch: this.legacyCloseEpoch }) : -1;
+        if (restoredIndex >= 0 && validQueue[restoredIndex].windowKey
+            && proposedKeys.get(tab.windowId) === validQueue[restoredIndex].windowKey) {
+            const key = validQueue[restoredIndex].windowKey;
+            this.restoreWindowKeys.set(tab.windowId, key);
+            // This admitted record independently identifies the window. Pin the
+            // previously scoped veto to its now-proven history, never to rivals.
+            this.restoreQueue = bindLegacyDuplicateCloseHolds(this.restoreQueue, key, tab.windowId, this.legacyCloseEpoch);
+        }
         for (const [id, key] of this.restoreWindowKeys) this.windowKeys.set(id, key);
         const restored = restoredIndex >= 0 ? this.restoreQueue.splice(restoredIndex, 1)[0] : null;
         if (restored) this.recoveryCandidates.delete(tab.id);
-        else if (url && this.restoreQueue.some(t => t.url === url)) this.recoveryCandidates.add(tab.id);
+        else if (url && hasRestoreUrl(this.restoreQueue, tab)) this.recoveryCandidates.add(tab.id);
         else this.recoveryCandidates.delete(tab.id);
         if (existing && !restored) return;
         if (existing) for (const key of sections) existing[key] = existing[key].filter(id => id !== tab.id);
@@ -530,8 +590,8 @@ export class SpaceStore {
         catch(error) { if(this.durableLayout || this.layoutWriteFence)this.initialized=false; this.layoutWriteFence=null; throw error; }
     }
     async persistCore({ skipGroupSync = false, beforeWrite = null, savedMove = null, preserveRecoveryQueue = false, explicitLayoutIntentIds = [] } = {}) {
-        const tabs = new Map((await this.queryTabs({})).map(t => [t.id, t]));
-        this.liveTabs = tabs;
+        await this.refreshLiveTabs();
+        const tabs = this.liveTabs;
         await stageDurableExhaustion(this,[...tabs.values()]);
         const promotedCreations=[];
         for(const [id,creation] of this.layoutObservedCreations||[]){
@@ -551,7 +611,8 @@ export class SpaceStore {
         }
         for (const tab of tabs.values()) if (tab.pinned || this.isGlobalTab(tab) || this.isTransientTab(tab)) this.forgetTab(tab.id);
         if (!preserveRecoveryQueue) {
-            for (const id of this.recoveryCandidates) if (tabs.has(id)) this.track(tabs.get(id));
+            const restoreView = this.recoveryCandidates.size && this.restoreQueue.length ? await this.readRestoreView({ optionalNativeRead: true }) : null;
+            for (const id of this.recoveryCandidates) if (tabs.has(id)) this.track(tabs.get(id), { restoreView });
             this.restoreQueue = this.restoreQueue.filter(t => this.spaces.some(s => s.id === t.spaceId) && !isStartupLauncherUrl(t.url));
         }
         if (preserveRecoveryQueue && this.restoredMetadata.length) throw new Error('Recovery metadata changed before the move. Nothing was committed.');
@@ -562,7 +623,7 @@ export class SpaceStore {
         // Keep genuinely ambiguous records and blank provisional tabs protected.
         for (const id of this.recoveryCandidates) {
             const tab = tabs.get(id), url = tab?.url || tab?.pendingUrl;
-            if (url && !this.restoreQueue.some(record => record.url === url)) this.recoveryCandidates.delete(id);
+            if (url && !hasRestoreUrl(this.restoreQueue, tab)) this.recoveryCandidates.delete(id);
         }
         const metadata = await chrome.storage.local.get(['pinnedTabStatesById', 'tabNameOverridesById']);
         const pinnedStates = metadata.pinnedTabStatesById || {};
@@ -606,19 +667,23 @@ export class SpaceStore {
                 this.snapshotByTab.set(id, record);
             });
         }
-        const pendingWindows = new Set(this.restoreQueue.map(t => t.windowKey));
-        const windowSnapshot = this.savedWindows.filter(w => pendingWindows.has(w.key));
+        // Retain unrepresented rival histories while any overlapping alias
+        // is queued. A known live window still recaptures its own changed strip.
+        const windowSnapshot = keepRestoreEvidenceWindows(this.savedWindows, this.restoreQueue, [], this.windowKeys.values());
         for (const windowId of liveWindows) {
             if (!this.windowKeys.has(windowId)) this.windowKeys.set(windowId, crypto.randomUUID());
             const key = this.windowKeys.get(windowId);
             if (!windowSnapshot.some(w => w.key === key)) windowSnapshot.push({ key,
                 ...(!this.restoreWindowKeys.has(windowId) && [...tabs.values()].some(tab =>
                     tab.windowId === windowId && this.recoveryCandidates.has(tab.id)) ? { recoveryRole: 'current-only' } : {}),
-                tabs: captureWindowTabs([...tabs.values()].filter(t => t.windowId === windowId && !this.isGlobalTab(t) && !this.isTransientTab(t) && !isStartupLauncherTab(t))) });
+                tabs: captureWindowTabs([...tabs.values()].filter(t => t.windowId === windowId && this.isRestoreWindowMember(t))) });
         }
         this.savedWindows = windowSnapshot;
         const identity = await this.favoriteStore?.ownershipPersistence?.browserIdentity?.();
         const stamp = await createSpaceContinuityStamp(identity, snapshot);
+        // Capture exactly the in-memory guards represented by these rows.
+        // New events can arrive during hashing/writing and belong to a later checkpoint.
+        const includedLegacyGuards = [...(this.uncommittedLegacyCloseGuards || [])];
         const spaceTabSnapshot = [...snapshot, ...this.restoreQueue];
         const spaceRankCheckpoint = await createSpaceRankCheckpoint([...this.restoredRanks], spaceTabSnapshot);
         const checkpoint = { spaces: clone(this.spaces), spaceModelVersion: 2, spaceTabSnapshot, spaceRankCheckpoint, spaceWindowSnapshot: windowSnapshot, [SPACE_CONTINUITY_KEY]: stamp };
@@ -643,11 +708,12 @@ export class SpaceStore {
             const readback=await chrome.storage.local.get(Object.keys(checkpoint));
             if(encodeLayout(readback)!==encodeLayout(checkpoint))throw new Error(contextRepair ? 'Proven context checkpoint could not be verified. Nothing was retried.' : 'Current layout checkpoint could not be verified. Nothing was retried.');
         }
+        for (const guard of includedLegacyGuards) this.uncommittedLegacyCloseGuards.delete(guard);
         this.durableLayout=checkpoint[DURABLE_LAYOUT_KEY];this.layoutCommittedBaseline=clone(this.durableLayout);this.layoutCommittedSnapshot=clone(checkpoint.spaceTabSnapshot);this.layoutWriteFence=null;this.layoutRetirementFence=null;this.layoutRetirementStaged=false;
         for(const id of promotedCreations)this.layoutObservedCreations.delete(id);
         this.currentLayoutFence=null;this.currentLayoutTransition=false;
         if (transientChanged()) return retry();
-        const spaceSessionUpdate = { spaceSession: true, activeSpaces: this.active, spaceRestoreQueue: this.restoreQueue, restoredTabRanks: [...this.restoredRanks], spaceWindowKeys: [...this.windowKeys], spaceRestoreWindowKeys: [...this.restoreWindowKeys], spaceRecoveryCandidates: [...new Set([...this.recoveryCandidates, ...this.provisional])] };
+        const spaceSessionUpdate = { spaceSession: true, spaceLegacyCloseEpoch: this.legacyCloseEpoch, activeSpaces: this.active, spaceRestoreQueue: this.restoreQueue, restoredTabRanks: [...this.restoredRanks], spaceWindowKeys: [...this.windowKeys], spaceRestoreWindowKeys: [...this.restoreWindowKeys], spaceRecoveryCandidates: [...new Set([...this.recoveryCandidates, ...this.provisional])] };
         const favorites = this.favoriteStore;
         if (favorites?.ownershipPersistence?.checkpointSelection) {
             try {
@@ -878,16 +944,43 @@ export class SpaceStore {
             // Resolve the live ID and its current peers, never the old snapshot.
             // Retry only this read once; persistent failure retains creation
             // intent for a later native update without adopting stale evidence.
-            let nativeTabs;
-            try { nativeTabs = await this.queryTabs({}); }
-            catch { nativeTabs = await this.queryTabs({}); }
+            let restoreView;
+            try { restoreView = await this.readRestoreView(); }
+            catch { restoreView = await this.readRestoreView(); }
+            const nativeTabs = restoreView.tabs;
             const current = nativeTabs.find(item => item.id === id);
             if (!current) { this.pendingCreations.delete(id); return; }
             if (this.pendingCreations.has(id)) this.track(current, {
-                nativeTabs: nativeTabs.filter(item => item.windowId === current.windowId), created: true });
-            else this.track(current);
+                nativeTabs: nativeTabs.filter(item => item.windowId === current.windowId), created: true, restoreView });
+            else this.track(current, { restoreView });
+        };
+        // A committed or pending URL can change before its queued handler
+        // updates liveTabs. Retain the latest native observation of a possible
+        // alias for close vetoes only; never use it as positive identity.
+        const pendingCloseViews = new Map();
+        const urlsOf = tab => [tab?.url,tab?.pendingUrl].filter(Boolean);
+        const observeCloseView = (id, tab) => {
+            if (!tab || tab.id !== id) return;
+            if (tab.incognito || tab.pinned || (this.initialized && !this.restoreQueue?.length)) { pendingCloseViews.delete(id); return; }
+            const old = pendingCloseViews.get(id);
+            const previouslyObserved = old?.tab.windowId === tab.windowId ? old.urls : [];
+            const cached = this.liveTabs?.get(id);
+            const seen = [...previouslyObserved, ...urlsOf(tab), ...(cached?.windowId === tab.windowId ? urlsOf(cached) : [])];
+            // Keep only URLs still in the unresolved queue. Before storage has
+            // loaded, keep just this event's URLs until initial reconciliation.
+            const urls = new Set(this.restoreQueue ? seen.filter(url => this.restoreQueue.some(row => row.url === url)) : urlsOf(tab));
+            if (urls.size) pendingCloseViews.set(id,{tab,urls});
+            else pendingCloseViews.delete(id);
+        };
+        const guardAtEvent = guard => {
+            if (this.initialized && !this.restoreQueue?.length) return;
+            (this.uncommittedLegacyCloseGuards ||= new Set()).add(guard);
+            if (this.restoreQueue) guard();
         };
         chrome.tabs.onCreated.addListener(tab => {
+            this.pendingCreations.add(tab.id);
+            observeCloseView(tab.id,tab);
+            this.invalidateRestoreView();
             invalidateDurableCloseEvidence(this,tab.id);
             // Event-time quarantine must precede any older queued persistence.
             this.observeTab(tab);
@@ -895,16 +988,25 @@ export class SpaceStore {
                 &&this.durableLayout?.cohorts.some(c=>!layoutRetired(this.durableLayout,c)&&c.binding?.windowId===tab.windowId&&!this.layoutPending?.has(c.id)))
                 (this.layoutObservedCreations ||= new Map()).set(tab.id,{windowId:tab.windowId,
                     worker:this.currentLayoutWorker ||= crypto.randomUUID(),token:crypto.randomUUID()});
-            this.pendingCreations.add(tab.id);
             this.explicitToday?.delete(tab.id);
-            handle(() => trackCurrent(tab.id));
+            handle(async () => {
+                await trackCurrent(tab.id);
+                const last = pendingCloseViews.get(tab.id);
+                if (last && !this.restoreQueue?.some(row => last.urls.has(row.url))) pendingCloseViews.delete(tab.id);
+            });
         });
         chrome.tabs.onUpdated.addListener((id, change, tab) => {
+            observeCloseView(id,tab);
+            if (change.url !== undefined || change.pinned !== undefined || change.pendingUrl !== undefined
+                || change.status !== undefined) this.invalidateRestoreView();
             invalidateDurableCloseEvidence(this,id);
             this.observeTab(tab);
-            if (change.url || change.pinned !== undefined) handle(() => trackCurrent(id));
+            const settling = this.restoreQueue?.length && (change.status === 'complete' || change.pendingUrl !== undefined)
+                && (!this.initialized || this.recoveryCandidates?.has(id) || this.provisional?.has(id));
+            if (change.url || change.pinned !== undefined || settling) handle(() => trackCurrent(id));
         });
         chrome.tabs.onRemoved.addListener((id, info) => {
+            this.invalidateRestoreView();
             invalidateDurableCloseEvidence(this,id);
             observeDurableIndividualClose(this,id,info);
             this.layoutObservedCreations?.delete(id);
@@ -913,11 +1015,34 @@ export class SpaceStore {
             // Capture only positive identity evidence here; the queued handler
             // rechecks authoritative exclusion after initialization.
             const wasTransient = this.transientWindows?.isKnownExcluded?.({ id, windowId: info?.windowId }) || false;
+            const observed = pendingCloseViews.get(id);
+            const previous = observed?.tab || this.liveTabs?.get(id);
+            pendingCloseViews.delete(id);
+            const knownKey = this.restoreWindowKeys?.get(info?.windowId);
+            // Even before a window gains its first anchor, closing an unresolved
+            // duplicate means a later refill cannot attest the previous ordinal.
+            const duplicateClose = info?.isWindowClosing === false && !wasTransient
+                && previous && previous.windowId === info.windowId && (observed?.urls.size || previous.url || previous.pendingUrl) && !previous.pinned && !previous.incognito
+                && (observed || this.recoveryCandidates?.has(id) || this.provisional?.has(id) || this.pendingCreations.has(id)
+                    || this.restoreQueue?.length && hasRestoreUrl(this.restoreQueue,previous));
+            const holdUnresolvedDuplicate = () => {
+                if (!duplicateClose || !this.restoreQueue || !this.isRestoreWindowMember(previous)) return;
+                // Either observed URL may rule out a match; neither can grant one.
+                for (const url of new Set([...urlsOf(previous), ...(observed?.urls || [])])) {
+                    if (knownKey) this.restoreQueue = holdLegacyDuplicateAfterClose(this.restoreQueue, this.savedWindows, knownKey, url);
+                    else this.restoreQueue = holdUnboundLegacyDuplicateAfterClose(this.restoreQueue, this.savedWindows,
+                        info.windowId, this.legacyCloseEpoch, url, this.restoreWindowKeys);
+                }
+            };
+            // Quarantine before an older queued operation can read the now
+            // compacted strip. The normal serialized checkpoint persists it.
+            if (duplicateClose) guardAtEvent(holdUnresolvedDuplicate);
             this.transientWindows?.observeRemoved?.(id);
             // Cleanup must not depend on initialization succeeding: the creation
             // operation may still be blocked before it consumes this exact ID.
             this.pendingCreations.delete(id);
             return handle(() => {
+                holdUnresolvedDuplicate();
                 const record = this.snapshotByTab.get(id);
                 if (!this.privateTabIds?.has(id) && !this.privateWindowIds?.has(info?.windowId) && !wasTransient && !this.isTransientTab(id) && !this.isTransientWindow(info?.windowId) && info?.isWindowClosing && record && !layoutContainsCurrent(this,record) && this.spaces.some(s => s.id === record.spaceId)) this.restoreQueue.push(record);
                 this.snapshotByTab.delete(id);
@@ -932,6 +1057,8 @@ export class SpaceStore {
             });
         });
         chrome.tabs.onReplaced.addListener((added, removed) => {
+            pendingCloseViews.delete(removed);
+            this.invalidateRestoreView();
             invalidateDurableCloseEvidence(this,added,removed);
             this.layoutObservedCreations?.delete(removed);this.layoutObservedCreations?.delete(added);
             this.explicitToday?.delete(removed);
@@ -978,8 +1105,11 @@ export class SpaceStore {
             clearTimeout(syncTimer);
             syncTimer = setTimeout(() => this.run(() => this.persist({ undoInvalidatedAtEvent: true })).catch(console.error), 200);
         };
-        chrome.tabs.onMoved.addListener(id => { invalidateDurableCloseEvidence(this,id); scheduleSync(); });
+        chrome.tabs.onMoved.addListener(id => { this.invalidateRestoreView(); invalidateDurableCloseEvidence(this,id); scheduleSync(); });
         chrome.tabs.onAttached?.addListener((tabId, info) => {
+            guardAtEvent(() => { this.restoreQueue = moveLegacyDuplicateCloseHolds(this.restoreQueue, this.legacyCloseEpoch,
+                tabId, {to:info?.newWindowId}); });
+            this.invalidateRestoreView();
             invalidateDurableCloseEvidence(this,tabId);
             this.layoutObservedCreations?.delete(tabId);
             this.observeTab({ id: tabId, windowId: info?.newWindowId });
@@ -990,6 +1120,12 @@ export class SpaceStore {
             });
         });
         chrome.tabs.onDetached?.addListener((tabId, info) => {
+            const from = info?.oldWindowId, view = pendingCloseViews.get(tabId), cached = this.liveTabs?.get(tabId);
+            const urls = new Set([...(view?.tab.windowId === from ? view.urls : []), ...(cached?.windowId === from ? urlsOf(cached) : [])]);
+            pendingCloseViews.delete(tabId);
+            guardAtEvent(() => { this.restoreQueue = moveLegacyDuplicateCloseHolds(this.restoreQueue, this.legacyCloseEpoch,
+                tabId, {from, urls:urls.size ? urls : null}); });
+            this.invalidateRestoreView();
             invalidateDurableCloseEvidence(this,tabId);
             this.layoutObservedCreations?.delete(tabId);
             this.transientWindows?.observeDetached?.(tabId, info?.oldWindowId);

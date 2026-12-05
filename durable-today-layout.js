@@ -315,11 +315,25 @@ export function layoutEvidence(cohorts,live,retirements=[]) {
         while(queue.length){const id=queue.pop();if(seen.has(id))continue;seen.add(id);queue.push(...(byId.get(id)?.blockedBy||[]));}
         descendants.set(old.id,seen);return seen.has(current.id);
     };
+    // Without positive evidence from another live window, a short
+    // match might be nothing more than partial delivery of a longer history.
+    // If the longer history is fully present elsewhere, that window itself
+    // would also match the short signature, preserving the existing guard.
+    const couldBePartial=(short,long)=>{
+        if(!short.length||short.length>=long.length)return false;
+        let index=0;
+        for(const slot of long){
+            if(short[index].url===slot.url&&short[index].pinned===slot.pinned&&++index===short.length)return true;
+        }
+        return false;
+    };
     return cohorts.map(c=>{
         const matches=live.filter(w=>mappings.get(c.id).get(w));
-        return {cohort:c,matches,status:matches.length===1&&mappings.get(c.id).get(matches[0]).unique
-            &&cohorts.filter(other=>mappings.get(other.id).get(matches[0])&&!precedes(other,c)&&!precedes(c,other)).length===1?'ready'
-            :matches.length?'ambiguous':live.some(w=>partial(w,c))?'incomplete':'changed'};
+        const unrelated=other=>!retired(other)&&!precedes(other,c)&&!precedes(c,other);
+        const ready=matches.length===1&&mappings.get(c.id).get(matches[0]).unique
+            &&cohorts.filter(other=>mappings.get(other.id).get(matches[0])&&unrelated(other)).length===1
+            &&!cohorts.some(other=>unrelated(other)&&couldBePartial(c.signature,other.signature));
+        return {cohort:c,matches,status:ready?'ready':matches.length?'ambiguous':live.some(w=>partial(w,c))?'incomplete':'changed'};
     });
 }
 // Pure predicates shared by restoration and the read-only diagnostic. No API reads or writes.
