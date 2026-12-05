@@ -91,7 +91,14 @@ test('legacy cleanup restores exact original key presence and preserves every un
     const prior = globalThis.chrome, f = syncFixture(); globalThis.chrome = f.api;
     try { await restoreThemeLegacySync({ evaluate: (fn, args) => fn(args) }, f.original, f.receipt);
         assert.deepEqual(f.current, f.original); assert.deepEqual(f.calls[0], ['set', { syncTabGroups: false }]);
-        assert.equal(f.calls[1][1].length, 11); assert(!f.calls[1][1].includes('untouched'));
+        // Name the exact keys: neither an unrelated key nor the archive interval
+        // may be sent to remove, even when they were absent before the fixture.
+        assert.equal(f.calls.length, 2);
+        assert.deepEqual(f.calls[1], ['remove', [
+            'defaultSpaceName', 'startupLauncherEnabled', 'startupPromptEnabled', 'autoArchiveEnabled',
+            'ordinaryFavoriteTabs', 'invertTabOrder', 'todayNewTabsAtTop', 'showAllOpenTabsInCollapsedFolders',
+            'colorOverrides', 'debugLoggingEnabled'
+        ]]);
     } finally { globalThis.chrome = prior; }
 });
 test('legacy cleanup refuses an unowned concurrent change without overwriting or removing anything', async () => {
