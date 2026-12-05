@@ -18,13 +18,24 @@ describe('Archive original-Space labels in the packaged sidebar', () => {
         const launch = await launchBrowserWithExtension();
         browser = launch.browser;
         const page = await createSpace(browser, launch.extensionId, 'Archive Work');
+        // createSpace returns when its data is saved; the async sidebar switch can
+        // still be in flight. Wait for the visible form to close before focusing
+        // this extension tab, then require DOM and durable active Space to agree.
+        await page.waitForFunction(() => !document.querySelector('#addSpaceInputContainer')?.classList.contains('visible'));
         await page.bringToFront();
+        await page.waitForFunction(async () => {
+            const shell = document.querySelector('.space.active');
+            const { activeSpaces = {} } = await chrome.storage.session.get('activeSpaces');
+            const { id: windowId } = await chrome.windows.getCurrent();
+            return shell && shell.dataset.spaceId === activeSpaces[windowId]
+                && shell.querySelector('.sidebar-button')?.getBoundingClientRect().width > 0;
+        }, { polling: 100 });
         const fixture = await page.evaluate(async url => {
             const { spaces } = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' });
             const { activeSpaces } = await chrome.storage.session.get('activeSpaces');
             const { id: windowId } = await chrome.windows.getCurrent();
             const source = spaces.find(space => space.id === activeSpaces[windowId]);
-            const destination = spaces.find(space => space.id !== source.id);
+            const destination = spaces.find(space => space.id !== source?.id);
             if (!source || !destination) throw new Error('Expected two distinct Spaces');
             // Preserve the realistic legacy-identical entries; new writes deduplicate URLs.
             const entries = [source, destination].map((space, index) => ({
@@ -36,7 +47,9 @@ describe('Archive original-Space labels in the packaged sidebar', () => {
         }, url);
         const shell = `.space[data-space-id="${fixture.sourceId}"]`;
         await page.waitForSelector(`${shell} .sidebar-button`, { visible: true });
-        await page.click(`${shell} .sidebar-button`);
+        await page.focus(`${shell} .sidebar-button`);
+        expect(await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))).toBe('View archived tabs');
+        await page.keyboard.press('Enter');
         const list = `${shell} .archived-tabs-list`;
         const chosen = `${list} [data-archive-entry-id="archive-chosen"] button`;
         await page.waitForSelector(chosen, { visible: true });
