@@ -5,7 +5,7 @@ import { createSplitPinRecoveryUI } from './split-pin-recovery-ui.js';
 import { createGeneralUndoUI } from './general-undo-ui.js';
 import { isSplitPinUrl } from './split-pin-identity.js';
 import { createSidebarActivationSelection } from './sidebar-activation-selection.js';
-import { createSelectedTabClose, installSelectionCloseKeys } from './selected-tab-close-ui.js';
+import { createSelectedTabClose, installSelectionCloseKeys, createSelectionCloseKeyAction } from './selected-tab-close-ui.js';
 import { CommittedSavedSections, observeSavedSectionChanges, savedSectionSignature } from './sidebar-saved-section.js';
 import { sharedTodayRequest, createRemoteTodayRow } from './shared-today-ui.js';
 import { createArchiveIntentConsumer, setArchivePopupOpen } from './archive-intent-ui.js';
@@ -148,12 +148,10 @@ const selectedTabClose = createSelectedTabClose({
     end: () => { pendingMutationCount--; refreshCoordinator.schedule(); },
     refresh: async () => { await pendingSpaceSaves; await adoptStoredSpaces(await spaceRequest('get')); await refreshActiveSpaceUI(); }
 });
-installSelectionCloseKeys(document, row => {
-    if (pendingActiveSpaceId || pendingMutationCount || document.querySelector('[role="dialog"]')) return null;
-    const selection = row.dataset.bookmarkId ? bookmarkSelection : todaySelection;
-    const snapshot = selection.freeze(row);
-    return selectedTabClose(snapshot, selection);
-});
+installSelectionCloseKeys(document, createSelectionCloseKeyAction({
+    bookmarkSelection, todaySelection, selectedTabClose, showStatus: showFavoritesStatus,
+    isBlocked: () => pendingActiveSpaceId || pendingMutationCount || document.querySelector('[role="dialog"]')
+}));
 const saveTodaySelection = createTodayFolderAction({ document, selection: todaySelection, showStatus: showFavoritesStatus,
     sendRequest: message => chrome.runtime.sendMessage(message),
     begin: () => { pendingMutationCount++; },

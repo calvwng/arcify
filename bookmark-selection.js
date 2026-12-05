@@ -63,7 +63,7 @@ export function createBookmarkSelection({ document, getContext, onGesture = () =
         status.dataset.count = String(selected.size); status.hidden = !selected.size;
         status.textContent = selected.size > MAX_BOOKMARK_SELECTION
             ? `${selected.size} bookmarks selected. Select at most ${MAX_BOOKMARK_SELECTION} for one action.`
-            : selected.size ? `${selected.size} bookmark${selected.size === 1 ? '' : 's'} selected. Right-click to move to another Space, or drag to Favorites. Escape clears selection.` : '';
+            : selected.size ? `${selected.size} bookmark${selected.size === 1 ? '' : 's'} selected. Right-click for actions; drag to Favorites. ${[...selected.values()].some(entry => Number.isSafeInteger(entry.tabId) && entry.tabId > 0) ? 'Delete on a selected row closes live tabs only. ' : ''}Esc clears.` : '';
     }
     function clear() {
         interaction++;
@@ -202,5 +202,7 @@ export function createBookmarkSelection({ document, getContext, onGesture = () =
         subtree: true, childList: true, attributes: true,
         attributeFilter: ['class', 'hidden', 'style', 'data-bookmark-id', 'data-tab-id', 'data-url', 'data-pinned-url', 'data-bookmark-title', 'data-space-id', 'data-saved-order-inverted', 'data-bookmark-tree-unavailable']
     });
-    return { register, clear, reconcile, freeze, validate, dragImage, clearDragImage, onActivation, captureActivation, captureInteraction };
+    return { register, clear, reconcile, freeze, validate, dragImage, clearDragImage, onActivation, captureActivation, captureInteraction,
+        hasSelection: () => { reconcile(); return selected.size > 0; },
+        isSelected: element => { reconcile(); return selected.get(element.dataset.bookmarkId)?.element === element; } };
 }
