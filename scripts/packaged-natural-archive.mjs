@@ -19,8 +19,8 @@ const output = path.join(root, 'test-results/archive-periodic-qa');
 const scratch = await mkdtemp(path.join(os.tmpdir(), 'arcify-observed-auto-archive-'));
 const extension = path.join(scratch, 'extension'), userDataDir = path.join(scratch, 'profile');
 const dist = path.join(root, 'dist');
-const arm = process.env.ARCIFY_ARCHIVE_ARM; assert(['passive','space-read'].includes(arm));
-const receipt = { schema: 'arcify-natural-archive-v1', arm, sourceCommit: process.env.ARCIFY_TEST_HEAD,
+const arm = process.env.ARCIFY_ARCHIVE_ARM; assert(['passive','space-read','no-page-alarm'].includes(arm));
+const receipt = { schema: 'arcify-natural-archive-localization-v2', arm, sourceCommit: process.env.ARCIFY_TEST_HEAD,
     status: 'running', checks: [], notes: [], alarmDeliveries: [] };
 const save = () => writeFile(path.join(output, 'receipt.json'), JSON.stringify(receipt, null, 2));
 const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -91,6 +91,13 @@ try {
     await extensions.close();
     const id = await browser.installExtension(extension);
     const manifest = JSON.parse(await readFile(path.join(extension, 'manifest.json'), 'utf8'));
+    // Browser-level target discovery only; never attach to/evaluate the extension worker.
+    receipt.backgroundTargets = [];
+    const workerUrl='chrome-extension://'+id+'/'+manifest.background.service_worker;
+    const noteTarget=(kind,t)=>{if(t.type()==='service_worker'&&t.url()===workerUrl)receipt.backgroundTargets.push({kind,at:Date.now()});};
+    for(const t of browser.targets())noteTarget('already-visible',t);
+    browser.on('targetcreated',t=>noteTarget('created',t));
+    browser.on('targetdestroyed',t=>noteTarget('destroyed',t));
     const browserSession = await browser.target().createCDPSession();
     try {
         const { extensions: registry } = await browserSession.send('Extensions.getExtensions');
@@ -102,19 +109,21 @@ try {
     const control=await browser.newPage(); await control.goto('chrome-extension://'+id+'/options.html');
     await control.waitForFunction(()=>!!document.querySelector('#defaultSpaceName option'));
     await control.bringToFront(); await control.waitForFunction(()=>document.hasFocus());
-    const created=await control.evaluate(async origin=>{
+    const created=await control.evaluate(async (origin,arm)=>{
         const controller=await chrome.tabs.getCurrent(), make=(name,pinned)=>chrome.tabs.create({url:origin+'/'+name,windowId:controller.windowId,active:false,pinned});
         const target=await make('ordinary',false), guard=await make('pinned-control',true);
         const exact={target:target.id,guard:guard.id,controller:controller.id,win:controller.windowId,origin};
-        const trace=globalThis.__arcifyPeriodicReceipt={alarms:[],activity:[],removed:[],warmReads:[]};
-        chrome.alarms.onAlarm.addListener(a=>{if(a.name==='autoArchiveTabsAlarm')trace.alarms.push({at:Date.now(),scheduled:a.scheduledTime,period:a.periodInMinutes});});
+        const trace=globalThis.__arcifyPeriodicReceipt={alarms:[],activity:[],controllerActivity:[],removed:[],warmReads:[]};
+        if(arm!=='no-page-alarm')chrome.alarms.onAlarm.addListener(a=>{if(a.name==='autoArchiveTabsAlarm')trace.alarms.push({at:Date.now(),scheduled:a.scheduledTime,period:a.periodInMinutes});});
         chrome.storage.onChanged.addListener((changes,area)=>{if(area==='session'&&Object.hasOwn(changes,'tabLastActivitySessionV1')){
            const ch=changes.tabLastActivitySessionV1,old=ch.oldValue?.[target.id]??null,next=ch.newValue?.[target.id]??null;
            if(old!==next)trace.activity.push({at:Date.now(),old,next});
+           const cOld=ch.oldValue?.[controller.id]??null,cNext=ch.newValue?.[controller.id]??null;
+           if(cOld!==cNext)trace.controllerActivity.push({at:Date.now(),old:cOld,next:cNext});
         }});
         chrome.tabs.onRemoved.addListener((id,info)=>{if(id===exact.target||id===exact.guard)trace.removed.push({at:Date.now(),id,win:info.windowId,windowClosing:info.isWindowClosing});});
         return exact;
-    },origin);
+    },origin,arm);
     receipt.created=created; receipt.stage='await ordinary Today ownership using passive local storage reads'; await save();
     const observe=()=>control.evaluate(async ids=>{
         const [local,session,tabs,sync,alarm]=await Promise.all([chrome.storage.local.get(['spaces','archivedTabs']),chrome.storage.session.get('tabLastActivitySessionV1'),
@@ -122,6 +131,8 @@ try {
         const minimal=tab=>tab?{id:tab.id,windowId:tab.windowId,url:tab.url,pending:tab.pendingUrl??null,native:tab.lastAccessed??null,active:tab.active,pinned:tab.pinned,status:tab.status}:null;
         return {at:Date.now(),target:minimal(tabs.find(t=>t.id===ids.target)),guard:minimal(tabs.find(t=>t.id===ids.guard)),active:tabs.filter(t=>t.active).map(t=>t.id),
           owners:(local.spaces||[]).filter(s=>(s.temporaryTabs||[]).includes(ids.target)).map(s=>s.id), targetArchived:(local.archivedTabs||[]).filter(a=>a.url===ids.origin+'/ordinary').map(({entryId,spaceId,url})=>({entryId,spaceId,url})),
+          controllerStamp:session.tabLastActivitySessionV1?.[ids.controller]??null,
+          tabInputs:tabs.map(t=>({id:t.id,kind:t.id===ids.target?'target':t.id===ids.guard?'pinned-control':t.id===ids.controller?'active-controller':'other',urlClass: t.url?.startsWith(ids.origin+'/')?'synthetic-http':t.url?.split(':')[0],active:t.active,pinned:t.pinned,settled:t.status,stamp:session.tabLastActivitySessionV1?.[t.id]??null})),
           guardArchived:(local.archivedTabs||[]).filter(a=>a.url===ids.origin+'/pinned-control').length, stamp:session.tabLastActivitySessionV1?.[ids.target]??null,
           enabled:sync.autoArchiveEnabled??false,interval:sync.autoArchiveIdleMinutes??null,alarm:alarm?{at:alarm.scheduledTime,period:alarm.periodInMinutes}:null,
           trace:structuredClone(globalThis.__arcifyPeriodicReceipt)};
@@ -135,16 +146,24 @@ try {
     await control.click('label.toggle-label[for="autoArchiveEnabled"]'); await control.locator('#autoArchiveIdleMinutes').fill('1');
     const on=await poll(observe,s=>s.enabled && s.interval===1 && s.alarm?.period===1,'regular one-minute schedule after Options is saved');
     assert(on.target && on.guard && on.stamp===null); assert(on.alarm.at>on.at); receipt.enabled=on; receipt.stage='watch native periodic alarms'; await save();
-    let lastSignature='', passed=false; const warmed=new Set(), end=Date.now()+245000;
+    let lastSignature='', passed=false, priorDue=on.alarm.at;
+    receipt.observedScheduleAdvances=[]; // Not proof of delivery to any execution context.
+    const warmed=new Set(), end=Date.now()+245000;
     while(Date.now()<end){
       const s=await observe();receipt.latest=s;
+      assert(s.alarm?.period===1,'Native repeating schedule disappeared');
+      if(s.alarm.at!==priorDue){
+        assert(s.alarm.at>priorDue,'Regular alarm unexpectedly moved earlier');
+        receipt.observedScheduleAdvances.push({observed:s.at,pastDue:priorDue,nextDue:s.alarm.at});
+        priorDue=s.alarm.at;
+      }
       assert(s.enabled&&s.interval===1,'Settings changed in the observation window');
       assert(s.guard && s.guard.pinned && s.guard.url===origin+'/pinned-control' && s.guardArchived===0,'Pinned negative control was affected');
       assert.deepEqual(s.active,[created.controller],'Options must remain foreground tab in synthetic window');
       assert(!s.trace.removed.some(e=>e.id===created.guard));
       assert(s.trace.alarms.every(a=>a.period===1),'Only naturally scheduled repeating alarms qualify');
       if(s.target)assert(!s.target.pinned&&!s.target.active&&s.target.url===origin+'/ordinary');
-      const sig=[s.trace.alarms.length,s.trace.removed.length,s.trace.activity.length,s.targetArchived.length,s.trace.warmReads.length].join('/');
+      const sig=[s.trace.alarms.length,s.trace.removed.length,s.trace.activity.length,s.trace.controllerActivity.length,receipt.backgroundTargets.length,receipt.observedScheduleAdvances.length,s.targetArchived.length,s.trace.warmReads.length].join('/');
       if(sig!==lastSignature){receipt.checks.push({kind:'observed-transition',...s});lastSignature=sig;await save();}
       // Exactly one normal read shortly before each forthcoming natural alarm in the comparison arm only.
       if(arm==='space-read'&&s.alarm?.at-s.at>250&&s.alarm.at-s.at<4000&&!warmed.has(s.alarm.at)){
@@ -155,14 +174,16 @@ try {
       if(s.targetArchived.length>1)throw Error('Multiple archive rows for one synthetic ordinary tab');
       if(!s.target&&s.targetArchived.length===1&&s.trace.removed.some(e=>e.id===created.target)){
          const first=s.trace.activity.find(e=>e.old===null&&Number.isFinite(e.next)), closed=s.trace.removed.filter(e=>e.id===created.target);
-         assert(first && s.trace.alarms.some(a=>Math.abs(a.at-first.next)<2000),'Initial idle clock must be observed at a natural sweep');
-         assert(s.trace.alarms.length>=2,'An unobserved tab must receive a full native idle interval first');
+         const observed=arm==='no-page-alarm'?receipt.observedScheduleAdvances.map(a=>a.pastDue):s.trace.alarms.map(a=>a.at);
+         assert(first && observed.some(at=>Math.abs(at-first.next)<2000),'Initial idle clock must coincide with the real schedule');
+         if(arm==='no-page-alarm')assert.equal(s.trace.alarms.length,0,'The observer must not subscribe to alarms in this arm');
+         assert(observed.length>=2,'An unobserved tab must receive a full native idle interval first');
          assert.equal(closed.length,1); assert.equal(closed[0].win,created.win);assert.equal(closed[0].windowClosing,false);
          assert(closed[0].at-Math.max(first.next,baseline.target.native??0)>60000,'Archive was premature');
          assert(s.targetArchived[0].entryId && s.targetArchived[0].spaceId===baseline.owners[0],'Archive entry has wrong ownership');
-         if(arm==='passive')assert.equal(s.trace.warmReads.length,0);
+         if(arm!=='space-read')assert.equal(s.trace.warmReads.length,0);
          else assert(s.trace.alarms.every(a=>s.trace.warmReads.some(w=>Math.abs(w.scheduled-a.scheduled)<1 && w.finish<=a.at && a.at-w.start<6000)),'Warm comparison missing preflight before an observed alarm');
-         receipt.outcome={initialStamp:first.next,closedAt:closed[0].at,elapsed:closed[0].at-first.next,alarmCount:s.trace.alarms.length,record:s.targetArchived[0],pinnedControlSurvived:true};passed=true;break;
+         receipt.outcome={initialStamp:first.next,closedAt:closed[0].at,elapsed:closed[0].at-first.next,pageAlarmEventCount:s.trace.alarms.length,scheduleAdvances:receipt.observedScheduleAdvances.length,record:s.targetArchived[0],pinnedControlSurvived:true};passed=true;break;
       }
       await wait(350);
     }
