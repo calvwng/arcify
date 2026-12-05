@@ -98,21 +98,8 @@ try {
         receipt.package = { id, version: manifest.version };
     } finally { await browserSession.detach(); }
     receipt.stage = 'open options controller'; await save();
-            // Passive diagnostics in the synthetic-only profile; attach to the installed
-    // worker so a refusal/exception can be distinguished from a delayed alarm.
-    const workerTarget = await browser.waitForTarget(target => target.type() === 'service_worker' &&
-        target.url() === 'chrome-extension://' + id + '/background.js', { timeout: 15_000 });
-    const workerSession = await workerTarget.createCDPSession();
-    receipt.workerMessages = [];
-    workerSession.on('Runtime.consoleAPICalled', event => {
-        if (!['error','warning','warn'].includes(event.type) || receipt.workerMessages.length >= 100) return;
-        receipt.workerMessages.push({ type: event.type, args: event.args.map(arg => String(arg.value ?? arg.description ?? '').slice(0, 500)) });
-    });
-    workerSession.on('Runtime.exceptionThrown', event => {
-        if (receipt.workerMessages.length < 100) receipt.workerMessages.push({ type: 'exception', text: String(event.exceptionDetails?.text ?? '').slice(0, 500), description: String(event.exceptionDetails?.exception?.description ?? '').slice(0, 500) });
-    });
-    await workerSession.send('Runtime.enable');
-    receipt.workerDiagnostics = 'Passive console observer attached; not a worker-lifetime test';
+    // Repeat with the same preflight and assertions but no attached worker observer.
+    receipt.workerDiagnostics = 'No worker CDP observer attached; compare with observed acceptance run';
     await save();
     const control = await browser.newPage();
     receipt.stage = 'navigate options'; await save();
