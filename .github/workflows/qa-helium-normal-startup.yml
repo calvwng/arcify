@@ -24,6 +24,16 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+          fetch-depth: 0
+      - name: Verify QA-only delta from frozen product
+        shell: pwsh
+        run: |
+          $base = '08c960a0b007d297800ec5a9fcb125b273431741'
+          git merge-base --is-ancestor $base HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected product ancestor' }
+          $actual = @(git diff --name-only $base HEAD | Sort-Object)
+          $expected = @('.github/workflows/qa-helium-normal-startup.yml','scripts/qa-helium-normal-startup.mjs','scripts/qa-native-helium-ui.ps1') | Sort-Object
+          if (@(Compare-Object $actual $expected).Count -ne 0) { throw 'Unexpected product or QA changes' }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24.22.3'

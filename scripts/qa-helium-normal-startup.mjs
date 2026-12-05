@@ -20,7 +20,7 @@ assert.equal(digest,'f0f5b4f249251ff5661c6ba1f527b7fcc119da5ff0c81132315727515e5
 const manifest=JSON.parse(await readFile(path.join(extension,'manifest.json'),'utf8'));
 const profile=await mkdtemp(path.join(os.tmpdir(),'arcify-normal-install-'));
 const out=path.resolve('test-results/helium-normal-startup');await mkdir(out,{recursive:true});
-const receipt={product:'08c960a0b007d297800ec5a9fcb125b273431741',qaHead:process.env.ARCIFY_TEST_HEAD,scenario,digest,scope:'Fresh disposable Windows Helium. Normal Extension Manager Load unpacked through owned native folder chooser; ordinary Exit menu and relaunch, no reinstallation, real OS Enter if prompt ready.',status:'inconclusive',actions:[],stages:[]};
+const receipt={product:'08c960a0b007d297800ec5a9fcb125b273431741',qaHead:process.env.ARCIFY_TEST_HEAD,scenario,digest,scope:'Fresh disposable automated Windows Helium (not a stock manual launch). Normal Extension Manager Load unpacked through owned native folder chooser; ordinary Exit menu and relaunch, no reinstallation, real OS Enter if prompt ready.',status:'inconclusive',actions:[],stages:[]};
 const save=()=>writeFile(path.join(out,'receipt.json'),JSON.stringify(receipt,null,2));
 const stage=async value=>{receipt.stage=value;receipt.stages.push(value);console.log('ARCIFY_NATIVE_STARTUP_STAGE '+value);await save()};
 const server=createServer((q,s)=>{if(!['/a1','/a2','/b1','/b2'].includes(q.url)){s.writeHead(404).end();return}
@@ -91,7 +91,10 @@ async function extensionCard(page,expectedId){
   const entries=await registry(page),matched=entries.filter(e=>e.name===manifest.name&&e.version===manifest.version);
   if(matched.length!==1)return null;
   const e=matched[0];if(expectedId)assert.equal(e.id,expectedId);
-  if(!/^[a-p]{32}$/.test(e.id)||e.state!=='ENABLED')return null;return e;
+  if(!/^[a-p]{32}$/.test(e.id)||e.state!=='ENABLED')return null;
+  if(e.location!==undefined)assert.equal(e.location,'UNPACKED','Only normal unpacked registration is expected');
+  if(typeof e.path==='string'&&e.path)assert.equal(path.normalize(e.path).toLowerCase(),path.normalize(extension).toLowerCase(),'Installed UI path must match selected scratch dist');
+  return e;
  },'one enabled exact Arcify card in real Extensions UI',20000);
 }
 async function worker(){
@@ -110,8 +113,11 @@ const rows=s=>s.windows.flatMap(w=>w.tabs.filter(t=>/^\/[ab][12]$/.test(t.route)
 function verifyRestored(s){
  const f=rows(s);assert.deepEqual(f.map(t=>t.route).sort(),['/a1','/a2','/b1','/b2']);
  assert(f.every(t=>t.type==='normal'&&!t.incognito&&!t.pinned));assert.equal(new Set(f.map(t=>t.windowId)).size,2);
+ const normal=s.windows.filter(w=>w.type==='normal');
+ assert.equal(normal.length,2);assert(normal.every(w=>!w.incognito&&w.tabs.length===2&&w.tabs.every(t=>/^\/[ab][12]$/.test(t.route))));
  for(const prefix of ['a','b'])assert.equal(new Set(f.filter(t=>t.route.startsWith('/'+prefix)).map(t=>t.windowId)).size,1);
 }
+const fixtureSignature=s=>s.windows.filter(w=>w.type==='normal').map(w=>w.tabs.slice().sort((a,b)=>a.index-b.index).map(t=>[t.route,t.index,t.active])).sort((a,b)=>a[0][0].localeCompare(b[0][0]));
 async function waitExit(process){
  if(process.exitCode===null)await timeout(new Promise(resolve=>process.once('exit',resolve)),15000,'normal menu Exit');
  assert.equal(process.exitCode,0);assert.equal(process.signalCode,null);browser=null;
@@ -119,9 +125,9 @@ async function waitExit(process){
 try{
  await stage('warm fresh browser without extension load flags');receipt.warm=await launch();await save();
  await stage('select actual Continue where you left off setting');
- const startup=await startupSetting();await startup.close();
+ const manager=await startupSetting();
  await stage('genuine Extensions UI Developer mode');
- const manager=await newPage('chrome://extensions/');
+ await manager.goto('chrome://extensions/',{waitUntil:'domcontentloaded',timeout:15000});await manager.bringToFront();
  await enableDeveloperModeViaUi({read:()=>manager.evaluate(readDeveloperModeDomState),record:async observation=>{receipt.developerMode=observation;await save();},click:async()=>{
    assert(developerModeStateReady(await manager.evaluate(readDeveloperModeDomState)));
    await manager.click('extensions-manager >>> extensions-toolbar >>> #devMode');
@@ -132,8 +138,11 @@ try{
  await stage('genuine Load unpacked button and native owned folder chooser');
  const load=await manager.waitForSelector('extensions-manager >>> extensions-toolbar >>> #loadUnpacked',{visible:true,timeout:10000});
  const loadLabel=await load.evaluate(e=>({label:e.innerText.trim(),disabled:e.disabled}));assert.equal(loadLabel.label,'Load unpacked');assert(!loadLabel.disabled);
- await load.click();await load.dispose();
- await nativeAction('Picker');
+ // One real click. The renderer may withhold its acknowledgement while a
+ // native modal is open; concurrently verify/operate only the owned chooser.
+ const clickOutcome=load.click().then(()=>({acknowledged:true}),error=>({acknowledged:false,error:String(error.message).slice(0,200)}));
+ try{await nativeAction('Picker');receipt.loadClick=await timeout(clickOutcome,10000,'Load unpacked click acknowledgement');assert(receipt.loadClick.acknowledged,receipt.loadClick.error)}
+ finally{await load.dispose()}
  await stage('verify warm exact enabled extension card');
  receipt.installed=await extensionCard(manager);extensionId=receipt.installed.id;await save();
  const control=await newPage('chrome-extension://'+extensionId+'/options.html');
@@ -174,7 +183,7 @@ try{
    const m=await newPage('chrome://extensions/');
    receipt.coldCard=await extensionCard(m,extensionId).catch(e=>({error:e.message}));await save();throw e;
  }
- verifyRestored(receipt.after);assert.equal(receipt.after.runtime.id,extensionId);assert.equal(receipt.after.runtime.version,manifest.version);
+ verifyRestored(receipt.after);assert.deepEqual(fixtureSignature(receipt.after),fixtureSignature(receipt.before),'Restore must preserve ordinary tab order and selected tab in both windows');assert.equal(receipt.after.runtime.id,extensionId);assert.equal(receipt.after.runtime.version,manifest.version);
  assert.equal(receipt.after.enabled,scenario==='enabled');
  const popups=receipt.after.windows.flatMap(w=>w.tabs.filter(t=>t.route==='prompt').map(t=>({window:w,tab:t})));
  if(scenario==='enabled'){
@@ -184,8 +193,12 @@ try{
    assert(intended&&intended.active&&intended.route===receipt.after.claim.targetRoute);
    await stage('verify actual focused prompt and native panel observer');
    const promptTarget=await browser.waitForTarget(t=>t.type()==='page'&&t.url().startsWith('chrome-extension://'+extensionId+'/startup-prompt.html?'),{timeout:5000});
-   const prompt=await promptTarget.page();assert(prompt);
-   receipt.promptFocus=await prompt.evaluate(()=>({focus:document.hasFocus(),visible:document.visibilityState,button:document.activeElement?.id,enabled:document.getElementById('openSidebar')?.disabled===false,status:document.getElementById('promptStatus')?.textContent}));
+   const promptSession=await promptTarget.createCDPSession();
+   try{
+     const r=await promptSession.send('Runtime.evaluate',{expression:'({focus:document.hasFocus(),visible:document.visibilityState,button:document.activeElement?.id,enabled:document.getElementById("openSidebar")?.disabled===false,status:document.getElementById("promptStatus")?.textContent,userActivation:navigator.userActivation.isActive})',returnByValue:true,userGesture:false});
+     assert(!r.exceptionDetails);receipt.promptFocus=r.result.value;
+   }finally{await promptSession.detach()}
+   assert.equal(receipt.promptFocus.userActivation,false,'No synthetic or pre-existing user activation before native Enter');
    assert.equal(receipt.promptFocus.focus,true);assert.equal(receipt.promptFocus.visible,'visible');assert.equal(receipt.promptFocus.button,'openSidebar');assert(receipt.promptFocus.enabled);
    // Passive observer, attached only after measuring startup. It sends no
    // product message, focus change, panel call, or manufactured event.
@@ -202,7 +215,7 @@ try{
    try{receipt.panelDocument=await until(async()=>{const r=await panelSession.send('Runtime.evaluate',{expression:'(async()=>({url:location.href,tab:await chrome.tabs.getCurrent()||null,windowId:(await chrome.windows.getCurrent()).id,rows:document.querySelectorAll("#spaceSwitcher button[data-space-id]").length}))()',awaitPromise:true,returnByValue:true,userGesture:false});assert(!r.exceptionDetails);const v=r.result.value;return v.rows>0?v:null;},'native sidebar document rendered',8000)}
    finally{await panelSession.detach()}
    assert.equal(receipt.panelDocument.url,sidebarUrl);assert.equal(receipt.panelDocument.tab,null);assert.equal(receipt.panelDocument.windowId,intended.windowId);
-   receipt.final=await state();verifyRestored(receipt.final);
+   receipt.final=await state();verifyRestored(receipt.final);assert.deepEqual(fixtureSignature(receipt.final),fixtureSignature(receipt.before));
    assert(!receipt.final.windows.some(w=>w.tabs.some(t=>t.route==='prompt')));
  }else{assert.equal(receipt.after.diagnostic.reason,'disabled');assert.equal(popups.length,0)}
  await stage('verify same enabled registry ID after measurement without reinstalling');
@@ -211,8 +224,8 @@ try{
  console.log('ARCIFY_NATIVE_STARTUP_RECEIPT '+JSON.stringify(receipt));
 }catch(e){receipt.status='inconclusive';receipt.error=String(e.message).slice(0,600);console.error(receipt.error);process.exitCode=1;}
 finally{
- try{if(browser){const p=browser.process();await browser.close();if(p.exitCode===null)await timeout(new Promise(r=>p.once('exit',r)),10000,'cleanup exit')}}catch(e){receipt.cleanupError=String(e.message).slice(0,400);process.exitCode=1;}
+ try{if(browser){const p=browser.process();await browser.close();if(p.exitCode===null)await timeout(new Promise(r=>p.once('exit',r)),10000,'cleanup exit')}}catch(e){receipt.cleanupError=String(e.message).slice(0,400);receipt.status='inconclusive-cleanup';process.exitCode=1;}
  server.closeAllConnections?.();server.close();
- try{await rm(profile,{recursive:true,force:true,maxRetries:5,retryDelay:250});receipt.disposed=true}catch(e){receipt.cleanupError=String(e.message).slice(0,400);process.exitCode=1}
+ try{await rm(profile,{recursive:true,force:true,maxRetries:5,retryDelay:250});receipt.disposed=true}catch(e){receipt.cleanupError=String(e.message).slice(0,400);receipt.status='inconclusive-cleanup';process.exitCode=1}
  await save();console.log('ARCIFY_NATIVE_STARTUP_FINAL '+JSON.stringify(receipt));
 }

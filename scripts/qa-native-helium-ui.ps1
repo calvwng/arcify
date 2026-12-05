@@ -123,8 +123,14 @@ try {
     if(!$fg -or !$fg.visible -or $fg.pid -ne $BrowserPid -or $fg.title -notmatch '^Open Arcify(?:\s+-\s+Helium)?$' -or $fg.class -notmatch 'Chrome_WidgetWin'){throw 'Foreground not exact owned Open Arcify popup'}
     $focused=[System.Windows.Automation.AutomationElement]::FocusedElement
     $out.focused=View $focused
-    if(!$focused -or $focused.Current.Name -ne 'Open Arcify sidebar' -or !$focused.Current.IsEnabled -or $focused.Current.ProcessId -ne $BrowserPid){throw 'Exact Open Arcify sidebar button is not native accessible focus target'}
-    $now=Foreground;if($now.handle -ne $fg.handle -or $now.pid -ne $BrowserPid){throw 'Prompt lost foreground'}
+    function IsFocusedPromptButton($Element) {
+      return $Element -and $Element.Current.Name -eq 'Open Arcify sidebar' -and $Element.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $Element.Current.IsEnabled -and !$Element.Current.IsOffscreen -and $Element.Current.HasKeyboardFocus -and $Element.Current.ProcessId -eq $BrowserPid
+    }
+    if(!(IsFocusedPromptButton $focused)){throw 'Exact visible enabled Open Arcify sidebar button is not native accessible keyboard focus target'}
+    $fresh=[System.Windows.Automation.AutomationElement]::FocusedElement
+    if(!(IsFocusedPromptButton $fresh)){throw 'Prompt button lost exact keyboard focus'}
+    $now=Foreground
+    if(!$now -or $now.handle -ne $fg.handle -or $now.pid -ne $BrowserPid -or $now.title -ne $fg.title -or $now.class -ne $fg.class -or !$now.visible){throw 'Prompt lost foreground'}
     [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
     $out.status='invoked';$out.action='native OS Enter on focused startup button'
   }
