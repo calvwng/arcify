@@ -72,13 +72,21 @@ try{
  existing:(await chrome.bookmarks.search({title:'Sample Migration Space'})).length}));assert.equal(before.roots.length,1);assert.equal(before.existing,0);
  await sidebar.evaluate(()=>chrome.storage.sync.set({invertTabOrder:false}));
  const manager=await browser.newPage();await manager.goto('chrome://bookmarks/');await manager.bringToFront();
- const menu=await manager.waitForSelector('bookmarks-app >>> bookmarks-toolbar >>> #menuButton',{visible:true});await menu.click();
+ const menu=await manager.waitForSelector('bookmarks-app >>> bookmarks-toolbar >>> #menuButton',{visible:true});const owner=tool('xdotool','getwindowfocus');assert.equal(tool('xdotool','getwindowname',owner),'Bookmarks - Google Chrome');assert.equal(Number(tool('xdotool','getwindowpid',owner)),browser.process().pid);await menu.click();
  const option=await poll(async()=>{for(const h of await manager.$$('bookmarks-app >>> bookmarks-command-manager >>> button.dropdown-item'))if(await h.evaluate(el=>el.getClientRects().length>0&&!el.disabled&&/^Import bookmarks/i.test(el.textContent.trim())))return h;return null});
  await manager.screenshot({path:join(out,'01-import-menu.png')});await option.click();await mark('Clicked visible Import bookmarks command');
  const focused=()=>{const id=tool('xdotool','getwindowfocus');let title=tool('xdotool','getwindowname',id);let properties=tool('xprop','-id',id,'WM_TRANSIENT_FOR','WM_CLASS','_NET_WM_PID','_NET_WM_WINDOW_TYPE');return {id,title,properties}};
  let last;let chooser;
- try{chooser=await poll(async()=>{try { last=focused(); } catch(error) {last={probeError:String(error)};return null;} return /open|import bookmark|choose.*file/i.test(last.title)&&/WM_TRANSIENT_FOR.*window id # 0x[1-9a-f]/i.test(last.properties)&&/google-chrome/i.test(last.properties)&&new RegExp('_NET_WM_PID\\(CARDINAL\\) = '+browser.process().pid+'(?:\\n|$)').test(last.properties)?last:null;},12)}catch(err){await mark('No verified focused Chrome picker',{last,tree:tool('xwininfo','-root','-tree').slice(0,3500)});throw err;}
- const sameChooser=()=>{const fresh=focused();assert.equal(fresh.id,chooser.id);assert.equal(fresh.title,chooser.title);assert.equal(fresh.properties,chooser.properties)};
+ const isOwnedPicker=rec=>{
+   const parent=rec.properties.match(/WM_TRANSIENT_FOR\(WINDOW\): window id # (0x[0-9a-f]+)/i)?.[1];
+   const p=rec.properties.match(/_NET_WM_PID\(CARDINAL\) = ([0-9]+)/)?.[1];
+   if(rec.title!=='Open File' || !parent || Number(parent)!==Number(owner) || !p || !rec.properties.includes('WM_CLASS(STRING) = "chrome", "Chrome"') || !rec.properties.includes('_NET_WM_WINDOW_TYPE_DIALOG')) return false;
+   if(tool('xdotool','getwindowname',owner)!=='Bookmarks - Google Chrome' || Number(tool('xdotool','getwindowpid',owner))!==browser.process().pid) return false;
+   let current=Number(p);for(let n=0;n<8 && current>1;n++){if(current===browser.process().pid)return true;current=Number(tool('ps','-o','ppid=','-p',String(current)));}
+   return false;
+ };
+ try{chooser=await poll(async()=>{try{last=focused();return isOwnedPicker(last)?last:null;}catch(error){last={probeError:String(error)};return null;}},12)}catch(err){await mark('No verified focused Chrome picker',{last,owner,chromePid:browser.process().pid,tree:tool('xwininfo','-root','-tree').slice(0,3500)});throw err;}
+ const sameChooser=()=>{const fresh=focused();assert(isOwnedPicker(fresh));assert.equal(fresh.id,chooser.id);assert.equal(fresh.title,chooser.title);assert.equal(fresh.properties,chooser.properties)};
  sameChooser();tool('xdotool','key','ctrl+l');await new Promise(r=>setTimeout(r,250));sameChooser();
  tool('xdotool','type','--clearmodifiers','--delay','8',file);sameChooser();tool('xdotool','key','Return');
  await mark('Selected only generated HTML through verified native dialog',{title:chooser.title});
