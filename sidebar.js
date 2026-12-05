@@ -28,7 +28,7 @@ import { createTodayFolderAction } from './today-folder-ui.js';
 import { createTodaySpaceMoveAction } from './today-space-move-ui.js';
 import { createSavedSpaceMoveAction, captureSavedSelectionMove, captureSavedFolderMove, openSavedFolderContextMenu } from './saved-space-move-ui.js';
 import { createTodaySplitUI } from './today-split-ui.js';
-import { assertNotNativeSplit } from './native-split-safety.js';
+import { assertNotNativeSplit, hasNativeSplit } from './native-split-safety.js';
 import { createSavedFavoritesUI } from './saved-favorites-ui.js';
 import { resolveFavoritesDrop } from './favorites-drop-target.js';
 import { createFavoritesDropFeedback } from './favorites-drop-feedback.js';
@@ -259,7 +259,7 @@ const tabMenuActions = createTabMenuActions({ document,
     refresh: async () => { await pendingSpaceSaves; await adoptStoredSpaces(await spaceRequest('get')); await refreshActiveSpaceUI(); }
 });
 
-function actionsForTabRow(tabElement, { selectionCount = 1, muted = false, validate = () => true } = {}) {
+function actionsForTabRow(tabElement, { selectionCount = 1, muted = false, native = null, validate = () => true } = {}) {
     const space = spaces.find(item => item.id === tabElement.closest('.space')?.dataset.spaceId);
     if (!space || !tabElement.isConnected) throw new Error('This row changed. Reopen its menu.');
     const target = { windowId: currentWindow.id, spaceId: space.id, bookmarkFolderId: space.bookmarkFolderId };
@@ -268,7 +268,13 @@ function actionsForTabRow(tabElement, { selectionCount = 1, muted = false, valid
         target.bookmarkId = tabElement.dataset.bookmarkId;
         target.parentId = tabElement.parentElement?.closest('.folder')?.dataset.bookmarkId || space.bookmarkFolderId;
     }
-    const actions = tabMenuActions(target, { selectionCount, muted, validate: () => tabElement.isConnected
+    const savedAddress = target.bookmarkId && target.tabId && !tabElement.classList.contains('split-pin') &&
+        native?.id === target.tabId && native.windowId === target.windowId && !native.pinned && !native.incognito &&
+        native.status === 'complete' && native.discarded !== true && native.pendingUrl === undefined && !hasNativeSplit(native) &&
+        native.url === tabElement.dataset.url ? {
+        currentUrl: tabElement.dataset.url, savedUrl: tabElement.dataset.pinnedUrl
+    } : null;
+    const actions = tabMenuActions(target, { selectionCount, muted, savedAddress, validate: () => tabElement.isConnected
         && (tabElement.dataset.tabId ? Number(tabElement.dataset.tabId) : undefined) === target.tabId
         && tabElement.closest('.space')?.dataset.spaceId === target.spaceId
         && (tabElement.dataset.bookmarkId || undefined) === target.bookmarkId && validate() });
@@ -3240,9 +3246,8 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, d
             }
             let actions;
             try {
-                let muted = false;
-                if (!isBookmarkOnly) muted = Boolean((await chrome.tabs.get(tab.id)).mutedInfo?.muted);
-                actions = actionsForTabRow(tabElement, { selectionCount: pinSnapshot?.entries.length || todaySnapshot?.entries.length || 1, muted, validate: () => (!todaySnapshot || todaySelection.validate(todaySnapshot)) && (!pinSnapshot || bookmarkSelection.validate(pinSnapshot)) });
+                const native = isBookmarkOnly ? null : await chrome.tabs.get(tab.id);
+                actions = actionsForTabRow(tabElement, { selectionCount: pinSnapshot?.entries.length || todaySnapshot?.entries.length || 1, muted: Boolean(native?.mutedInfo?.muted), native, validate: () => (!todaySnapshot || todaySelection.validate(todaySnapshot)) && (!pinSnapshot || bookmarkSelection.validate(pinSnapshot)) });
             } catch (error) { if (menuSession.active) showFavoritesStatus(error.message); return; }
             if (!menuSession.active || menuRequest !== tabContextMenuRequest || pendingActiveSpaceId) return;
             if (todaySnapshot && !todaySelection.validate(todaySnapshot)) {
