@@ -3,7 +3,7 @@ import { observeArchiveCreate } from './archive-create-settlement.js';
 import { getSpaceBookmarkFolder } from './space-bookmarks.js';
 import { isStartupLauncherTab, isStartupLauncherUrl } from './startup-launcher-tab.js';
 import { isPracticeUrl } from './tour-practice.js';
-import { assertNotNativeSplit } from './native-split-safety.js';
+import { assertNotNativeSplit, hasNativeSplit } from './native-split-safety.js';
 import { isSafeUrl } from './spotlight-bridge-protocol.js';
 import { Utils } from './utils.js';
 
@@ -410,7 +410,7 @@ export class ArchiveStore {
         } finally { settlement?.stop(); }
     }
     async archiveUnlocked(request, { automatic = false, protectedUrlKeys = new Set(), isStillIdle } = {}) {
-        const idleRevoked = new Error('The tab is no longer idle.');
+        const autoRevoked = new Error('Automatic archive eligibility changed.');
         const resolve = async () => {
             const { tabId, windowId, spaceId, bookmarkFolderId, url } = request;
             assertNotTransient(this.store, { windowId, tabId });
@@ -422,9 +422,11 @@ export class ArchiveStore {
             if (!tab || tab.id !== tabId || tab.windowId !== windowId || tab.url !== url
                 || tab.pendingUrl && tab.pendingUrl !== url || tab.incognito || tab.pinned
                 || this.store.isGlobalTab(tab) || isStartupLauncherTab(tab) || owners.length !== 1 || owners[0].space.id !== spaceId) stale();
+            // Only the alarm supplies this cancellation guard. Joining a native
+            // split after its queued check also revokes an unissued close: use
+            // the same exact pre-close rollback as a last-moment activation.
+            if (automatic && isStillIdle && (hasNativeSplit(tab) || tab.active || tab.audible || !isStillIdle(tab))) throw autoRevoked;
             assertNotNativeSplit(tab);
-            // Sync after the last native read; only the alarm supplies this guard.
-            if (automatic && isStillIdle && (tab.active || tab.audible || !isStillIdle(tab))) throw idleRevoked;
             if (automatic && (this.store.favoriteStore?.recovery?.protects(tab) || tab.active || tab.audible || owners[0].section === 'spaceBookmarks' || bindings[tabId]?.bookmarkId
                 || [tab.url, tab.pendingUrl].some(value => value && protectedUrlKeys.has(Utils.getPinnedUrlKey(value))))) stale();
             return tab;
@@ -439,7 +441,7 @@ export class ArchiveStore {
             if (!result) return { archived: false };
             await resolve();
         } catch (error) {
-            if (error !== idleRevoked) throw error;
+            if (error !== autoRevoked) throw error;
             if (inserted) {
                 // The native close has NOT been dispatched. Inside the sole
                 // archive writer's queue, reverse only our exact committed

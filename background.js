@@ -43,7 +43,7 @@ import { registerSavedMoveMessages } from './saved-move-store.js';
 import { registerTabMenuMessages } from './tab-menu-actions.js';
 import { registerMoveTabWindowMessages } from './move-tab-new-window.js';
 import { registerTodaySplitMessages } from './today-split-action.js';
-import { createNativeSplitWriteGuard } from './native-split-safety.js';
+import { createNativeSplitWriteGuard, hasNativeSplit } from './native-split-safety.js';
 import { createLittleArcWindowGeometry } from './little-arc-window-geometry.js';
 import {registerDimmingPreferences} from './little-arc-dimming-preferences.js';
 import { createTransientWindowStore } from './transient-window-store.js';
@@ -359,7 +359,9 @@ async function runAutoArchiveCheck() {
             const lastActivity = tabActivity[tab.id];
 
             if (!validActivity(lastActivity)) unseen.add(tab.id);
-            else if (isPastIdleInterval(tab, lastActivity, settings.autoArchiveIdleMinutes, now)) tabsToArchive.push(tab);
+            // A native split is browser-owned. Sending a known split to the
+            // writer rejects the entire sweep, starving unrelated Today tabs.
+            else if (!hasNativeSplit(tab) && isPastIdleInterval(tab, lastActivity, settings.autoArchiveIdleMinutes, now)) tabsToArchive.push(tab);
         }
         await seedUnseenActivity(unseen);
 
@@ -369,7 +371,7 @@ async function runAutoArchiveCheck() {
                 try { current = await chrome.tabs.get(tab.id); } catch { return; }
                 const spaceId = ownerOf(spaceStore.spaces, current.id)?.id;
                 const currentProtectedIds = new Set(spaceStore.spaces.flatMap(space => space.spaceBookmarks));
-                if (!spaceId || current.windowId !== tab.windowId || current.incognito || current.active || current.audible
+                if (!spaceId || current.windowId !== tab.windowId || current.incognito || current.active || current.audible || hasNativeSplit(current)
                     || isStartupLauncherTab(current) || spaceStore.isGlobalTab(current) || spaceStore.isTransientTab(current)
                     || isProtectedFavorite(current, currentProtectedIds, await Utils.getPinnedTabStates(), protectedUrlKeys, favoriteStore)) return;
                 const space = spaceStore.spaces.find(space => space.id === spaceId);

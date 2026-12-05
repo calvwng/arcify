@@ -6,7 +6,7 @@ import { isStartupLauncherTab } from '../../startup-launcher-tab.js';
 import { ArchiveStore } from '../../archive-store.js';
 import { ownerOf } from '../../space-store.js';
 import { projectLiveTabTitles } from '../../tab-title-projection.js';
-import { createNativeSplitWriteGuard } from '../../native-split-safety.js';
+import { createNativeSplitWriteGuard, hasNativeSplit } from '../../native-split-safety.js';
 import { enqueueBookmarkOperation } from '../../bookmark-writer.js';
 
 const source = readFileSync(new URL('../../background.js', import.meta.url), 'utf8').replace(/^import .*;\s*$/gm, '');
@@ -43,7 +43,7 @@ function fixture({ alarmIntegration = false } = {}) {
     }
     globalThis.chrome = chrome;
     let launcherRegistered = 0;
-    const context = { chrome, console, Date: class extends Date { static now() { return clock.now; } }, createNativeSplitWriteGuard, enqueueBookmarkOperation, registerRecoveryObservation() {}, selectedRecoveryDiagnosticsEnabled: true, registerSelectedRecoveryDiagnostics() {}, summarizeRecoveryObservation() {}, registerTourMessages() {}, registerBookmarkListeners() {}, registerSpotlightBridge() {},
+    const context = { chrome, console, Date: class extends Date { static now() { return clock.now; } }, createNativeSplitWriteGuard, hasNativeSplit, enqueueBookmarkOperation, registerRecoveryObservation() {}, selectedRecoveryDiagnosticsEnabled: true, registerSelectedRecoveryDiagnostics() {}, summarizeRecoveryObservation() {}, registerTourMessages() {}, registerBookmarkListeners() {}, registerSpotlightBridge() {},
         registerStartupLauncher() { launcherRegistered++; }, registerStartupPrompt() {},
         isStartupLauncherTab: tab => isStartupLauncherTab(tab, chrome), ownerOf, projectLiveTabTitles, isProtectedFavorite: () => false,
         createLittleArcWindowGeometry: () => ({}), createTransientWindowStore: () => ({ initialize: async () => {}, observe() {}, observeRemoved() {}, observeWindowRemoved() {},
@@ -178,6 +178,42 @@ test('private tabs are excluded from background search, recents, activity writes
     app.tabs[1].incognito = false;
     await app.context.updateTabLastActivity(2); assert.equal(writes.length, 1);
     assert(app.session.tabLastActivitySessionV1[2] > 1);
+});
+
+for (const boundary of ['before-sweep', 'queued', 'before-write', 'after-write']) {
+    test(`an ordinary idle tab still archives when earlier pages join a native split at ${boundary}`, async () => {
+        const app = fixture({ alarmIntegration: true });
+        const left = Object.assign(app.tabs[0], { url: 'https://split-left.test/', title: 'Left', splitViewId: -1 });
+        const right = { ...left, id: 3, url: 'https://split-right.test/', title: 'Right' };
+        app.tabs.splice(1, 0, right);
+        runInNewContext('spaceStore.spaces', app.context)[0].temporaryTabs = [1, 3, 2];
+        app.session.tabLastActivitySessionV1[3] = 1;
+        const errors = [];
+        app.context.Logger.error = (message, error) => errors.push(error?.code ?? message);
+        let joined = false;
+        const join = () => { if (!joined) { joined = true; left.splitViewId = right.splitViewId = 44; } };
+        if (boundary === 'before-sweep') join();
+        if (boundary === 'queued') app.hooks.beforeRun = join;
+        if (boundary === 'before-write') app.hooks.beforeGet = key => { if (key === 'archivedTabs') join(); };
+        if (boundary === 'after-write') app.hooks.afterSet = values => { if (values.archivedTabs) join(); };
+
+        await app.fire();
+        assert(joined); assert.deepEqual(errors, []);
+        assert.deepEqual(app.removed, [2], 'Neither browser-owned split pane may close');
+        assert.deepEqual(app.local.archivedTabs.map(row => [row.url, row.spaceId]), [['https://browsing.test/', 'home']]);
+        assert.equal(left.splitViewId, 44); assert.equal(right.splitViewId, 44);
+    });
+}
+
+test('manual and unguarded writers retain the original native-split refusal', async () => {
+    for (const options of [{}, { automatic: true }]) {
+        const app = fixture({ alarmIntegration: true });
+        const tab = app.tabs[1]; tab.splitViewId = 0;
+        const store = runInNewContext('spaceStore.archiveStore', app.context);
+        const request = { tabId: tab.id, windowId: tab.windowId, spaceId: 'home', bookmarkFolderId: 'home-folder', url: tab.url };
+        await assert.rejects(store.archiveUnlocked(request, options), { code: 'NATIVE_SPLIT_ACTIVE' });
+        assert.deepEqual(app.removed, []); assert.equal(app.local.archivedTabs, undefined);
+    }
 });
 
 test('real auto-archive alarm grants unseen and malformed timestamps one full idle interval', async () => {
