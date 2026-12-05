@@ -3,20 +3,43 @@ import ctypes,ctypes.util,os,re,subprocess,sys,time
 folder=os.path.realpath(sys.argv[1]);pid=int(sys.argv[2])
 assert os.environ.get("GITHUB_ACTIONS")=="true" and os.getuid()!=0 and os.environ.get("DISPLAY","").startswith(":")
 assert re.fullmatch(r"/tmp/arcify-installed-startup-[A-Za-z0-9]+/extension",folder) and os.path.isfile(folder+"/manifest.json")
-def output(*args):return subprocess.run(args,check=True,capture_output=True,text=True,timeout=5).stdout
+x=ctypes.CDLL(ctypes.util.find_library("X11"));xt=ctypes.CDLL(ctypes.util.find_library("Xtst"))
+ptr=ctypes.c_void_p;ul=ctypes.c_ulong;ui=ctypes.c_uint;ci=ctypes.c_int; P=ctypes.POINTER
+x.XOpenDisplay.argtypes=[ctypes.c_char_p];x.XOpenDisplay.restype=ptr
+d=x.XOpenDisplay(None);assert d
+x.XDefaultRootWindow.argtypes=[ptr]; x.XDefaultRootWindow.restype=ul; root=x.XDefaultRootWindow(d)
+x.XFree.argtypes=[ptr];x.XQueryTree.argtypes=[ptr,ul,P(ul),P(ul),P(P(ul)),P(ui)]
+x.XInternAtom.argtypes=[ptr,ctypes.c_char_p,ci];x.XInternAtom.restype=ul
+x.XGetWindowProperty.argtypes=[ptr,ul,ul,ctypes.c_long,ctypes.c_long,ci,ul,P(ul),P(ci),P(ul),P(ul),P(ptr)]
+x.XGetTransientForHint.argtypes=[ptr,ul,P(ul)]
+class Attributes(ctypes.Structure):
+    _fields_=[(k,ci) for k in ("x","y","width","height","border_width","depth")]+[("visual",ptr),("root",ul)]+[(k,ci) for k in ("window_class","bit_gravity","win_gravity","backing_store")]+[("backing_planes",ul),("backing_pixel",ul),("save_under",ci),("colormap",ul),("map_installed",ci),("map_state",ci),("all_event_masks",ctypes.c_long),("your_event_mask",ctypes.c_long),("do_not_propagate_mask",ctypes.c_long),("override_redirect",ci),("screen",ptr)]
+x.XGetWindowAttributes.argtypes=[ptr,ul,P(Attributes)]
+def children(w):
+    c=P(ul)();n=ui();rt=ul();parent=ul()
+    if not x.XQueryTree(d,w,ctypes.byref(rt),ctypes.byref(parent),ctypes.byref(c),ctypes.byref(n)):return []
+    result=[c[i] for i in range(n.value)]
+    if c:x.XFree(c)
+    return result
+def prop(w,key):
+    atom=x.XInternAtom(d,key.encode(),1);kind=ul();fmt=ci();size=ul();left=ul();data=ptr()
+    if not atom:return None
+    status=x.XGetWindowProperty(d,w,atom,0,256,0,0,ctypes.byref(kind),ctypes.byref(fmt),ctypes.byref(size),ctypes.byref(left),ctypes.byref(data))
+    if status or not data:return None
+    try:
+        if fmt.value==8:return ctypes.string_at(data,size.value).decode(errors="replace")
+        if fmt.value==32 and size.value:return ctypes.cast(data,P(ul))[0]
+    finally:x.XFree(data)
 def chooser():
-    hits=[]; seen=[]
-    for line in output("xwininfo","-root","-tree").splitlines():
-        m=re.search(r'^\s*(0x[0-9a-fA-F]+) "([^"]+)"',line)
-        if not m:continue
-        wid,title=m.groups();seen.append(title)
+    hits=[];seen=[];tops=children(root)
+    for w in tops+[sub for top in tops for sub in children(top)]:
+        title=prop(w,"_NET_WM_NAME") or prop(w,"WM_NAME") or ""
+        if not isinstance(title,str) or not title:continue
+        pp=prop(w,"_NET_WM_PID");cls=prop(w,"WM_CLASS") or "";parent=ul();transient=x.XGetTransientForHint(d,w,ctypes.byref(parent));at=Attributes();mapped=x.XGetWindowAttributes(d,w,ctypes.byref(at)) and at.map_state==2
+        seen.append((title,pp,cls,str(parent.value),bool(mapped)))
         if title.strip().rstrip(".:").lower() not in ("select the extension directory","select an extension directory","select a folder","select folder","open folder","choose a folder","select directory"):continue
-        attr=output("xprop","-id",wid,"_NET_WM_PID","WM_TRANSIENT_FOR","WM_CLASS")
-        if not re.search(r"_NET_WM_PID\(CARDINAL\) = "+str(pid)+r"\b",attr):continue
-        if not re.search(r"WM_TRANSIENT_FOR\(WINDOW\).*0x[1-9a-fA-F]",attr):continue
-        if "chrome" not in attr.lower():continue
-        if "Map State: IsViewable" not in output("xwininfo","-id",wid):continue
-        hits.append((int(wid,16),title))
+        if pp!=pid or not isinstance(cls,str) or "chrome" not in cls.lower() or not transient or not parent.value or not mapped:continue
+        hits.append((w,title))
     return hits,seen
 end=time.monotonic()+12
 while True:
@@ -25,10 +48,6 @@ while True:
     assert not hits and time.monotonic()<end,("Expected one visible Chrome-owned folder chooser",seen)
     time.sleep(.1)
 wid,title=hits[0]
-x=ctypes.CDLL(ctypes.util.find_library("X11"));xt=ctypes.CDLL(ctypes.util.find_library("Xtst"))
-ptr=ctypes.c_void_p;ul=ctypes.c_ulong;ui=ctypes.c_uint;ci=ctypes.c_int
-x.XOpenDisplay.argtypes=[ctypes.c_char_p];x.XOpenDisplay.restype=ptr
-d=x.XOpenDisplay(None);assert d
 x.XSetInputFocus.argtypes=[ptr,ul,ci,ul];x.XSync.argtypes=[ptr,ci]
 x.XStringToKeysym.argtypes=[ctypes.c_char_p];x.XStringToKeysym.restype=ul
 x.XKeysymToKeycode.argtypes=[ptr,ul];x.XKeysymToKeycode.restype=ui
