@@ -1,4 +1,4 @@
-name: Disposable native periodic archive comparison
+name: Isolate native periodic archive delivery
 on:
   pull_request:
     branches: [review/observed-auto-archive-20261205]
@@ -7,13 +7,13 @@ permissions:
   contents: read
 jobs:
   native-archive:
-    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-archive-periodic-comparison-20261205'
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-archive-localization-20261205'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        arm: [passive, space-read]
+        arm: [passive, space-read, no-page-alarm]
     env:
       CI: 'true'
       ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
