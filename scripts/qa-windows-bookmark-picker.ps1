@@ -93,9 +93,9 @@ if($edits.Count -ne 1 -or $buttons.Count -ne 1){
  $hw=[IntPtr]$dlg.Current.NativeWindowHandle
  $kids=@([OwnedChromeWindow]::Children($hw))
  $label=@($kids | Where-Object {[OwnedChromeWindow]::GetDlgCtrlID($_) -eq 1090 -and ([OwnedChromeWindow]::GetFileText($_)).Replace('&','') -eq 'File name:'})
- $combos=@($kids | Where-Object {[OwnedChromeWindow]::GetDlgCtrlID($_) -eq 1148 -and [OwnedChromeWindow]::Class($_) -in @('ComboBoxEx32','ComboBox')})
+ $combos=@($kids | Where-Object {[OwnedChromeWindow]::GetDlgCtrlID($_) -eq 1148 -and [OwnedChromeWindow]::Class($_) -eq 'ComboBoxEx32'})
  $opens=@($kids | Where-Object {[OwnedChromeWindow]::GetDlgCtrlID($_) -eq 1 -and [OwnedChromeWindow]::Class($_) -eq 'Button' -and ([OwnedChromeWindow]::GetFileText($_)).Replace('&','') -eq 'Open' -and [OwnedChromeWindow]::IsWindowVisible($_)})
- $fileEdits=@();if($combos.Count -eq 1){$fileEdits=@([OwnedChromeWindow]::Children($combos[0]) | Where-Object {[OwnedChromeWindow]::Class($_) -eq 'Edit' -and [OwnedChromeWindow]::IsWindowEnabled($_) -and [OwnedChromeWindow]::IsWindowVisible($_)})}
+ $fileEdits=@();if($combos.Count -eq 1){$fileEdits=@([OwnedChromeWindow]::Children($combos[0]) | Where-Object {[OwnedChromeWindow]::Class($_) -eq 'Edit' -and [OwnedChromeWindow]::GetDlgCtrlID($_) -eq 1148 -and [OwnedChromeWindow]::IsWindowEnabled($_) -and [OwnedChromeWindow]::IsWindowVisible($_)})}
  if($label.Count -ne 1 -or $fileEdits.Count -ne 1 -or $opens.Count -ne 1){$desc=@($kids | Where-Object {[OwnedChromeWindow]::Class($_) -in @('Edit','Button','ComboBoxEx32','ComboBox','Static')} | ForEach-Object {"$([OwnedChromeWindow]::Class($_))/$([OwnedChromeWindow]::GetDlgCtrlID($_))"});throw ("No uniquely identified standard file name/Open controls: "+($desc -join ','))}
  if(-not (VerifyOwner $dlg) -or -not [OwnedChromeWindow]::IsChild($hw,$fileEdits[0]) -or -not [OwnedChromeWindow]::IsChild($hw,$opens[0])){throw 'Ownership changed before setting scratch file'}
  if(-not [OwnedChromeWindow]::SetFileText($fileEdits[0],$Sample) -or [OwnedChromeWindow]::GetFileText($fileEdits[0]) -cne $Sample){throw 'Could not verify exact selected filename'}
