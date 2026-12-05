@@ -216,6 +216,72 @@ test('manual and unguarded writers retain the original native-split refusal', as
     }
 });
 
+for (const boundary of ['enumeration', 'queued', 'before-write', 'after-write']) {
+    test(`an earlier pending native navigation does not starve a later eligible Today tab at ${boundary}`, async () => {
+        const app = fixture({ alarmIntegration: true });
+        const early = Object.assign(app.tabs[0], { url: 'about:blank', title: 'About blank', splitViewId: -1 });
+        const destination = 'https://loading.example.test/next';
+        let changed = false;
+        const pending = () => { if (!changed) { changed = true; early.pendingUrl = destination; } };
+        if (boundary === 'enumeration') pending();
+        if (boundary === 'queued') app.hooks.beforeRun = pending;
+        if (boundary === 'before-write') app.hooks.beforeGet = key => { if (key === 'archivedTabs') pending(); };
+        if (boundary === 'after-write') app.hooks.afterSet = values => { if (values.archivedTabs) pending(); };
+        const errors = [];
+        app.context.Logger.error = (message, error) => errors.push(error?.code ?? message);
+        await app.fire();
+        assert(changed);
+        assert.deepEqual(errors, []);
+        assert.deepEqual(app.removed, [2], 'The exact pending tab stays open; the later eligible tab archives');
+        assert.equal(early.url, 'about:blank'); assert.equal(early.pendingUrl, destination);
+        assert.deepEqual(app.local.archivedTabs.map(row => [row.url, row.spaceId]), [['https://browsing.test/', 'home']]);
+    });
+}
+
+test('manual and unguarded automation keep the original pending-navigation refusal', async () => {
+    for (const options of [{}, { automatic: true }]) {
+        const app = fixture({ alarmIntegration: true });
+        const tab = app.tabs[1]; tab.pendingUrl = 'https://loading.example.test/other';
+        const store = runInNewContext('spaceStore.archiveStore', app.context);
+        const request = { tabId: tab.id, windowId: tab.windowId, spaceId: 'home', bookmarkFolderId: 'home-folder', url: tab.url };
+        await assert.rejects(store.archiveUnlocked(request, options), { code: 'STALE_ARCHIVE' });
+        assert.deepEqual(app.removed, []); assert.equal(app.local.archivedTabs, undefined);
+    }
+});
+
+for (const failure of ['shared-root', 'duplicate-ownership', 'committed-navigation', 'diverged-history']) {
+    test(`late pending navigation cannot turn ${failure} into a safe continuation`, async () => {
+        const app = fixture({ alarmIntegration: true });
+        const early = Object.assign(app.tabs[0], { url: 'about:blank', title: 'About blank' });
+        const space = runInNewContext('spaceStore.spaces', app.context)[0];
+        let injected = false;
+        app.hooks.afterSet = values => {
+            if (injected || !values.archivedTabs) return;
+            injected = true;
+            early.pendingUrl = 'https://loading.example.test/next';
+            if (failure === 'shared-root') app.context.chrome.bookmarks.search = async () => [{ id: 'root', title: 'Arcify' }, { id: 'other-root', title: 'Arcify' }];
+            if (failure === 'duplicate-ownership') space.temporaryTabs.push(early.id);
+            if (failure === 'committed-navigation') early.url = early.pendingUrl;
+            if (failure === 'diverged-history') app.local.archivedTabs.push({ entryId: 'foreign', url: 'https://history.test/', name: 'Unrelated', spaceId: 'home', archivedAt: 100 });
+        };
+        const errors = [];
+        app.context.Logger.error = (message, error) => errors.push(error?.code ?? message);
+        await app.fire();
+        assert(injected);
+        assert.deepEqual(app.removed, [], 'No close is issued with shared/uncertain identity or history');
+        assert.deepEqual(errors, [failure === 'diverged-history' ? 'ARCHIVE_ROLLBACK_CONFLICT' : 'STALE_ARCHIVE']);
+        assert.equal(app.local.archivedTabs[0].url, 'about:blank');
+        if (failure === 'diverged-history') assert.equal(app.local.archivedTabs[1].entryId, 'foreign');
+    });
+}
+
+test('equal pending and committed URL keeps existing automatic eligibility', async () => {
+    const app = fixture({ alarmIntegration: true });
+    app.tabs[1].pendingUrl = app.tabs[1].url;
+    await app.fire();
+    assert.deepEqual(app.removed, [2]);
+});
+
 test('real auto-archive alarm grants unseen and malformed timestamps one full idle interval', async () => {
     for (const initial of [undefined, '1', 0, -1, null]) {
         const app = fixture({ alarmIntegration: true });
