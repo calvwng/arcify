@@ -19,8 +19,10 @@ const output = path.join(root, 'test-results/archive-periodic-qa');
 const scratch = await mkdtemp(path.join(os.tmpdir(), 'arcify-observed-auto-archive-'));
 const extension = path.join(scratch, 'extension'), userDataDir = path.join(scratch, 'profile');
 const dist = path.join(root, 'dist');
+const traced=process.env.ARCIFY_ARCHIVE_STAGE_TRACE==='true'; assert(['true','false'].includes(process.env.ARCIFY_ARCHIVE_STAGE_TRACE));
+const baselineWorkerDigest='e4343761df9012b59b94ecdfe892aa600582ac7e4af9f8463aed0cdff1bf9ec7';
 const arm = process.env.ARCIFY_ARCHIVE_ARM; assert(['passive','space-read','no-page-alarm'].includes(arm));
-const receipt = { schema: 'arcify-natural-archive-localization-v2', arm, sourceCommit: process.env.ARCIFY_TEST_HEAD,
+const receipt = { schema: 'arcify-natural-archive-localization-v2', arm, traced, baselineWorkerDigest, sourceCommit: process.env.ARCIFY_TEST_HEAD,
     status: 'running', checks: [], notes: [], alarmDeliveries: [] };
 const save = () => writeFile(path.join(output, 'receipt.json'), JSON.stringify(receipt, null, 2));
 const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -59,7 +61,9 @@ try {
     await cp(dist, extension, { recursive: true });
     receipt.inventory = await inventory(dist);
     assert.deepEqual(await inventory(extension), receipt.inventory);
-    assert.equal(receipt.inventory.find(row => row.path === 'background.js')?.sha256, 'e4343761df9012b59b94ecdfe892aa600582ac7e4af9f8463aed0cdff1bf9ec7');
+    const workerDigest=receipt.inventory.find(row=>row.path==='background.js')?.sha256;
+    assert.match(workerDigest||'',/^[0-9a-f]{64}$/); assert.equal(workerDigest!==baselineWorkerDigest,traced);
+    receipt.productIdentical=!traced; receipt.testedWorkerDigest=workerDigest;
     receipt.runtime = await inspectInstalledChromeRuntime(CHROME_EXECUTABLE);
     const launch = { channel: 'chrome', headless: false, pipe: true, enableExtensions: true, userDataDir,
         timeout: 45_000, protocolTimeout: 60_000 };
@@ -109,11 +113,14 @@ try {
     const control=await browser.newPage(); await control.goto('chrome-extension://'+id+'/options.html');
     await control.waitForFunction(()=>!!document.querySelector('#defaultSpaceName option'));
     await control.bringToFront(); await control.waitForFunction(()=>document.hasFocus());
-    const created=await control.evaluate(async (origin,arm)=>{
+    const created=await control.evaluate(async (origin,arm,traced)=>{
         const controller=await chrome.tabs.getCurrent(), make=(name,pinned)=>chrome.tabs.create({url:origin+'/'+name,windowId:controller.windowId,active:false,pinned});
         const target=await make('ordinary',false), guard=await make('pinned-control',true);
         const exact={target:target.id,guard:guard.id,controller:controller.id,win:controller.windowId,origin};
         const trace=globalThis.__arcifyPeriodicReceipt={alarms:[],activity:[],controllerActivity:[],removed:[],warmReads:[]};
+        trace.stages=[];
+        if(traced){const recv=globalThis.__archiveQAReceiver=new BroadcastChannel('arcify-synthetic-archive-stage-v3');
+          recv.onmessage=e=>{if(e.data && typeof e.data.stage==='string' && trace.stages.length<800)trace.stages.push(e.data);};}
         if(arm!=='no-page-alarm')chrome.alarms.onAlarm.addListener(a=>{if(a.name==='autoArchiveTabsAlarm')trace.alarms.push({at:Date.now(),scheduled:a.scheduledTime,period:a.periodInMinutes});});
         chrome.storage.onChanged.addListener((changes,area)=>{if(area==='session'&&Object.hasOwn(changes,'tabLastActivitySessionV1')){
            const ch=changes.tabLastActivitySessionV1,old=ch.oldValue?.[target.id]??null,next=ch.newValue?.[target.id]??null;
@@ -123,7 +130,7 @@ try {
         }});
         chrome.tabs.onRemoved.addListener((id,info)=>{if(id===exact.target||id===exact.guard)trace.removed.push({at:Date.now(),id,win:info.windowId,windowClosing:info.isWindowClosing});});
         return exact;
-    },origin,arm);
+    },origin,arm,traced);
     receipt.created=created; receipt.stage='await ordinary Today ownership using passive local storage reads'; await save();
     const observe=()=>control.evaluate(async ids=>{
         const [local,session,tabs,sync,alarm]=await Promise.all([chrome.storage.local.get(['spaces','archivedTabs']),chrome.storage.session.get('tabLastActivitySessionV1'),
@@ -171,6 +178,7 @@ try {
         await control.evaluate(async scheduled=>{const start=Date.now(),r=await chrome.runtime.sendMessage({type:'spaceStore',action:'get'});if(r?.success!==true)throw Error('Comparison read failed');
           globalThis.__arcifyPeriodicReceipt.warmReads.push({scheduled,start,finish:Date.now()});},s.alarm.at);
       }
+      if(traced && s.trace.controllerActivity.length && s.at-s.trace.controllerActivity[0].at>5000)assert(s.trace.stages.some(o=>o.stage==='sweep'),'Diagnostic channel did not observe the running worker');
       if(s.targetArchived.length>1)throw Error('Multiple archive rows for one synthetic ordinary tab');
       if(!s.target&&s.targetArchived.length===1&&s.trace.removed.some(e=>e.id===created.target)){
          const first=s.trace.activity.find(e=>e.old===null&&Number.isFinite(e.next)), closed=s.trace.removed.filter(e=>e.id===created.target);
