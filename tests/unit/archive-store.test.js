@@ -107,13 +107,76 @@ test('legacy exact unchanged tuple resolves uniquely, ambiguity and changed unkn
     assert.throws(() => f.archive.resolve(migrateArchiveEntries([original(), original()]), original()), /Refresh/);
     assert.throws(() => f.archive.resolve(migrated, original({ extra: 'new' })), /Refresh/);
 });
-test('new additions keep global exact-URL dedup and newest-first 100 cap; concurrent writers retain unrelated entries', async () => {
+test('new additions deduplicate only the exact URL in one stable Space; the newest 100 cap remains global', async () => {
     const f = fixture([]);
     await Promise.all(Array.from({ length: 105 }, (_, i) => f.archive.add(original({ url: `https://page.test/${i}` }))));
     assert.equal(f.local.archivedTabs.length, 100);
     const before = clone(f.local.archivedTabs);
-    const duplicate = await f.archive.add({ ...before[0], spaceId: 'source' });
-    assert.equal(duplicate.added, false); assert.deepEqual(f.local.archivedTabs, before);
+    const duplicate = await f.archive.add({ ...before[0], name: 'Renamed title' });
+    assert.equal(duplicate.added, false); assert.deepEqual(duplicate.entry, before[0]); assert.deepEqual(f.local.archivedTabs, before);
+    const other = await f.archive.add({ ...before[0], spaceId: 'source' });
+    assert.equal(other.added, true); assert.notEqual(other.entry.entryId, before[0].entryId);
+    const after = f.local.archivedTabs;
+    assert.equal(after.length, 100);
+    assert.deepEqual(after.filter(row => row.url === before[0].url).map(row => row.spaceId).sort(), ['original', 'source']);
+    assert.equal(after.some(row => row.entryId === other.entry.entryId), true);
+    assert.equal(after.filter(row => before.some(old => old.entryId === row.entryId)).length, 99);
+    assert(after.every((row, i) => !i || after[i - 1].archivedAt >= row.archivedAt));
+});
+for (const automatic of [false, true]) test(`${automatic ? 'automatic' : 'manual'} archive of twin native tabs preserves a distinct exact restore for each Space`, async () => {
+    const f = fixture([]), url = original().url;
+    const targets = f.store.spaces.map((space, index) => {
+        const tab = { id: 3 + index, windowId: 10, active: false, status: 'complete', title: 'Identical', url };
+        f.tabs.push(tab); f.store.liveTabs.set(tab.id, tab); space.temporaryTabs.push(tab.id);
+        return { tabId: tab.id, windowId: 10, spaceId: space.id, bookmarkFolderId: space.bookmarkFolderId, url };
+    });
+    const receipts = [];
+    for (const target of targets) receipts.push(await f.archive.archive(target, automatic ? { automatic, isStillIdle: () => true } : {}));
+    assert(receipts.every(receipt => receipt.archived)); assert.notEqual(receipts[0].entryId, receipts[1].entryId);
+    assert.deepEqual(f.effects.filter(([kind]) => kind === 'remove'), [['remove', 3], ['remove', 4]]);
+    for (const index of [1, 0]) {
+        const rowIndex = f.local.archivedTabs.findIndex(row => row.entryId === receipts[index].entryId);
+        const request = await f.prepare(rowIndex);
+        assert.equal(request.expected.spaceId, targets[index].spaceId);
+        const result = await f.archive.reopen(request);
+        assert.equal(result.status, 'reopened'); assert.equal(result.consumed, true);
+        assert(f.store.spaces[index].temporaryTabs.includes(result.tabId));
+        assert(!f.store.spaces[1 - index].temporaryTabs.includes(result.tabId));
+        assert.deepEqual(f.local.archivedTabs.map(row => row.entryId), index ? [receipts[0].entryId] : []);
+    }
+    assert.equal(f.creates().length, 2);
+});
+test('revoking an unissued automatic cross-Space duplicate restores all 100 original rows, including the evicted row', async () => {
+    const url = 'https://source.test/';
+    const old = Array.from({ length: 100 }, (_, i) => original({ entryId: `record-${i}`, archivedAt: 100 - i,
+        url: i === 0 ? url : `https://old.test/${i}`, retained: { i } }));
+    const f = fixture(old); f.tabs[0].active = false;
+    f.hooks.afterSet = values => { if (values.archivedTabs?.some(row => row.url === url && row.spaceId === 'source')) f.tabs[0].active = true; };
+    const r = await f.archive.archive({ tabId: 1, windowId: 10, spaceId: 'source', bookmarkFolderId: 'source-folder', url },
+        { automatic: true, isStillIdle: tab => !tab.active });
+    assert.deepEqual(r, { archived: false }); assert.deepEqual(f.local.archivedTabs, old);
+    assert(f.tabs.some(tab => tab.id === 1)); assert(!f.effects.some(([kind]) => kind === 'remove'));
+    const history = f.effects.filter(([kind, area, values]) => kind === 'storage' && area === 'local' && Array.isArray(values?.archivedTabs));
+    assert.equal(history.length, 2); assert.equal(history[0][2].archivedTabs.length, 100);
+    assert(!history[0][2].archivedTabs.some(row => row.entryId === 'record-99'));
+    assert.deepEqual(history[0][2].archivedTabs.find(row => row.entryId === 'record-0'), old[0]);
+    assert.deepEqual(history[1][2].archivedTabs, old);
+});
+test('an insertion at the exact timestamp of all 100 retained rows keeps the new exact destination first', async t => {
+    t.mock.method(Date, 'now', () => 1000);
+    const old = Array.from({ length: 100 }, (_, i) => original({ entryId: `tie-${i}`, archivedAt: 1000,
+        url: i ? `https://same-time.test/${i}` : original().url }));
+    const f = fixture(old), added = await f.archive.add(original({ spaceId: 'source' }));
+    assert.equal(added.added, true);
+    assert.deepEqual(f.local.archivedTabs, [added.entry, ...old.slice(0, 99)]);
+});
+test('a retained archive full of future-dated history cannot close a tab without its exact new row', async () => {
+    const old = Array.from({ length: 100 }, (_, i) => original({ entryId: `future-${i}`, archivedAt: Date.now() + 86_400_000 + i,
+        url: i === 0 ? 'https://source.test/' : `https://future.test/${i}` }));
+    const f = fixture(old); f.tabs[0].active = false;
+    assert.deepEqual(await f.archive.archive({ tabId: 1, windowId: 10, spaceId: 'source', bookmarkFolderId: 'source-folder', url: f.tabs[0].url }), { archived: false });
+    assert.deepEqual(f.local.archivedTabs, old); assert(f.tabs.some(tab => tab.id === 1));
+    assert(!f.effects.some(([kind]) => kind === 'remove' || kind === 'storage'));
 });
 test('Space-ID migration retains IDs and unknown fields, and stale full replacement cannot erase concurrent additions', async () => {
     const f = fixture([original({ spaceId: 42, extra: 'keep' })]);
