@@ -159,14 +159,25 @@ try {
                 tabLastActivity[id] = Date.now() - 60 * 60_000;
                 await chrome.storage.local.set({ tabLastActivity });
             }, rows.grace.id);
+            receipt.stage = 'initial setup complete'; await save();
             return actual;
         },
         observe,
-        waitUntil: deadline => wait(Math.max(0, deadline - Date.now())),
+        waitUntil: async deadline => {
+            receipt.stage = 'wait until real idle boundary'; await save();
+            await wait(Math.max(0, deadline - Date.now()));
+        },
         async setInterval(minutes) {
+            receipt.stage = 'return to options for interval ' + minutes; await save();
+            await control.bringToFront();
+            await control.waitForFunction(() => document.visibilityState === 'visible' &&
+                document.hasFocus() && Boolean(document.querySelector('#autoArchiveEnabled')));
+            receipt.stage = 'read enabled control'; await save();
             if (!(await control.$eval('#autoArchiveEnabled', item => item.checked)))
                 await control.click('label.toggle-label[for="autoArchiveEnabled"]');
+            receipt.stage = 'fill interval control'; await save();
             await control.locator('#autoArchiveIdleMinutes').fill(String(minutes));
+            receipt.stage = 'confirm persisted interval and toast'; await save();
             await poll(() => control.evaluate(async () => ({
                 sync: await chrome.storage.sync.get(['autoArchiveEnabled', 'autoArchiveIdleMinutes']),
                 toast: document.querySelector('#saveToast.show .toast-message')?.textContent
