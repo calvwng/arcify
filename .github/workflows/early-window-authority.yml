@@ -1,0 +1,80 @@
+name: Early window binding observation (synthetic QA)
+on:
+  push:
+    branches: [qa/early-window-authority-dec05]
+permissions:
+  contents: read
+jobs:
+  observe:
+    if: github.repository == 'calvwng/arcify' && github.ref == 'refs/heads/qa/early-window-authority-dec05'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CI: 'true'
+      ARCIFY_TEST_HEAD: ${{ github.sha }}
+      ARCIFY_PAIRED_RUN_MODE: early-authority
+    steps:
+      - name: Check out exact Arcify head (not the synthetic PR merge)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          path: arcify
+      - name: Confirm exact base and QA-only delta
+        working-directory: arcify
+        run: |
+          set -eu
+          base=acc4b87ce8465259522dd14eca2a4b5e0ca0a96c
+          test "$(git rev-parse HEAD^)" = "$base"
+          test "$(git rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          python - <<'PY_DIAG'
+          import subprocess
+          allowed={'.github/workflows/early-window-authority.yml','docs/early-window-binding-qa.md','scripts/paired-chrome-early-authority-driver.mjs','scripts/paired-chrome-early-authority-observer.mjs','scripts/paired-chrome-early-authority-plan.mjs','scripts/paired-chrome-early-authority-smoke.mjs','tests/unit/paired-chrome-early-authority-driver.test.js','tests/unit/paired-chrome-early-authority-observer.test.js'}
+          assert set(subprocess.check_output(['git','diff','--name-only','HEAD^','HEAD'],text=True).splitlines())==allowed
+          PY_DIAG
+      - name: Check out reviewed Spotlight companion
+        uses: actions/checkout@v4
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          persist-credentials: false
+          path: arcify-spotlight
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            arcify/package-lock.json
+            arcify/scripts/paired-chrome-runtime/package-lock.json
+            arcify-spotlight/package-lock.json
+      - name: Install locked dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+      - name: Verify isolated driver and sandbox defaults (no browser launch)
+        run: npm test --prefix arcify/scripts/paired-chrome-runtime
+      - name: Build the exact paired revisions
+        run: |
+          git -C arcify rev-parse HEAD
+          git -C arcify-spotlight rev-parse HEAD
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+      - name: Verify observation contracts (no browser launch)
+        working-directory: arcify
+        run: node --test tests/unit/paired-chrome-early-authority*.test.js tests/unit/paired-chrome-run-plan.test.js
+      - name: Run earlier real paired fixtures once (not full-suite acceptance)
+        working-directory: arcify
+        run: xvfb-run --auto-servernum node scripts/paired-chrome-early-authority-smoke.mjs ../arcify-spotlight
+      - name: Preserve bounded category-only observations, even if entry did not match
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: early-window-binding-${{ github.run_id }}-${{ github.run_attempt }}
+          path: arcify/test-results/paired-chrome-early-authority/window-authority.json
+          if-no-files-found: error
+          retention-days: 7
