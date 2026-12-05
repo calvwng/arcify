@@ -1,0 +1,98 @@
+name: Real pending navigation versus held auto-archive
+on:
+  pull_request:
+    branches: [fix/auto-archive-settled-native-only-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  native:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-pending-tab-archive-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [baseline, baseline-trace, candidate]
+    env:
+      CI: 'true'
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_PRODUCT_HEAD: ${{ matrix.lane == 'candidate' && '14378e83ab23c0f9246f35888d2ff7436753eb5a' || 'ead3e0c9d2fddc96ad1a41bcb444eccb6e136011' }}
+      ARCIFY_PENDING_LANE: ${{ matrix.lane }}
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Freeze exact product tree and test-only delta
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          git merge-base --is-ancestor 14378e83ab23c0f9246f35888d2ff7436753eb5a HEAD
+          printf '%s\n' '.github/workflows/qa-native-pending-archive.yml' 'scripts/instrument-pending-archive-decisions.mjs' 'scripts/packaged-pending-native-archive.mjs' | diff - <(git diff --name-only 14378e83ab23c0f9246f35888d2ff7436753eb5a HEAD)
+          if test "$ARCIFY_PENDING_LANE" != candidate; then
+            git restore --source ead3e0c9d2fddc96ad1a41bcb444eccb6e136011 --staged --worktree -- archive-store.js background.js tests/unit/startup-launcher-background.test.js
+            test "$(git hash-object background.js)" = 91fcaaab1e38f0581e6409f4489144a1b005632c
+            test "$(git hash-object archive-store.js)" = c0459dea7dcfc21b0b0d8f77b350593b484c4c56
+          else
+            test "$(git hash-object background.js)" = eb7614b3e1dac2ab9938a55423e055c71b8c7f9f
+            test "$(git hash-object archive-store.js)" = d1a77832c23bac959db0cf9ccf020a4aa678ec4f
+          fi
+          test -z "$(git diff --name-only "$ARCIFY_PRODUCT_HEAD" -- . ':!.github/workflows/qa-native-pending-archive.yml' ':!scripts/instrument-pending-archive-decisions.mjs' ':!scripts/packaged-pending-native-archive.mjs')"
+          node --check "scripts/packaged-pending-native-archive.mjs"
+          node --check "scripts/instrument-pending-archive-decisions.mjs"
+          npm ci
+          npm ci --prefix scripts/paired-chrome-runtime
+          npm test --prefix scripts/paired-chrome-runtime
+          npm run build
+          printf 'ARCIFY_VERIFIED_WORKER_DIGEST=%s\n' "$(sha256sum dist/background.js | cut -d' ' -f1)" >> "$GITHUB_ENV"
+      - name: Add bounded writer refusal trace in the diagnostic baseline only
+        if: matrix.lane == 'baseline-trace'
+        run: |
+          set -euo pipefail
+          node "scripts/instrument-pending-archive-decisions.mjs"
+          node --check background.js
+          node --check archive-store.js
+          npm run build
+      - name: Exercise an actual held local native navigation without worker warming
+        run: xvfb-run --auto-servernum node "scripts/packaged-pending-native-archive.mjs"
+      - name: Preserve exact synthetic receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pending-native-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/pending-native-archive-qa/receipt.json
+          if-no-files-found: warn
+          retention-days: 7
+  candidate-unit:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-pending-tab-archive-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CI: 'true'
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Full exact candidate unit suite and build
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          printf '%s\n' '.github/workflows/qa-native-pending-archive.yml' 'scripts/instrument-pending-archive-decisions.mjs' 'scripts/packaged-pending-native-archive.mjs' | diff - <(git diff --name-only 14378e83ab23c0f9246f35888d2ff7436753eb5a HEAD)
+          test "$(git hash-object tests/unit/startup-launcher-background.test.js)" = 5584635c01c94256c71d917ee3f95d73da91bd27
+          npm ci
+          node --test tests/unit/startup-launcher-background.test.js tests/unit/archive-store.test.js tests/unit/native-split-safety.test.js tests/unit/saved-row-refresh.test.js
+          npm run test:unit
+          npm run build
