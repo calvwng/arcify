@@ -361,7 +361,9 @@ async function runAutoArchiveCheck() {
             if (!validActivity(lastActivity)) unseen.add(tab.id);
             // A native split is browser-owned. Sending a known split to the
             // writer rejects the entire sweep, starving unrelated Today tabs.
-            else if (!hasNativeSplit(tab) && isPastIdleInterval(tab, lastActivity, settings.autoArchiveIdleMinutes, now)) tabsToArchive.push(tab);
+            // Leave an unsettled native destination alone for the same reason.
+            else if (!hasNativeSplit(tab) && (!tab.pendingUrl || tab.pendingUrl === tab.url)
+                && isPastIdleInterval(tab, lastActivity, settings.autoArchiveIdleMinutes, now)) tabsToArchive.push(tab);
         }
         await seedUnseenActivity(unseen);
 
@@ -372,6 +374,7 @@ async function runAutoArchiveCheck() {
                 const spaceId = ownerOf(spaceStore.spaces, current.id)?.id;
                 const currentProtectedIds = new Set(spaceStore.spaces.flatMap(space => space.spaceBookmarks));
                 if (!spaceId || current.windowId !== tab.windowId || current.incognito || current.active || current.audible || hasNativeSplit(current)
+                    || current.pendingUrl && current.pendingUrl !== current.url
                     || isStartupLauncherTab(current) || spaceStore.isGlobalTab(current) || spaceStore.isTransientTab(current)
                     || isProtectedFavorite(current, currentProtectedIds, await Utils.getPinnedTabStates(), protectedUrlKeys, favoriteStore)) return;
                 const space = spaceStore.spaces.find(space => space.id === spaceId);
