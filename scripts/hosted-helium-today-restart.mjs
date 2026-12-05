@@ -49,10 +49,10 @@ async function launch() {
 }
 async function openControl({relaunch=false}={}) {
   const url='chrome-extension://'+originalExtensionId+'/options.html#hosted-today-control';
-  // On cold launch, make the isolated window first. Navigate from an
-  // attached Page instead of racing Chrome's extension registration with
-  // the initial Target.createTarget navigation.
-  const initialUrl=relaunch?'about:blank#arcify-hosted-control':url;
+  // Both warm and cold launch can race extension page registration. Create
+  // the isolated window first and navigate its attached Page with a bounded
+  // readiness wait; never substitute an unverified controller.
+  const initialUrl='about:blank#arcify-hosted-control';
   const cdp=await browser.target().createCDPSession();
   try {
     await cdp.send('Target.createTarget',{url:initialUrl,newWindow:true,background:true});
@@ -61,10 +61,8 @@ async function openControl({relaunch=false}={}) {
     assert(page,'Missing options page controller');
 
     const runtime=await until(async()=>{
-      if(relaunch){
-        try{await page.goto(url,{waitUntil:'domcontentloaded',timeout:4000});}
-        catch(e){console.log(JSON.stringify({stage:'cold options navigation retry',error:e.name}));return false;}
-      }else await page.waitForFunction(()=>document.readyState!=='loading',{timeout:10000});
+      try{await page.goto(url,{waitUntil:'domcontentloaded',timeout:4000});}
+      catch(e){console.log(JSON.stringify({stage:relaunch?'cold options navigation retry':'warm options navigation retry',error:e.name}));return false;}
       const context=await page.evaluate(()=>{
         const c=globalThis.chrome;
         const available=Boolean(c?.runtime?.id&&c.tabs?.query&&c.windows?.getAll&&c.storage?.local?.get&&c.bookmarks?.get);
@@ -73,7 +71,6 @@ async function openControl({relaunch=false}={}) {
       });
       if(!context.available){
         console.log(JSON.stringify({stage:'options API not ready',protocol:context.protocol}));
-        if(!relaunch)throw Error('Options page does not expose the required Arcify APIs');
         return false;
       }
       return context.runtime;
