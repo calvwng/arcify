@@ -1,0 +1,69 @@
+name: Full current-main paired Chrome regressions
+on:
+  pull_request:
+    branches: [review/little-arc-direct-focus-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  paired:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/little-arc-paired-full-current-main-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      CI: 'true'
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      PRODUCT: f572b314160c6e9047eaa12c57b5cae9c16cc71c
+      ARCIFY_SPOTLIGHT_HEAD: df3b38e9d41eb8ada553f64efda6e033f815ab70
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: arcify
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: ${{ env.ARCIFY_SPOTLIGHT_HEAD }}
+          path: arcify-spotlight
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Verify exact unchanged product and build the pair
+        run: |
+          set -eu
+          test "$(git -C arcify rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          test "$(git -C arcify-spotlight rev-parse HEAD)" = "$ARCIFY_SPOTLIGHT_HEAD"
+          git -C arcify diff --exit-code "$PRODUCT" HEAD -- . ':!.github/workflows/qa-full-paired-current-main.yml'
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm test --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import {readFile,writeFile} from 'node:fs/promises';
+          const body=await readFile('arcify/scripts/paired-chrome-smoke.mjs','utf8');
+          const expected="const PINNED_SPOTLIGHT = 'c3e4e4d374136e608d447716c0321b32b2aa8cfb';";
+          assert.equal(body.split(expected).length,2);
+          await writeFile('arcify/scripts/qa-full-paired.generated.mjs',body.replace(expected,"const PINNED_SPOTLIGHT = '"+process.env.ARCIFY_SPOTLIGHT_HEAD+"';"));
+          NODE
+          node --check arcify/scripts/qa-full-paired.generated.mjs
+          
+      - name: Exercise complete paired Chrome suite
+        working-directory: arcify
+        run: xvfb-run --auto-servernum node scripts/qa-full-paired.generated.mjs ../arcify-spotlight
+      - name: Retain synthetic observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-paired-current-main-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            arcify/test-results/paired-chrome/report.json
+          if-no-files-found: warn
+          retention-days: 7
