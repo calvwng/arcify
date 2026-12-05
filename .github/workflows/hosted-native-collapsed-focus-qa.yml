@@ -1,0 +1,66 @@
+name: Hosted native collapsed-folder focus QA
+on:
+  pull_request:
+    branches: [review/collapsed-folder-focus-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  collapsed-focus:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-collapsed-focus-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CI: 'true'
+      ARCIFY_PAIRED_RUN_MODE: full
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out exact QA head
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          path: arcify
+      - name: Check out reviewed Spotlight companion
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          persist-credentials: false
+          path: arcify-spotlight
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install locked dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+      - name: Verify isolated driver and fixture syntax
+        run: |
+          npm test --prefix arcify/scripts/paired-chrome-runtime
+          node --check arcify/scripts/paired-chrome-management-scroll.mjs
+      - name: Build exact product revisions
+        run: |
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+          echo 'e8059a081ea9d2b94b29b258366a4f0770ed9c1510e4ed8a353d24980161dd1a  arcify/dist/background.js' | sha256sum -c -
+          echo 'c6e57d467d0823de664d0fdf48892b1cda92cc028cafde5c4d9780da68dd2479  arcify/dist/sidebar.js' | sha256sum -c -
+      - name: Exercise installed Chrome with its existing namespace sandbox
+        working-directory: arcify
+        # Preserve every existing sandbox and browser identity check.
+        run: |
+          set -o pipefail
+          mkdir -p test-results/paired-chrome
+          xvfb-run --auto-servernum npm run test:paired-chrome -- ../arcify-spotlight 2>&1 | tee test-results/paired-chrome/runner.log
+      - name: Retain synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-collapsed-focus-${{ github.run_id }}-${{ github.run_attempt }}
+          path: arcify/test-results/paired-chrome/
+          if-no-files-found: warn
+          retention-days: 7

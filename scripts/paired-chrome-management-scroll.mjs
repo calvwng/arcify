@@ -59,7 +59,8 @@ export function removeBookmarkRecord(nodes, id) {
 
 export async function exerciseManagementScroll({ apiPage, nativeSidebar, ui, snapshot, screenshot, poll, fixture, record = async () => {} }) {
     const originalInvert = await apiPage.$eval('#invertTabOrder', node => node.checked);
-    const bookmarks = [], tabIds = []; let native, primaryError;
+    const bookmarks = [], tabIds = []; let native, primaryError, collapsedFolderId;
+    const originalCollapsedMode = await apiPage.evaluate(() => chrome.storage.sync.get('showAllOpenTabsInCollapsedFolders'));
     const restoreOrdering = async () => {
         if (await apiPage.$eval('#invertTabOrder', node => node.checked) !== originalInvert)
             await ui(apiPage, 'Restore bookmark ordering after native scroll fixture', () => apiPage.click('label.toggle-label[for="invertTabOrder"]'));
@@ -204,7 +205,57 @@ export async function exerciseManagementScroll({ apiPage, nativeSidebar, ui, sna
         assert(events.some(event => event.type === 'wheel' && event.trusted));
         for (const [bookmarkId, className] of [[bookmarks[25].id, 'tab-close'], ...[26,27,28].map(index => [bookmarks[index].id, 'tab-remove'])])
             assert(events.some(event => event.type === 'click' && event.trusted && event.bookmarkId === bookmarkId && event.className.split(/\s+/).includes(className)));
-        return { nativeEvidence: native.evidence, originalPanel, activeTabId, inactiveTabId, reopenedTabId, closeScroll, removals, activated, events,
+        // Native collapsed-folder focus regression, with a disposable all-open
+        // projection. The sibling Arc-mode orders remain covered locally.
+        await apiPage.evaluate(()=>chrome.storage.sync.set({showAllOpenTabsInCollapsedFolders:true}));
+        const neighbor=await apiPage.evaluate(id=>chrome.bookmarks.get(id),bookmarks[25].id);
+        const collapsedFolder=await apiPage.evaluate(fields=>chrome.bookmarks.create(fields),{parentId:space.bookmarkFolderId,index:neighbor[0].index,title:'Native collapsed focus fixture'});
+        collapsedFolderId=collapsedFolder.id;
+        const child=await apiPage.evaluate(fields=>chrome.bookmarks.create(fields),{parentId:collapsedFolderId,title:'Native projected close target',url:`${fixture.base}/native-scroll-collapsed-pin`});
+        bookmarks.push(child);
+        const folderSelector=`.space.active .folder[data-bookmark-id="${collapsedFolderId}"]`, toggle=`${folderSelector} > .folder-header .folder-toggle`;
+        await page.waitForSelector(folderSelector);await scrollToRow(bookmarks[25].id);
+        if(await page.$eval(folderSelector,n=>n.classList.contains('collapsed')))await click(toggle,'Expand the exact synthetic folder for opening its pin');
+        await page.waitForSelector(row(child.id),{visible:true});
+        const projectedTabId=await activateBookmark(child);
+        await click(toggle,'Collapse the synthetic folder while its pinned page is active');
+        await page.waitForSelector(`${folderSelector}.collapsed > .folder-collapsed-tabs .tab[data-bookmark-id="${child.id}"]`,{visible:true});
+        await apiPage.evaluate(id=>chrome.tabs.update(id,{active:true}),activeTabId);
+        await poll(()=>observe(bookmarks[0].id),s=>s.activeVisible,'original active bookmark revealed');
+        await scrollToRow(child.id);await settle();
+        const projectedClose=`${folderSelector} > .folder-collapsed-tabs .tab[data-bookmark-id="${child.id}"] .tab-close`;
+        await input('Reach the exact projected Close control using keyboard',async()=>{
+            await page.focus(toggle); // Establish the starting focus; Tab and Enter below are trusted.
+            for(let i=0;i<12&&!await page.$eval(projectedClose,n=>document.activeElement===n);i++)await page.keyboard.press('Tab');
+            assert(await page.$eval(projectedClose,n=>document.activeElement===n),'The exact projected close action must have focus');
+        });
+        const collapsedBefore=await page.$eval(projectedClose,node=>{
+            const row=node.closest('.tab'),content=node.closest('.space-content'),header=node.closest('.folder').querySelector('.folder-header');
+            const sample={node,row,content,header,scroll:content.scrollTop,offset:header.getBoundingClientRect().top-content.getBoundingClientRect().top,blur:0,detach:0};
+            node.addEventListener('blur',()=>sample.blur++);
+            sample.observer=new MutationObserver(records=>{for(const record of records)for(const removed of record.removedNodes)if(removed===row||removed.contains?.(row))sample.detach++;});
+            sample.observer.observe(content,{childList:true,subtree:true});globalThis.__nativeCollapsedFocus=sample;
+            return {scroll:sample.scroll,offset:sample.offset,focus:document.activeElement===node};
+        });
+        assert(collapsedBefore.focus&&collapsedBefore.scroll>0);
+        const passive=await apiPage.evaluate(fields=>chrome.tabs.create(fields),{windowId:fixture.windowA,url:`${fixture.base}/native-scroll-passive-today`,active:false});
+        tabIds.push(passive.id);
+        await page.waitForSelector(`.space.active [data-tab-type="temporary"] .tab[data-tab-id="${passive.id}"]`);
+        await settle();
+        const collapsedAfter=await page.$eval(projectedClose,node=>{
+            const s=globalThis.__nativeCollapsedFocus;s.observer.disconnect();
+            return {same:s.node===node,focus:document.activeElement===node,blur:s.blur,detach:s.detach,scroll:s.content.scrollTop,offset:s.header.getBoundingClientRect().top-s.content.getBoundingClientRect().top};
+        });
+        assert.deepEqual({same:collapsedAfter.same,focus:collapsedAfter.focus,blur:collapsedAfter.blur,detach:collapsedAfter.detach},{same:true,focus:true,blur:0,detach:0});
+        assert(Math.abs(collapsedAfter.scroll-collapsedBefore.scroll)<=2&&Math.abs(collapsedAfter.offset-collapsedBefore.offset)<=2,'Passive Today refresh must preserve the projected control viewport');
+        await active();await record({phase:'native-collapsed-focus-survives-passive-Today',before:collapsedBefore,after:collapsedAfter,projectedTabId,passiveTabId:passive.id});
+        await input('Press Enter on the retained exact projected Close control',()=>page.keyboard.press('Enter'));
+        await poll(()=>read(),state=>!state.tabs.some(t=>t.id===projectedTabId),'exact projected tab closed by retained keyboard action');
+        const afterProjectedClose=await read();assert(afterProjectedClose.bookmarks.some(n=>n.id===collapsedFolderId&&n.children?.some(c=>c.id===child.id)),'Closing the live projection must keep its saved bookmark');
+        assert(afterProjectedClose.tabs.some(t=>t.id===passive.id));await active();
+        const collapsedFocus={before:collapsedBefore,after:collapsedAfter,closedExactTab:projectedTabId,passiveTabId:passive.id,savedBookmark:child.id};
+        await record({phase:'native-collapsed-focus-Enter-closes-only-exact-tab',...collapsedFocus});
+        return { nativeEvidence: native.evidence, originalPanel, activeTabId, inactiveTabId, reopenedTabId, closeScroll, removals, activated, events, collapsedFocus,
             nativePanel: true, realWheelAndMouse: true, deliberateActivation: 'Actual chrome.tabs.update active:true; physical browser tab-strip selection not asserted' };
     } catch (error) { primaryError = error; throw error; }
     finally {
@@ -215,7 +266,11 @@ export async function exerciseManagementScroll({ apiPage, nativeSidebar, ui, sna
                 for (const id of ids) if (live.has(id)) await chrome.tabs.remove(id);
                 for (const id of bookmarks) { const found = await chrome.bookmarks.get(id).catch(() => []); if (found.length) await chrome.bookmarks.remove(id); }
             }, { ids: tabIds, bookmarks: bookmarks.map(item => item.id) });
-        }, restoreOrdering]) try { await cleanup(); } catch (error) { errors.push(error.message); }
+            if(collapsedFolderId)await apiPage.evaluate(async id=>{const found=await chrome.bookmarks.get(id).catch(()=>[]);if(found.length){if((await chrome.bookmarks.getChildren(id)).length)throw Error('Refuse nonempty folder cleanup');await chrome.bookmarks.remove(id);}},collapsedFolderId);
+        }, restoreOrdering, () => apiPage.evaluate(async original => {
+            if(Object.hasOwn(original,'showAllOpenTabsInCollapsedFolders'))await chrome.storage.sync.set(original);
+            else await chrome.storage.sync.remove('showAllOpenTabsInCollapsedFolders');
+        },originalCollapsedMode)]) try { await cleanup(); } catch (error) { errors.push(error.message); }
         if (errors.length) { if (primaryError) primaryError.cleanupErrors = errors; else throw Error(`Native scroll cleanup failed: ${errors.join('; ')}`); }
     }
 }
