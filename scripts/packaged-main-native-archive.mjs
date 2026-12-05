@@ -72,10 +72,10 @@ try {
     validateChromeLaunchArguments(await puppeteer.defaultArgs(launch));
     browser = await puppeteer.launch(launch);
     receipt.browserVersion=await browser.version();
-    const process = browser.process();
-    assert.equal(process.spawnfile, CHROME_EXECUTABLE);
-    validateChromeLaunchArguments(process.spawnargs);
-    await inspectChromeProcessRuntime(process.pid);
+    const browserProcess = browser.process();
+    assert.equal(browserProcess.spawnfile, CHROME_EXECUTABLE);
+    validateChromeLaunchArguments(browserProcess.spawnargs);
+    await inspectChromeProcessRuntime(browserProcess.pid);
     const sandboxPage = await browser.newPage();
     await sandboxPage.goto('chrome://sandbox/');
     await sandboxPage.waitForFunction(() => document.querySelector('#sandbox-status tr') && document.querySelector('#evaluation')?.textContent.trim());
