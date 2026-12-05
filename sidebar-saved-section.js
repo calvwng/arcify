@@ -13,7 +13,10 @@ export function observeSavedSectionChanges(api = chrome) {
             'spaceWindowKeys', 'spaceRestoreWindowKeys', 'spaceRecoveryCandidates']);
         const unchangedSchema = key => area === 'local' && key === 'spaceModelVersion' &&
             changes[key]?.oldValue === 2 && changes[key]?.newValue === 2;
-        const bookkeeping = key => (area === 'local' && ['tabLastActivity', 'favoriteContinuity'].includes(key)) ||
+        // Derived Today layout checkpoints do not describe saved bookmark rows.
+        // Still fence in-flight reads; fresh membership and native metadata remain mandatory.
+        const bookkeeping = key => (area === 'local' && ['tabLastActivity', 'favoriteContinuity',
+            'spaceDurableTodayLayout', 'spaceExplicitTodayCheckpoint'].includes(key)) ||
             (area === 'session' && key === 'favoriteContinuityReceipt');
         const relevant = Object.keys(changes).filter(key => area === 'sync' || (!modelKeys.has(key) && !unchangedSchema(key)));
         if (relevant.length) {

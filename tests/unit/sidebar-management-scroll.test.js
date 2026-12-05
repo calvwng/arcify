@@ -35,6 +35,7 @@ Object.defineProperties(window.HTMLElement.prototype, {
         }
     }
 });
+
 window.HTMLElement.prototype.getBoundingClientRect = function () {
     const content = this.closest('.space-content');
     const top = this.classList.contains('tab') ? contentRows(content).indexOf(this) * 30 - content.scrollTop : 0;
@@ -595,5 +596,53 @@ test('a simultaneous rename and bookmark-root replacement cannot reuse the old s
         bookmarks.splice(bookmarks.indexOf(first), 1);
         await onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
         await wait(240);
+    }
+});
+
+test('a passive Today repaint does not detach an unchanged live pin from its collapsed folder', async () => {
+    const pin = bookmarks.find(bookmark => bookmark.id === 'b0');
+    const originalParent = pin.parentId;
+    const folder = { id: 'collapse-focus', parentId: 'p', title: 'Long Folder' };
+    const temporary = { id: 777, windowId: 10, active: false, pinned: false, title: 'Passive Today', url: 'https://today-fixture.test/' };
+    const until = async predicate => {
+        const deadline = Date.now() + 2200;
+        while (!predicate() && Date.now() < deadline) await wait(10);
+        assert(predicate(), 'Timed out waiting for the actual projection to commit');
+    };
+    let observer;
+    folders.push(folder);
+    pin.parentId = folder.id;
+    try {
+        await activate(1);
+        await onMessage.emit({ action: 'arcifyBookmarksChanged' });
+        const projection = () => row(folder.id)?.querySelector(':scope > .folder-collapsed-tabs');
+        await until(() => projection()?.contains(live(1)));
+        const original = live(1), focused = original.querySelector('.tab-close');
+        focused.focus({ preventScroll: true });
+        const detached = [];
+        observer = new window.MutationObserver(records => {
+            for (const record of records) if ([...record.removedNodes].includes(original)) detached.push(record);
+        });
+        observer.observe(projection(), { childList: true });
+        const oldValue = structuredClone(storedSpaces);
+        tabs.push(temporary);
+        storedSpaces[0].temporaryTabs.push(temporary.id);
+        await onChanged.emit({ spaces: { oldValue, newValue: structuredClone(storedSpaces) },
+            spaceDurableTodayLayout: { oldValue: {}, newValue: { generation: 2 } },
+            spaceExplicitTodayCheckpoint: { oldValue: {}, newValue: { generation: 2 } } }, 'local');
+        await until(() => live(temporary.id));
+        await wait(0); // The observer and the refresh's post-render projection both settle.
+        assert.equal(live(1), original, 'The committed saved section must have reused the same live pin');
+        assert.equal(detached.length, 0, 'Detaching and reattaching that exact projected row blurs its real Chromium control');
+        assert.equal(document.activeElement, focused);
+    } finally {
+        observer?.disconnect();
+        pin.parentId = originalParent;
+        folders.splice(folders.indexOf(folder), 1);
+        storedSpaces[0].temporaryTabs = storedSpaces[0].temporaryTabs.filter(id => id !== temporary.id);
+        const index = tabs.indexOf(temporary);
+        if (index >= 0) tabs.splice(index, 1);
+        await onChanged.emit({ spaces: { newValue: structuredClone(storedSpaces) } }, 'local');
+        await refresh();
     }
 });
