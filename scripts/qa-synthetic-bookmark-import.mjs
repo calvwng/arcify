@@ -88,10 +88,16 @@ try{
  try{chooser=await poll(async()=>{try{last=focused();return isOwnedPicker(last)?last:null;}catch(error){last={probeError:String(error)};return null;}},12)}catch(err){await mark('No verified focused Chrome picker',{last,owner,chromePid:browser.process().pid,tree:tool('xwininfo','-root','-tree').slice(0,3500)});throw err;}
  const sameChooser=()=>{const fresh=focused();assert(isOwnedPicker(fresh));assert.equal(fresh.id,chooser.id);assert.equal(fresh.title,chooser.title);assert.equal(fresh.properties,chooser.properties)};
  sameChooser();tool('xdotool','key','ctrl+l');await new Promise(r=>setTimeout(r,250));sameChooser();
- tool('xdotool','type','--clearmodifiers','--delay','8',file);sameChooser();tool('xdotool','key','Return');
- await mark('Selected only generated HTML through verified native dialog',{title:chooser.title});
+ tool('xdotool','type','--clearmodifiers','--delay','12',file);await new Promise(r=>setTimeout(r,1000));sameChooser();
+ // Verify GTK actually received the exact scratch path before activating Open.
+ tool('xdotool','key','ctrl+a','ctrl+c');await new Promise(r=>setTimeout(r,150));sameChooser();
+ assert.equal(tool('xclip','-selection','clipboard','-o'),file);
+ tool('xdotool','key','End');sameChooser();tool('xdotool','key','Return');await new Promise(r=>setTimeout(r,1700));
+ if(isOwnedPicker(focused())){sameChooser();await mark('GTK still had its file chooser after location entry; using Open mnemonic');tool('xdotool','key','alt+o');}
+ await poll(async()=>{try{return Number(focused().id)===Number(owner)}catch{return false}},10);
+ await mark('Exact scratch path verified and native chooser returned to bookmark manager',{title:chooser.title});
  const lookup=()=>sidebar.evaluate(async()=>{const a=(await chrome.bookmarks.search({title:'Sample Migration Space'})).filter(n=>!n.url&&n.title==='Sample Migration Space');if(a.length>1)throw Error('Duplicate fixture folder');return a[0]?.id});
- const folder=await poll(lookup);
+ let folder;try{folder=await poll(lookup);}catch(err){const tree=await sidebar.evaluate(()=>chrome.bookmarks.getTree());await mark('No synthetic folder under expected name after dialog closed',{scratchTree:tree});throw err;}
  const tree=await sidebar.evaluate(async folder=>{const [t]=await chrome.bookmarks.getSubTree(folder);const rows=[];function walk(n,p){for(const c of n.children??[]){const path=[...p,c.title];rows.push({id:c.id,path:path.join('/'),url:c.url??null});walk(c,path)}}walk(t,[]);return rows;},folder);
  await mark('Native imported subtree observed',{rows:tree});assert.deepEqual(tree.map(r=>[r.path,r.url]),expected);
  // Only move the synthetic subtree in this newly created profile.
