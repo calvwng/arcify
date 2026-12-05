@@ -29,7 +29,7 @@ const ALL_CASE_INDICES = Object.freeze([...new Set([...FULL_CASE_INDICES, ...FAV
     ...NATIVE_SPLIT_CASE_INDICES, ...APPEARANCE_ACTION_CASE_INDICES, ...RECOVERY_ACTION_CASE_INDICES,
     ...EXTENDED_ACTION_CASE_INDICES, ...ARCHIVE_ACTION_CASE_INDICES, ...ARCHIVE_REOPEN_CASE_INDICES, ...LITTLE_ARC_CASE_INDICES, ...FOLDER_ACTION_CASE_INDICES])].sort((a, b) => a - b));
 
-const MATCHED_PROJECTION_INDICES=Object.freeze([...Array.from({length:13},(_,index)=>index),42,43]);
+const MATCHED_PROJECTION_INDICES=Object.freeze([...Array.from({length:13},(_,index)=>index),33,42,43]);
 function caseIndicesForMode(mode) {
     if(mode==='matched-projection')return MATCHED_PROJECTION_INDICES;
     assert(mode === 'folder-actions' || mode === 'full' || mode === 'favorite-lifecycle' || mode === 'native-split' || mode === 'appearance-actions' || mode === 'recovery-actions' || mode === 'extended-actions' || mode === 'archive-actions' || mode === 'archive-reopen' || mode === 'move-drag' || mode === 'little-arc',
@@ -49,7 +49,7 @@ export function createPairedChromeRunReport(caseNames, mode = 'full') {
     const expectedCases = indices.map(caseIndex => ({ caseIndex, name: caseIndex === 39 ? NATIVE_SPLIT_CASE_NAME : caseNames[caseIndex] }));
     return {
         runMode: mode,
-        scope: mode === 'matched-projection' ? 'Supplemental exact seven-incumbent paired lifecycle + Today creation/re-pair comparison. Fifteen selected cases; not full paired acceptance.' : mode === 'folder-actions' ? 'Supplemental fresh-profile nested-folder browse and management coverage; this is not overlay, browser-restart or full-suite acceptance.' : mode === 'full' ? 'Full paired-extension suite.' : mode === 'move-drag' ?
+        scope: mode === 'matched-projection' ? 'Supplemental exact seven-incumbent paired lifecycle + Today creation/re-pair comparison. Sixteen selected cases; not full paired acceptance.' : mode === 'folder-actions' ? 'Supplemental fresh-profile nested-folder browse and management coverage; this is not overlay, browser-restart or full-suite acceptance.' : mode === 'full' ? 'Full paired-extension suite.' : mode === 'move-drag' ?
             'Supplemental fresh-profile tab-menu, native Move to New Window and sticky New Tab drag coverage; this is not Little Arc, full-browser restart or full-suite acceptance.' : mode === 'little-arc' ?
             'Supplemental fresh-profile Little Arc exact-tab launch, transfer and missing-controller ordinary-tab fallback after full extension reload; intact-controller recovery remains native-unverified; this is not full-browser restart or full-suite acceptance.' : mode === 'archive-reopen' ?
             'Supplemental fresh-profile Spotlight Archive exact-entry reopen coverage; this is not native-panel opening, archive-actions or full-suite acceptance.' : mode === 'archive-actions' ?
