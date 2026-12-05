@@ -238,6 +238,13 @@ export async function exerciseManagementScroll({ apiPage, nativeSidebar, ui, sna
             return {scroll:sample.scroll,offset:sample.offset,focus:document.activeElement===node};
         });
         assert(collapsedBefore.focus&&collapsedBefore.scroll>0);
+        const nativeBefore=await apiPage.evaluate(async id=>{
+            const trace=[];const storage=(changes,area)=>{if(trace.length<300)trace.push({type:'storage',area,keys:Object.keys(changes)});};
+            const updated=(tabId,change)=>{if(trace.length<300)trace.push({type:'updated',tabId,keys:Object.keys(change)});};
+            const activated=info=>{if(trace.length<300)trace.push({type:'activated',...info});};
+            chrome.storage.onChanged.addListener(storage);chrome.tabs.onUpdated.addListener(updated);chrome.tabs.onActivated.addListener(activated);
+            globalThis.__collapsedNativeTrace={trace,storage,updated,activated};return chrome.tabs.get(id);
+        },projectedTabId);
         const passive=await apiPage.evaluate(fields=>chrome.tabs.create(fields),{windowId:fixture.windowA,url:`${fixture.base}/native-scroll-passive-today`,active:false});
         tabIds.push(passive.id);
         await page.waitForSelector(`.space.active [data-tab-type="temporary"] .tab[data-tab-id="${passive.id}"]`);
@@ -246,6 +253,13 @@ export async function exerciseManagementScroll({ apiPage, nativeSidebar, ui, sna
             const s=globalThis.__nativeCollapsedFocus;s.observer.disconnect();
             return {same:s.node===node,focus:document.activeElement===node,blur:s.blur,detach:s.detach,scroll:s.content.scrollTop,offset:s.header.getBoundingClientRect().top-s.content.getBoundingClientRect().top};
         });
+        const nativeObservation=await apiPage.evaluate(async id=>{
+            const state=globalThis.__collapsedNativeTrace;
+            chrome.storage.onChanged.removeListener(state.storage);chrome.tabs.onUpdated.removeListener(state.updated);chrome.tabs.onActivated.removeListener(state.activated);
+            delete globalThis.__collapsedNativeTrace;return {tab:await chrome.tabs.get(id),trace:state.trace};
+        },projectedTabId);
+        const changedNativeFields=Object.keys({...nativeBefore,...nativeObservation.tab}).filter(key=>JSON.stringify(nativeBefore[key])!==JSON.stringify(nativeObservation.tab[key]));
+        await record({phase:'native-collapsed-focus-before-strict-assertion',before:collapsedBefore,after:collapsedAfter,projectedTabId,passiveTabId:passive.id,changedNativeFields,nativeBefore,nativeAfter:nativeObservation.tab,events:nativeObservation.trace});
         assert.deepEqual({same:collapsedAfter.same,focus:collapsedAfter.focus,blur:collapsedAfter.blur,detach:collapsedAfter.detach},{same:true,focus:true,blur:0,detach:0});
         assert(Math.abs(collapsedAfter.scroll-collapsedBefore.scroll)<=2&&Math.abs(collapsedAfter.offset-collapsedBefore.offset)<=2,'Passive Today refresh must preserve the projected control viewport');
         await active();await record({phase:'native-collapsed-focus-survives-passive-Today',before:collapsedBefore,after:collapsedAfter,projectedTabId,passiveTabId:passive.id});
