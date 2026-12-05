@@ -116,10 +116,11 @@ try {
         assert.equal(registered.enabled, true);
         receipt.package = { id, version: manifest.version };
     } finally { await browserSession.detach(); }
-    const control=await browser.newPage(); await control.goto('chrome-extension://'+id+'/options.html');
-    await control.waitForFunction(()=>!!document.querySelector('#defaultSpaceName option'));
-    await control.bringToFront(); await control.waitForFunction(()=>document.hasFocus());
-    const roots=()=>control.evaluate(async()=>{
+    // Isolate the pending-navigation experiment from the *distinct* real
+    // first-install race. Wait for the normal worker to have written its root
+    // and Space via the existing, read-only welcome page before opening Options.
+    // Do not repair a profile with duplicate roots or create one ourselves.
+    const rootsFrom=page=>page.evaluate(async()=>{
         const roots=(await chrome.bookmarks.search({title:'Arcify'})).filter(r=>!r.url);
         const {spaces}=await chrome.storage.local.get('spaces');
         const folders=[];
@@ -128,8 +129,18 @@ try {
         }
         return {rootIds:roots.map(r=>r.id),folders};
     });
+    receipt.stage='wait through the read-only welcome page for the normal first worker root'; await save();
+    const welcome=await browser.newPage(); await welcome.goto('chrome-extension://'+id+'/installation-onboarding.html');
+    const unique=s=>s.rootIds.length===1&&s.folders.length>0&&s.folders.every(f=>f.parent===s.rootIds[0]);
+    const priorRoot=await poll(()=>rootsFrom(welcome),unique,'normal first worker root before Options',30000);
+    receipt.priorRoot=priorRoot;
+    const control=await browser.newPage(); await control.goto('chrome-extension://'+id+'/options.html');
+    await control.waitForFunction(()=>!!document.querySelector('#defaultSpaceName option'));
+    await control.bringToFront(); await control.waitForFunction(()=>document.hasFocus());
+    const roots=()=>rootsFrom(control);
     receipt.stage='establish a unique native bookmark root before any navigation';
-    const initial=await poll(roots,s=>s.rootIds.length===1&&s.folders.length>0&&s.folders.every(f=>f.parent===s.rootIds[0]),'unique root and valid Space folders',30000);
+    const initial=await poll(roots,unique,'unique root and valid Space folders',30000);
+    assert.deepEqual(initial,priorRoot,'Options must retain the pre-existing native root and folder identity');
     receipt.initialRoot=initial;
     const created=await control.evaluate(async (origin,traced)=>{
         const controller=await chrome.tabs.getCurrent();
