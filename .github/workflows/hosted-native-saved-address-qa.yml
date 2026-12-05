@@ -1,0 +1,66 @@
+name: Hosted native saved-address QA
+on:
+  pull_request:
+    branches: [review/pin-open-saved-address-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  saved-address:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-saved-address-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CI: 'true'
+      ARCIFY_PAIRED_RUN_MODE: move-drag
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out exact QA head
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          path: arcify
+      - name: Check out reviewed Spotlight companion
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          persist-credentials: false
+          path: arcify-spotlight
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install locked dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+      - name: Verify isolated driver and fixture syntax
+        run: |
+          npm test --prefix arcify/scripts/paired-chrome-runtime
+          node --check arcify/scripts/paired-chrome-tab-menu.mjs
+      - name: Build exact product revisions
+        run: |
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+          echo '5d97965b80ef1e173067537ac3d9fcc2e2205d8ff2c0d1e1b160ad1d591da988  arcify/dist/background.js' | sha256sum -c -
+          echo 'e18b6a6fc96c210fdc83ed0a92a8f14e66e69c486b4bc9a05980a0b49cb98637  arcify/dist/sidebar.js' | sha256sum -c -
+      - name: Exercise installed Chrome with its existing namespace sandbox
+        working-directory: arcify
+        # Preserve every existing sandbox and browser identity check.
+        run: |
+          set -o pipefail
+          mkdir -p test-results/paired-chrome-move-drag
+          xvfb-run --auto-servernum npm run test:paired-chrome -- ../arcify-spotlight 2>&1 | tee test-results/paired-chrome-move-drag/runner.log
+      - name: Retain synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-saved-address-${{ github.run_id }}-${{ github.run_attempt }}
+          path: arcify/test-results/paired-chrome-move-drag/
+          if-no-files-found: warn
+          retention-days: 7
