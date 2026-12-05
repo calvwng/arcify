@@ -1,0 +1,57 @@
+import { createServer } from 'node:http';
+import { launchBrowserWithExtension, createSpace } from './helpers/extension-helper.js';
+
+describe('Archive original-Space labels in the packaged sidebar', () => {
+    let server, url, browser;
+    beforeAll(async () => {
+        server = createServer((_request, response) => {
+            response.writeHead(200, { 'Content-Type': 'text/html' });
+            response.end('<title>Same archived page</title>');
+        });
+        await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+        url = `http://127.0.0.1:${server.address().port}/archived`;
+    });
+    afterEach(async () => { await browser?.close(); browser = null; });
+    afterAll(async () => { if (server) await new Promise(resolve => server.close(resolve)); });
+
+    test.each(['Enter', 'Space'])('%s restores only the identically titled entry in the named Space', async key => {
+        const launch = await launchBrowserWithExtension();
+        browser = launch.browser;
+        const page = await createSpace(browser, launch.extensionId, 'Archive Work');
+        await page.bringToFront();
+        const fixture = await page.evaluate(async url => {
+            const { spaces } = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' });
+            const { activeSpaces } = await chrome.storage.session.get('activeSpaces');
+            const { id: windowId } = await chrome.windows.getCurrent();
+            const source = spaces.find(space => space.id === activeSpaces[windowId]);
+            const destination = spaces.find(space => space.id !== source.id);
+            if (!source || !destination) throw new Error('Expected two distinct Spaces');
+            // Preserve the realistic legacy-identical entries; new writes deduplicate URLs.
+            const entries = [source, destination].map((space, index) => ({
+                entryId: index === 0 ? 'archive-keep' : 'archive-chosen',
+                spaceId: space.id, name: 'Same archived page', url, archivedAt: 1000 + index,
+            }));
+            await chrome.storage.local.set({ archivedTabs: entries });
+            return { sourceId: source.id, sourceName: source.name, destinationId: destination.id, destinationName: destination.name };
+        }, url);
+        const shell = `.space[data-space-id="${fixture.sourceId}"]`;
+        await page.waitForSelector(`${shell} .sidebar-button`, { visible: true });
+        await page.click(`${shell} .sidebar-button`);
+        const list = `${shell} .archived-tabs-list`;
+        const chosen = `${list} [data-archive-entry-id="archive-chosen"] button`;
+        await page.waitForSelector(chosen, { visible: true });
+        expect(await page.$$eval(`${list} .archive-space-label`, nodes => nodes.map(node => node.textContent)))
+            .toEqual([`Original Space: ${fixture.sourceName}`, `Original Space: ${fixture.destinationName}`]);
+        const expectedName = `Restore Same archived page to ${fixture.destinationName}`;
+        expect(await page.$eval(chosen, button => button.getAttribute('aria-label'))).toBe(expectedName);
+        await page.focus(chosen);
+        expect(await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))).toBe(expectedName);
+        await page.keyboard.press(key);
+        await page.waitForFunction(async ({ destinationId, url }) => {
+            const { archivedTabs, spaces } = await chrome.storage.local.get(['archivedTabs', 'spaces']);
+            const tabs = (await chrome.tabs.query({})).filter(tab => tab.url === url);
+            return archivedTabs.length === 1 && archivedTabs[0].entryId === 'archive-keep'
+                && tabs.length === 1 && spaces.find(space => space.id === destinationId)?.temporaryTabs.includes(tabs[0].id);
+        }, { polling: 100, timeout: 15000 }, { destinationId: fixture.destinationId, url });
+    });
+});
