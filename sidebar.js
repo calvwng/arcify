@@ -740,7 +740,7 @@ async function adoptStoredSpaces(next, { render = true } = {}) {
         ({ id, name, icon, bookmarkFolderId, spaceBookmarks, temporaryTabs })));
     let needsRender = projection(spaces) !== projection(next);
     const old = spaces;
-    const oldMetadata = new Map(old.map(({ id, name, icon, bookmarkFolderId }) => [id, { name, icon, bookmarkFolderId }]));
+    const oldMetadata = new Map(old.map(s => [s.id, { name: s.name, icon: s.icon }]));
     spaces = next.map(space => {
         const existing = old.find(s => s.id === space.id);
         return existing ? Object.assign(existing, structuredClone(space)) : structuredClone(space);
@@ -781,16 +781,9 @@ async function adoptStoredSpaces(next, { render = true } = {}) {
         if (!previous || previous.name !== space.name || previous.icon !== space.icon) {
             const element = getSpaceElement(space.id);
             if (space.id === activeSpaceId) invalidateArchiveDisplay();
-            if (element && previous?.bookmarkFolderId === space.bookmarkFolderId) {
-                // Same Space and bookmark root: keep the live scroll container
-                // so the normal row repaint can retain its visible anchor.
-                updateSpaceHeader(element, space);
-                if (element.querySelector('.archived-tabs-popup.visible')) setArchivePopupOpen(element, false);
-            } else {
-                disposeEditorsInElement(element);
-                element?.remove();
-                createSpaceElement(space);
-            }
+            disposeEditorsInElement(element);
+            element?.remove();
+            createSpaceElement(space);
         }
     }
     restoreViewport();
@@ -942,15 +935,6 @@ async function getOwnedTabs(spaceId) {
     return selectWindowSpaceTabs(space, await chrome.tabs.query({ windowId: currentWindow.id }), currentWindow.id, globalIds);
 }
 
-function updateSpaceHeader(element, space) {
-    const glyph = getSpaceIcon(space.icon)?.glyph;
-    const icon = element.querySelector('.space-icon');
-    icon.textContent = glyph || '';
-    icon.hidden = !glyph;
-    const input = element.querySelector('.space-name');
-    if (input.value !== space.name) input.value = space.name;
-}
-
 function createSpaceElement(space) {
     Logger.log('Creating space element for:', space.id);
     const spaceElement = spaceTemplate.content.cloneNode(true);
@@ -958,7 +942,9 @@ function createSpaceElement(space) {
     spaceContainer.dataset.spaceId = space.id;
     spaceContainer.style.display = space.id === activeSpaceId ? 'flex' : 'none';
     spaceContainer.dataset.spaceUuid = space.id;
-    updateSpaceHeader(spaceContainer, space);
+    const spaceIcon = spaceContainer.querySelector('.space-icon');
+    spaceIcon.textContent = getSpaceIcon(space.icon)?.glyph || '';
+    spaceIcon.hidden = !getSpaceIcon(space.icon);
     spaceContainer.querySelector('.space-name').setAttribute('aria-keyshortcuts', 'Shift+F10');
 
     if (space.id === activeSpaceId) applySpaceTheme(document, space);
@@ -995,6 +981,7 @@ function createSpaceElement(space) {
 
     // Set up space name input
     const nameInput = spaceElement.querySelector('.space-name');
+    nameInput.value = space.name;
     let spaceEditSession = null;
     nameInput.addEventListener('focus', () => {
         if (!spaceEditSession) spaceEditSession = editorSessions.begin('space', space.id);

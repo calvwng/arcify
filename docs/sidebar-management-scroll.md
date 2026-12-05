@@ -24,10 +24,6 @@ synchronous DOM mutations, after asynchronous reads have finished. It restores
 the first surviving identity at its previous visual offset, accounting for
 native scroll anchoring and clamping to the new content extent. Folder anchors
 use the header rectangle rather than the rectangle spanning all their children.
-Renaming the current Space or changing its icon updates the existing header
-when its identity and bookmark root are unchanged. That keeps the scroll
-container attached so a simultaneous bookmark change still follows the same
-anchor, without automatically revealing the current tab.
 
 A replaced focused row control follows the same bookmark identity. Close Tab
 and Remove Pin are the same management-control role even though their classes
@@ -47,8 +43,7 @@ focus across either event ordering, without retaining stale rows after repaint.
   sidebar with its DOM and Chrome event listeners. It exercises live bookmark
   close, saved bookmark removal, temporary-tab close, repeated bottom clamping,
   focus, background-first membership updates, delayed reads, loading events,
-  genuine activation, activation before row adoption, and Space name/icon edits
-  preserving the visible anchor through metadata and bookmark refresh.
+  genuine activation and activation before row adoption.
 - `node --test tests/unit/sidebar-viewport.test.js` covers nested-folder anchors,
   native anchoring, replaced focus controls, collapsed-folder focus exclusion,
   unrelated focus, deleted anchors, superseded reveal and hidden-row expansion.

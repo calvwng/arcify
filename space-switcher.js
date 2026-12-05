@@ -64,10 +64,7 @@ export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, ac
             button.dataset.spaceId = space.id;
             applySpaceSwitcherTheme(document, button, space);
             button.draggable = true;
-            if (space.id === getActiveSpaceId()) {
-                button.classList.add('active');
-                button.setAttribute('aria-current', 'true');
-            }
+            button.classList.toggle('active', space.id === getActiveSpaceId());
             button.setAttribute('aria-label', `Switch to space ${space.name}`);
             button.setAttribute('aria-keyshortcuts', 'Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Shift+F10');
             button.title = `${space.name}\nDrag to reorder. Keyboard: Alt+Shift+Left or Right. Right-click or Shift+F10 for Space options.`;
