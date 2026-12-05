@@ -52,13 +52,30 @@ do {
 }while((Get-Date) -lt $end)
 if($owned.Count -ne 1){$diag=@($cand | Where-Object {$_.Current.ClassName -eq '#32770' -and (IsChromeFamily $_.Current.ProcessId)} | ForEach-Object {"$($_.Current.ClassName):$($_.Current.Name); process=$($_.Current.ProcessId); owner=$([OwnedChromeWindow]::GetWindow([IntPtr]$_.Current.NativeWindowHandle,4))"}); throw ('No exactly owned Open dialog for synthetic browser. Its windows: '+($diag -join ', '))}
 $dlg=$owned[0]
-$allEl=@($dlg.FindAll($scope::Descendants,$all))
-$fn=@($allEl | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::ComboBox -and $_.Current.AutomationId -eq '1148'})
-if($fn.Count -eq 1){$edits=@($fn[0].FindAll($scope::Descendants,$all) | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit})}
-elseif($fn.Count -eq 0){$edits=@($allEl | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit -and $_.Current.Name -match '^File name:?'})}
-else{throw 'Multiple file name controls'}
-if($edits.Count -ne 1){throw 'No unique editable file name'}
-$buttons=@(Buttons $dlg);if($buttons.Count -ne 1){throw 'No unique visible Open command'}
+# Common Item Dialog controls may populate after the window appears.
+$readyDeadline=(Get-Date).AddSeconds(10)
+do {
+ if(-not (VerifyOwner $dlg)){throw 'Owner changed while awaiting file controls'}
+ $allEl=@($dlg.FindAll($scope::Descendants,$all))
+ $fn=@($allEl | Where-Object {$_.Current.AutomationId -eq '1148' -or ($_.Current.Name.Replace('&','').TrimEnd(':') -eq 'File name' -and ($_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit -or $_.Current.ControlType -eq [Windows.Automation.ControlType]::ComboBox))})
+ $fields=@{}
+ foreach($parent in $fn){
+  $candidates=@($parent)
+  $candidates+=@($parent.FindAll($scope::Descendants,$all) | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit})
+  foreach($field in $candidates){
+   [object]$valPattern=$null
+   if($field.Current.IsEnabled -and $field.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$valPattern) -and -not $valPattern.Current.IsReadOnly){$fields[($field.GetRuntimeId() -join ',')]=$field}
+  }
+ }
+ $edits=@($fields.Values | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit});if($edits.Count -eq 0){$edits=@($fields.Values)}
+ $buttons=@(Buttons $dlg)
+ if($edits.Count -eq 1 -and $buttons.Count -eq 1){break}
+ Start-Sleep -Milliseconds 200
+}while((Get-Date) -lt $readyDeadline)
+if($edits.Count -ne 1 -or $buttons.Count -ne 1){
+ $summary=@($allEl | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit -or $_.Current.ControlType -eq [Windows.Automation.ControlType]::ComboBox -or $_.Current.Name -match 'File name|^Open$'} | ForEach-Object {"$($_.Current.ControlType.ProgrammaticName)/$($_.Current.AutomationId)/$($_.Current.Name)"})
+ throw ("No uniquely identified file-field/Open pair: "+($summary -join ', '))
+}
 if(-not (VerifyOwner $dlg)){throw 'Owner changed before fixture selection'}
 $v=$edits[0].GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
 $v.SetValue($Sample)
