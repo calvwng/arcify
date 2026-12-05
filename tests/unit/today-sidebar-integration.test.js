@@ -1289,6 +1289,42 @@ test('return probe real sidebar Ctrl/Shift moves the same two Today tabs both wa
  }
 });
 
+test('an exact repeated activation of the still-active Today tab preserves a fresh two-row selection before its menu', async () => {
+    const destination = { id: 'duplicate-activation-target', name: 'Duplicate activation target', color: 'green', bookmarkFolderId: 'duplicate-activation-root', temporaryTabs: [], spaceBookmarks: [] };
+    storedSpaces.push(destination); folders.push({ id: destination.bookmarkFolderId, parentId: 'root', title: destination.name });
+    await publishSpaces();
+    clear(); event(document.querySelector('#spaceSwitcher button[data-space-id="alpha"]'), 'click'); await wait(300); await refresh();
+    try {
+        await activate(5); // establish a genuinely different prior active tab
+        event(live(3), 'click'); await activate(3);
+        event(live(4), 'click', { ctrlKey: true }); assert.deepEqual(selected(), [3, 4]);
+        await chrome.tabs.onActivated.emit({ tabId: 3, windowId: 10 }); await wait(30);
+        assert.deepEqual(selected(), [3, 4], 'No changed active tab or window: keep the fresh pair');
+        await context(4); event(menuItem('moveTodayTabsToSpace'), 'click');
+        assert.match(document.querySelector('.today-move-hint').textContent, /Move 2 tabs/);
+        // Once an operation is frozen, preserve the existing fail-closed rule.
+        await chrome.tabs.onActivated.emit({ tabId: 3, windowId: 10 }); await wait(30);
+        assert.deepEqual(selected(), [], 'A late event invalidates a frozen operation');
+        clear();
+        event(live(3), 'click', { ctrlKey: true }); event(live(4), 'click', { ctrlKey: true });
+        assert.deepEqual(selected(), [3, 4]);
+        await activate(5); assert.deepEqual(selected(), [], 'A different native activation must clear a batch');
+        await activate(3);
+        event(live(3), 'click', { ctrlKey: true }); event(live(4), 'click', { ctrlKey: true });
+        assert.deepEqual(selected(), [3, 4]);
+        // A stale same-ID notification cannot preserve a batch if the native
+        // active-tab read already contradicts it.
+        for (const tab of tabs) if (tab.windowId === 10) tab.active = tab.id === 5;
+        await chrome.tabs.onActivated.emit({ tabId: 3, windowId: 10 }); await wait(30);
+        assert.deepEqual(selected(), [], 'Contradictory native active-tab read invalidates the pair');
+        await activate(5);
+    } finally {
+        clear(); storedSpaces = storedSpaces.filter(space => space.id !== destination.id);
+        folders.splice(folders.findIndex(folder => folder.id === destination.bookmarkFolderId), 1);
+        await publishSpaces(); await refresh();
+    }
+});
+
 test('return probe focus loss before opening menu reduces a prior batch to the context row',async()=>{
  clear();event(document.querySelector('#spaceSwitcher button[data-space-id="alpha"]'),'click');await wait(300);await refresh();event(live(3),'click');await activate(3);event(live(4),'click',{ctrlKey:true});assert.deepEqual(selected(),[3,4]);
  window.dispatchEvent(new window.Event('blur'));assert.deepEqual(selected(),[]);
