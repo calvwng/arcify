@@ -1,0 +1,160 @@
+{
+  "spaceContinuityStamp": null,
+  "spaceModelVersion": 2,
+  "spaceRankCheckpoint": {
+    "fingerprint": "931b1e0401ccc9a9d83fca12e3d8ac8124dbade44286ca2c9b818adda31e06cc",
+    "ranks": [],
+    "version": 1
+  },
+  "spaceTabSnapshot": [
+    {
+      "nameOverride": {
+        "name": "W1 First",
+        "originalDomain": "same.test"
+      },
+      "order": 0,
+      "section": "temporaryTabs",
+      "spaceId": "blue",
+      "tabId": 1,
+      "tabIndex": 0,
+      "url": "https://same.test/f",
+      "windowKey": "aa30cdec-c0d8-4c1e-b628-b6f9ed6523dd"
+    },
+    {
+      "order": 1,
+      "section": "temporaryTabs",
+      "spaceId": "blue",
+      "tabId": 3,
+      "tabIndex": 2,
+      "url": "https://g.test/",
+      "windowKey": "aa30cdec-c0d8-4c1e-b628-b6f9ed6523dd"
+    },
+    {
+      "nameOverride": {
+        "name": "W1 Second",
+        "originalDomain": "same.test"
+      },
+      "order": 0,
+      "section": "temporaryTabs",
+      "spaceId": "red",
+      "tabId": 2,
+      "tabIndex": 1,
+      "url": "https://same.test/f",
+      "windowKey": "aa30cdec-c0d8-4c1e-b628-b6f9ed6523dd"
+    },
+    {
+      "nameOverride": {
+        "name": "W2 Only",
+        "originalDomain": "same.test"
+      },
+      "order": 1,
+      "section": "temporaryTabs",
+      "spaceId": "red",
+      "tabId": 4,
+      "tabIndex": 0,
+      "url": "https://same.test/f",
+      "windowKey": "c73d842d-36f3-49ae-b501-0794a4dadd15"
+    },
+    {
+      "order": 0,
+      "section": "temporaryTabs",
+      "spaceId": "home",
+      "tabId": 5,
+      "tabIndex": 1,
+      "url": "https://h.test/",
+      "windowKey": "c73d842d-36f3-49ae-b501-0794a4dadd15"
+    }
+  ],
+  "spaceWindowSnapshot": [
+    {
+      "key": "aa30cdec-c0d8-4c1e-b628-b6f9ed6523dd",
+      "tabs": [
+        {
+          "index": 0,
+          "pinned": false,
+          "url": "https://same.test/f"
+        },
+        {
+          "index": 1,
+          "pinned": false,
+          "url": "https://same.test/f"
+        },
+        {
+          "index": 2,
+          "pinned": false,
+          "url": "https://g.test/"
+        }
+      ]
+    },
+    {
+      "key": "c73d842d-36f3-49ae-b501-0794a4dadd15",
+      "tabs": [
+        {
+          "index": 0,
+          "pinned": false,
+          "url": "https://same.test/f"
+        },
+        {
+          "index": 1,
+          "pinned": false,
+          "url": "https://h.test/"
+        }
+      ]
+    }
+  ],
+  "spaces": [
+    {
+      "bookmarkFolderId": "blue",
+      "color": "blue",
+      "id": "blue",
+      "name": "Blue",
+      "spaceBookmarks": [],
+      "spaceUuid": "blue",
+      "temporaryTabs": [
+        1,
+        3
+      ]
+    },
+    {
+      "bookmarkFolderId": "red",
+      "color": "blue",
+      "id": "red",
+      "name": "Red",
+      "spaceBookmarks": [],
+      "spaceUuid": "red",
+      "temporaryTabs": [
+        2,
+        4
+      ]
+    },
+    {
+      "bookmarkFolderId": "home",
+      "color": "blue",
+      "id": "home",
+      "name": "Home",
+      "spaceBookmarks": [],
+      "spaceUuid": "home",
+      "temporaryTabs": [
+        5
+      ]
+    }
+  ],
+  "tabNameOverridesById": {
+    "1": {
+      "name": "W1 First",
+      "originalDomain": "same.test"
+    },
+    "2": {
+      "name": "W1 Second",
+      "originalDomain": "same.test"
+    },
+    "4": {
+      "name": "W2 Only",
+      "originalDomain": "same.test"
+    }
+  },
+  "todayOrderRepresentation": {
+    "inverted": true,
+    "version": 1
+  }
+}

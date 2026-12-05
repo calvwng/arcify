@@ -4,9 +4,9 @@ export function requestTabEdit(document, { action, value = '', saved = false, si
     if (signal?.aborted || document.getElementById('tabEditDialog')) return Promise.resolve(null);
     const previousFocus = document.activeElement;
     const overlay = document.createElement('div'); overlay.id = 'tabEditDialog'; overlay.className = 'today-folder-dialog';
-    const form = document.createElement('form'); form.setAttribute('role', 'dialog'); form.setAttribute('aria-modal', 'true'); form.setAttribute('aria-labelledby', 'tabEditHeading');
+    const form = document.createElement('form'); form.setAttribute('role', 'dialog'); form.setAttribute('aria-modal', 'true'); form.setAttribute('aria-labelledby', 'tabEditHeading'); form.setAttribute('aria-describedby', 'tabEditDescription');
     const heading = document.createElement('h2'); heading.id = 'tabEditHeading'; heading.textContent = action === 'editUrl' ? 'Edit pinned URL' : saved ? 'Rename pin' : 'Rename tab';
-    const description = document.createElement('p'); description.textContent = action === 'editUrl'
+    const description = document.createElement('p'); description.id = 'tabEditDescription'; description.textContent = action === 'editUrl'
         ? 'Changes the saved URL for future opens and Back to Pinned URL. Your open tab stays on its current page.'
         : saved ? 'Changes this saved pin’s name in this Space.' : 'Sets an Arcify tab name. Leave blank to use the page title.';
     const label = document.createElement('label'); label.htmlFor = 'tabEditValue'; label.textContent = action === 'editUrl' ? 'Saved URL' : 'Name';
@@ -20,8 +20,10 @@ export function requestTabEdit(document, { action, value = '', saved = false, si
     return new Promise(resolve => {
         let settled = false;
         const finish = result => {
-            if (settled) return; settled = true; signal?.removeEventListener('abort', abort); overlay.remove();
-            if (previousFocus?.isConnected) previousFocus.focus?.({ preventScroll: true });
+            if (settled) return; settled = true; signal?.removeEventListener('abort', abort);
+            const ownedFocus = overlay.contains(document.activeElement) || document.activeElement === document.body;
+            overlay.remove();
+            if (ownedFocus && previousFocus?.isConnected) previousFocus.focus?.({ preventScroll: true });
             resolve(result);
         };
         const abort = () => finish(null);
@@ -49,6 +51,7 @@ export function createTabMenuActions({ document, getContext, sendRequest, showSt
             if (pending || selectionCount > 1) return;
             pending = true; begin(); let attempted = false;
             const editor = ['rename', 'editUrl'].includes(action) && !useCurrent ? new AbortController() : null;
+            const origin = editor && document.activeElement;
             if (editor) editController = editor;
             const request = async (verb, extra = {}) => {
                 if (verb === 'moveToNewWindow' && !validate()) throw new Error('This selection changed. Reopen its menu before moving.');
@@ -65,7 +68,9 @@ export function createTabMenuActions({ document, getContext, sendRequest, showSt
                 let extra = {};
                 if (action === 'rename' || action === 'editUrl') {
                     const current = await request('describe');
-                    if (editor?.signal.aborted) return;
+                    // A lookup can outlive the row or the user's interest in it. Never
+                    // open an old editor on a replacement row or steal newer focus.
+                    if (editor && (editor.signal.aborted || document.activeElement !== origin || !validate())) return;
                     const value = useCurrent ? current.currentUrl : await requestTabEdit(document, { action, saved: Boolean(target.bookmarkId), value: action === 'rename' ? current.title : current.url, signal: editor?.signal });
                     if (value === null) return;
                     if (useCurrent && !value) throw new Error('This tab has no current URL.');

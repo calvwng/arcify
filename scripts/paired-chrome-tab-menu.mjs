@@ -409,6 +409,52 @@ export async function exerciseTabMenuActions({ apiPage, nativeSidebar, newTabPag
         await item('rename'); await sidebar.page.waitForSelector('#tabEditDialog', { visible: true }); const beforeClosedName = await read(); const closedName = `Closed renamed ${nonce}`; await edit(closedName); await settled();
         const afterClosedName = await awaitProof(beforeClosedName, assertTabMenuSavedEdit, { bookmarkId: seeded.closed.id, field: 'title', value: closedName, spaceId: space.id }, 'closed same-URL pin title remains independent');
         await titleRendered(pin(seeded.closed.id), closedName); await titleRendered(pin(seeded.live.id), renamedPin);
+        // Exercise the real keyboard path on the closed twin, not the active
+        // browser tab or the other pin sharing its saved address.
+        const editorOrigin = pin(seeded.closed.id);
+        for (const [action, name, description, key] of [
+            ['rename', 'Rename pin', 'Changes this saved pin’s name in this Space.', 'Escape'],
+            ['editUrl', 'Edit pinned URL', 'Changes the saved URL for future opens and Back to Pinned URL. Your open tab stays on its current page.', 'Enter']
+        ]) {
+            const before = await read();
+            const proof = await ui(sidebar.page, `Open ${action} with keyboard and inspect native accessibility`, async () => {
+                await sidebar.page.focus(editorOrigin);
+                assert(await sidebar.page.$eval(editorOrigin, node => document.activeElement === node));
+                await sidebar.page.keyboard.down('Shift');
+                try { await sidebar.page.keyboard.press('F10'); } finally { await sidebar.page.keyboard.up('Shift'); }
+                await sidebar.page.waitForSelector('#tab-context-menu', { visible: true });
+                const count = await sidebar.page.$$eval('#tab-context-menu [role=menuitem]', nodes => nodes.length);
+                await sidebar.page.keyboard.press('Home');
+                for (let i = 0; i < count; i++) {
+                    if (await sidebar.page.evaluate(() => document.activeElement?.dataset.action) === action) break;
+                    await sidebar.page.keyboard.press('ArrowDown');
+                }
+                assert.equal(await sidebar.page.evaluate(() => document.activeElement?.dataset.action), action);
+                await sidebar.page.keyboard.press('Enter');
+                const dialog = await sidebar.page.waitForSelector('#tabEditDialog [role=dialog]', { visible: true });
+                assert(dialog);
+                try {
+                    const accessibility = await sidebar.page.accessibility.snapshot({ root: dialog, interestingOnly: false });
+                    assert.equal(accessibility?.role, 'dialog');
+                    assert.equal(accessibility?.name, name);
+                    assert.equal(accessibility?.description, description);
+                    assert.equal(await sidebar.page.evaluate(() => document.activeElement?.id), 'tabEditValue');
+                    await sidebar.page.keyboard.type('-discarded');
+                    if (key === 'Enter') {
+                        await sidebar.page.keyboard.press('Tab');
+                        assert.equal(await sidebar.page.evaluate(() => document.activeElement?.id), 'tabEditCancel');
+                    }
+                    await sidebar.page.keyboard.press(key);
+                    return { role: accessibility.role, name: accessibility.name, description: accessibility.description };
+                } finally { await dialog.dispose(); }
+            });
+            await settled();
+            await sidebar.page.waitForFunction(selector => document.querySelector(selector) === document.activeElement,
+                { polling: 50 }, editorOrigin);
+            const after = await read();
+            assertTabMenuCancelled(before, after);
+            await checkpoint('keyboard-editor-cancel', { action, originBookmarkId: seeded.closed.id, accessibility: proof, before, after });
+        }
         await openEditor(pin(seeded.closed.id), 'editUrl'); const beforeUrlCancel = await read();
         await ui(sidebar.page, 'Type saved URL then cancel without changing the pin', async () => {
             const input = await sidebar.page.$('#tabEditValue'); assert(input);
@@ -424,6 +470,20 @@ export async function exerciseTabMenuActions({ apiPage, nativeSidebar, newTabPag
         await capture('tab-menu-closed-pin-url-edited'); await checkpoint('closed-pin-edits', { beforeName: beforeClosedName, afterName: afterClosedName, beforeUrl: beforeClosedUrl, afterUrl: afterClosedUrl });
 
         await ui(pinPage, 'Deliberately navigate source away from its saved pin URL', async () => { await pinPage.goto(`${base}/away`); await pinPage.type('#page-state', '-away-kept'); });
+        const backFavicon = `${pin(seeded.live.id)} .tab-favicon.pinned-back`;
+        await sidebar.page.waitForSelector(backFavicon, { visible: true });
+        const beforeFavicon = await read();
+        assert.equal(findTab(beforeFavicon, pinTabId).url, `${base}/away`);
+        assert.equal(findTab(beforeFavicon, pinTabId).active, true);
+        await menu(backFavicon);
+        const openedFavicon = await read();
+        assertTabMenuCancelled(beforeFavicon, openedFavicon);
+        await ui(pinPage, 'Click the current page, not a sidebar row, to dismiss the pin menu', () => pinPage.click('#page-state'));
+        await sidebar.page.waitForFunction(() => !document.querySelector('#tab-context-menu'), { polling: 50 });
+        const afterFavicon = await read();
+        assertTabMenuCancelled(beforeFavicon, afterFavicon);
+        assert.equal(await pinPage.evaluate(() => document.activeElement?.id), 'page-state');
+        await checkpoint('right-click-navigated-pin-favicon', { before: beforeFavicon, opened: openedFavicon, after: afterFavicon });
         await openEditor(pin(seeded.live.id), 'editUrl'); const beforeLiveUrl = await read(); await edit(`${base}/edited`); await settled();
         const afterLiveUrl = await awaitProof(beforeLiveUrl, assertTabMenuSavedEdit, { bookmarkId: seeded.live.id, field: 'url', value: `${base}/edited`, spaceId: space.id }, 'live URL save does not navigate/reload existing source page');
         assert.equal(afterLiveUrl.snapshot.tabs.find(tab => tab.id === pinTabId)?.title, `Tab Menu away ${nonce}`);
