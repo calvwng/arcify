@@ -1,13 +1,14 @@
 import { isSplitPinUrl } from './split-pin-identity.js';
 import { assertNotTransient, isTransientTab } from './transient-safety.js';
-import { getSpaceBookmarkById } from './space-bookmarks.js';
+import { getSpaceBookmarkById, observeSpaceBookmarkRemoval } from './space-bookmarks.js';
 import { readTodayOrderInverted } from './today-order.js';
 import { isStartupLauncherTab } from './startup-launcher-tab.js';
 import { Utils } from './utils.js';
 import { assertNotNativeSplit } from './native-split-safety.js';
 import { removeSavedSpacePin } from './space-pin-actions.js';
+import { canOpenSavedAddress } from './pinned-return-url.js';
 
-const ACTIONS = new Set(['describe', 'rename', 'editUrl', 'copyLink', 'mute', 'duplicate', 'removePin']);
+const ACTIONS = new Set(['describe', 'rename', 'editUrl', 'copyLink', 'mute', 'duplicate', 'removePin', 'openSavedAddress']);
 const id = value => typeof value === 'string' && value.length > 0 && value.length <= 256;
 const integer = value => Number.isSafeInteger(value) && value > 0;
 const stale = () => new Error('This tab or pin changed. Reopen its menu and try again.');
@@ -79,7 +80,7 @@ export async function runTabMenuActionCore(store, request, { beforeWrite = null,
             : { url: tab.url || tab.pendingUrl || '', alias: aliases[tabId]?.name || '' };
         if (['rename', 'editUrl'].includes(action) && JSON.stringify(request.expected) !== JSON.stringify(expected)) throw stale();
         getSpace();
-        return { space, bookmark, tab, expected, title: bookmark?.title || aliases[tabId]?.name || tab?.title || '', url: bookmark?.url || tab?.url || tab?.pendingUrl || '', muted: Boolean(tab?.mutedInfo?.muted) };
+        return { space, bookmark, tab, binding, expected, title: bookmark?.title || aliases[tabId]?.name || tab?.title || '', url: bookmark?.url || tab?.url || tab?.pendingUrl || '', muted: Boolean(tab?.mutedInfo?.muted) };
     }
     let target = await resolve();
     if (isSplitPinUrl(target.bookmark?.url) && !['describe', 'rename', 'removePin'].includes(action)) throw new Error('This action does not apply to a saved Split View.');
@@ -134,6 +135,55 @@ export async function runTabMenuActionCore(store, request, { beforeWrite = null,
             return { tabId: live.id };
         } catch (error) {
             throw new Error(`The duplicate was created, but its Space assignment could not be confirmed. Check tab ${duplicate.id} before trying again. ${error.message}`);
+        }
+    }
+    if (action === 'openSavedAddress') {
+        const expected = request.expected;
+        const check = ({ tab, bookmark, binding }) => {
+            if (!tab || !bookmark || tab.discarded === true || tab.status !== 'complete' || tab.pendingUrl !== undefined ||
+                !expected || typeof expected !== 'object' || Array.isArray(expected) ||
+                Object.keys(expected).length !== 2 || expected.currentUrl !== tab.url || expected.savedUrl !== bookmark.url ||
+                binding?.pinnedUrl !== bookmark.url || !canOpenSavedAddress(tab.url, bookmark.url)) throw stale();
+            assertNotNativeSplit(tab);
+        };
+        check(target);
+        // No source navigation, duplication, unpin or rebinding. Chrome makes
+        // the separate tab active; omit index/opener so it cannot bisect a pair.
+        const bookmarkFence = observeSpaceBookmarkRemoval('The saved pin changed before opening its address. Reopen its menu.');
+        try {
+            await store.readTodayPlacement({ getOrder: readTodayOrderInverted });
+            await guard();
+            target = await resolve(); check(target); bookmarkFence.assertUnchanged();
+        } finally { bookmarkFence.stop(); }
+        transition.attempted = true;
+        let opened;
+        try {
+            opened = await chrome.tabs.create({ windowId, url: target.bookmark.url, active: true });
+        } catch {
+            throw new Error('Opening the saved address was not confirmed. Check for a new tab before trying again.');
+        }
+        transition.committed = true;
+        if (!integer(opened?.id) || opened.id === tabId || opened.windowId !== windowId) {
+            throw new Error('Chrome did not confirm the new tab. Check the tab strip before trying again.');
+        }
+        try {
+            const binding = await Utils.getPinnedTabState(opened.id);
+            const live = await chrome.tabs.get(opened.id);
+            const space = getSpace();
+            assertNotTransient(store, { windowId, tab: live });
+            if (binding?.bookmarkId || live.id !== opened.id || live.windowId !== windowId || live.pinned || live.incognito ||
+                live.groupId !== -1 || store.isGlobalTab?.(live.id) || isStartupLauncherTab(live) ||
+                store.spaces.some(item => item.spaceBookmarks?.includes(live.id) || item.temporaryTabs?.includes(live.id))) throw stale();
+            assertNotNativeSplit(live);
+            store.insertCreatedToday(space, live);
+            transition.membershipCommitted = true;
+            await store.persist({ skipGroupSync: true });
+            await guard();
+            if (!getSpace().temporaryTabs.includes(live.id) || store.spaces.some(item => item.spaceBookmarks?.includes(live.id) ||
+                item.id !== spaceId && item.temporaryTabs?.includes(live.id))) throw stale();
+            return { tabId: live.id };
+        } catch (error) {
+            throw new Error(`A new tab opened, but its placement in Today was not confirmed. Check tab ${opened.id} before trying again. ${error.message}`);
         }
     }
     if (action === 'removePin') {

@@ -39,14 +39,14 @@ export async function getSpaceBookmarkById(space, bookmarkId) {
 
 // Removal callers keep this observation through their final native/ownership
 // reads. Any ancestor may move during traversal, including away and back.
-export function observeSpaceBookmarkRemoval() {
+export function observeSpaceBookmarkRemoval(changedMessage = 'The saved pin bookmark context changed during removal.') {
     const events = [chrome.bookmarks.onMoved, chrome.bookmarks.onRemoved, chrome.bookmarks.onChanged];
     if (events.some(event => !event?.addListener || !event.removeListener)) throw new Error('Bookmark change observation is unavailable.');
     let changed = false;
     const invalidate = () => { changed = true; };
     for (const event of events) event.addListener(invalidate);
     return {
-        assertUnchanged() { if (changed) throw new Error('The saved pin bookmark context changed during removal.'); },
+        assertUnchanged() { if (changed) throw new Error(changedMessage); },
         stop() { for (const event of events) event.removeListener(invalidate); }
     };
 }

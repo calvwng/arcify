@@ -119,3 +119,42 @@ test('Move to New Window rejects changed selection at dispatch without sending a
  const f=fixture();let valid=true;const action=f.actions(target,{validate:()=>valid}).moveToNewWindow;valid=false;await action();
  assert.deepEqual(f.calls,[]);assert.match(f.statuses.at(-1),/selection changed/);
 });
+
+test('Open saved URL captures the exact live pin and its two observed addresses', async () => {
+    const f = fixture(), pin = { ...target, bookmarkId: 'pin', parentId: 'root' };
+    const savedAddress = { currentUrl: 'https://current.test/form', savedUrl: 'https://saved.test/' };
+    const action = f.actions(pin, { savedAddress }).openSavedAddress;
+    await Promise.all([action(), action()]);
+    assert.deepEqual(f.calls, [{ type: 'tabMenuAction', ...pin, action: 'openSavedAddress', expected: savedAddress }]);
+    assert.match(f.statuses.at(-1), /original pinned tab is still open/);
+    assert.equal(f.counts().refreshes, 1);
+    assert.equal(f.actions(target, { savedAddress }).openSavedAddress, undefined);
+    const closed = { ...pin }; delete closed.tabId;
+    assert.equal(f.actions(closed, { savedAddress }).openSavedAddress, undefined);
+    assert.equal(f.actions(pin, { savedAddress: { currentUrl: 'https://saved.test/?same', savedUrl: 'https://saved.test/' } }).openSavedAddress, undefined);
+    const captured = f.actions(pin, { savedAddress, validate: () => false }).openSavedAddress;
+    await captured(); assert.equal(f.calls.length, 1);
+});
+
+test('a cancelled pin editor does not swallow the next adjacent new-tab action', async () => {
+    const f = fixture(), pin = { ...target, bookmarkId: 'pin', parentId: 'root' };
+    const savedAddress = { currentUrl: 'https://current.test/form', savedUrl: 'https://saved.test/' };
+    let release;
+    f.setResult(new Promise(resolve => { release = resolve; }));
+    const actions = f.actions(pin, { savedAddress });
+    const old = actions.editUrl();
+    f.actions.cancelEdit();
+    await tick();
+    f.setResult({ success: true });
+    try {
+        await actions.openSavedAddress();
+        assert.deepEqual(f.calls.map(c => c.action), ['describe', 'openSavedAddress']);
+        assert.equal(f.document.getElementById('tabEditDialog'), null);
+    } finally {
+        // A later transport rejection should not revive the dismissed editor
+        // or report its stale spinner/status over the valid subsequent action.
+        release({ success: false, error: 'Late obsolete reply' }); await old;
+    }
+    assert.match(f.statuses.at(-1), /original pinned tab is still open/);
+    assert.deepEqual(f.counts(), { begins: 2, ends: 2, refreshes: 1 });
+});
