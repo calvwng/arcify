@@ -1,4 +1,4 @@
-name: Native archive decision trace and uninstrumented replication
+name: Bounded first-install archive root screen
 on:
   pull_request:
     branches: [review/observed-auto-archive-20261205]
@@ -6,54 +6,83 @@ on:
 permissions:
   contents: read
 jobs:
-  native-archive:
-    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-archive-decision-trace-20261205'
+  screen:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/first-install-root-screen-20261205'
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 14
     strategy:
       fail-fast: false
       matrix:
-        arm: [passive, no-page-alarm]
-        trace: ['true', 'false']
+        lane: [baseline, readonly]
     env:
       CI: 'true'
       ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
-      ARCIFY_ARCHIVE_STAGE_TRACE: ${{ matrix.trace }}
-      ARCIFY_ARCHIVE_ARM: ${{ matrix.arm }}
+      ARCIFY_ARCHIVE_ARM: no-page-alarm
+      ARCIFY_ROOT_LANE: ${{ matrix.lane }}
       PUPPETEER_SKIP_DOWNLOAD: 'true'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+      - name: Fetch the exact readonly candidate from this fork only
+        if: matrix.lane == 'readonly'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: b4920593d62f85071e07d821f9c38b9346e531fd
+          path: candidate-input
+          sparse-checkout: localstorage.js
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
-      - name: Install locked dependencies and build exact candidate
+      - name: Verify source and build both identified variants
         run: |
           set -eu
           test "$(git rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          want=e4343761df9012b59b94ecdfe892aa600582ac7e4af9f8463aed0cdff1bf9ec7
+          if test "$ARCIFY_ROOT_LANE" = readonly; then
+            test "$(git -C candidate-input rev-parse HEAD)" = b4920593d62f85071e07d821f9c38b9346e531fd
+            test "$(git hash-object candidate-input/localstorage.js)" = 9cdcc7e299861936070f3674c0b3622991fa3cba
+            cp candidate-input/localstorage.js localstorage.js
+            want=3a1a103cf313cb033b2743e2b56a97ce37156abb54dd9c4ae4b1ef9be711b767
+          fi
           npm ci
           npm ci --prefix scripts/paired-chrome-runtime
           npm test --prefix scripts/paired-chrome-runtime
           node --check scripts/packaged-natural-archive.mjs
           npm run build
-          echo 'e4343761df9012b59b94ecdfe892aa600582ac7e4af9f8463aed0cdff1bf9ec7  dist/background.js' | sha256sum --check
-      - name: Instrument decision points only in the traced profiles
-        if: matrix.trace == 'true'
+          echo "$want  dist/background.js" | sha256sum --check
+          if test "$ARCIFY_ROOT_LANE" = baseline; then node scripts/instrument-archive-decisions.mjs && npm run build; fi
+      - name: Screen bounded fresh synthetic profiles, then run one native alarm case per arm
         run: |
           set -eu
-          node --check scripts/instrument-archive-decisions.mjs
-          node scripts/instrument-archive-decisions.mjs
-          node --check background.js
-          npm run build
-      - name: Run regular alarm with the native sandbox
-        run: xvfb-run --auto-servernum node scripts/packaged-natural-archive.mjs
-      - name: Retain synthetic checkpoint
+          mkdir -p test-results/archive-root-screen
+          export ARCIFY_ROOT_LIMIT=6 ARCIFY_ARCHIVE_STAGE_TRACE=true
+          if test "$ARCIFY_ROOT_LANE" = readonly; then export ARCIFY_ROOT_LIMIT=4 ARCIFY_ARCHIVE_STAGE_TRACE=false; fi
+          for n in $(seq 1 "$ARCIFY_ROOT_LIMIT"); do
+            export ARCIFY_ROOT_ATTEMPT="$n"
+            rc=0; xvfb-run --auto-servernum node scripts/packaged-natural-archive.mjs || rc=$?
+            f=test-results/archive-periodic-qa/receipt.json
+            cp "$f" "test-results/archive-root-screen/profile-$n.json"
+            if test "$rc" = 75; then jq -e '.status=="screened-single-root" and (.rootScreen.naturalRoots|length)==1' "$f" >/dev/null; continue; fi
+            if test "$ARCIFY_ROOT_LANE" = readonly; then
+              test "$rc" = 0
+              jq -e '.status=="passed" and .productIdentical and (.rootScreen.naturalRoots|length)==1 and .outcome.pinnedControlSurvived' "$f" >/dev/null
+            else
+              # This lane tests refusal, NOT successful product archiving.
+              test "$rc" = 1
+              jq -e '.status=="failed" and .error=="No exact native closure and recoverable row within bounded natural alarm window" and (.terminal.rootIds|length)>1 and ([.latest.trace.stages[] | select(.stage=="writer-refusal" and .where=="ambiguous-or-wrong-root" and (.roots|length)>1)] | length)>0 and .latest.guard.pinned and (.latest.targetArchived|length)==0' "$f" >/dev/null
+            fi
+            exit 0
+          done
+          exit 1
+      - name: Retain synthetic receipts, including every screened profile
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: natural-archive-${{ matrix.arm }}-trace-${{ matrix.trace }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: test-results/archive-periodic-qa/receipt.json
+          name: archive-root-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/archive-root-screen/*.json
           if-no-files-found: warn
           retention-days: 7

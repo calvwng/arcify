@@ -20,7 +20,10 @@ const scratch = await mkdtemp(path.join(os.tmpdir(), 'arcify-observed-auto-archi
 const extension = path.join(scratch, 'extension'), userDataDir = path.join(scratch, 'profile');
 const dist = path.join(root, 'dist');
 const traced=process.env.ARCIFY_ARCHIVE_STAGE_TRACE==='true'; assert(['true','false'].includes(process.env.ARCIFY_ARCHIVE_STAGE_TRACE));
-const baselineWorkerDigest='e4343761df9012b59b94ecdfe892aa600582ac7e4af9f8463aed0cdff1bf9ec7';
+const screenLane=process.env.ARCIFY_ROOT_LANE, attempt=Number(process.env.ARCIFY_ROOT_ATTEMPT), limit=Number(process.env.ARCIFY_ROOT_LIMIT);
+assert(['baseline','readonly'].includes(screenLane)); assert(Number.isInteger(attempt)&&attempt>0&&attempt<=limit&&limit<=6);
+const baselineWorkerDigest=screenLane==='readonly'?'3a1a103cf313cb033b2743e2b56a97ce37156abb54dd9c4ae4b1ef9be711b767':'e4343761df9012b59b94ecdfe892aa600582ac7e4af9f8463aed0cdff1bf9ec7';
+const screened=new Error('Independent fresh profile has one natural Arcify root');
 const arm = process.env.ARCIFY_ARCHIVE_ARM; assert(['passive','space-read','no-page-alarm'].includes(arm));
 const receipt = { schema: 'arcify-natural-archive-localization-v2', arm, traced, baselineWorkerDigest, sourceCommit: process.env.ARCIFY_TEST_HEAD,
     status: 'running', checks: [], notes: [], alarmDeliveries: [] };
@@ -156,7 +159,17 @@ try {
     const baseline=await poll(observe,s=>s.target?.url===origin+'/ordinary' && s.target.status==='complete' && s.guard?.url===origin+'/pinned-control' && s.guard.status==='complete' && s.owners.length===1,'inactive ordinary owned Today tab and native pinned control',30000);
     assert.equal(baseline.enabled,false); assert.equal(baseline.stamp,null); assert.deepEqual(baseline.active,[created.controller]);
     assert.equal(baseline.target.pinned,false); assert.equal(baseline.guard.pinned,true); assert.equal(baseline.targetArchived.length,0); assert.equal(baseline.guardArchived,0);
-    receipt.baseline=baseline; receipt.stage='enable one-minute archive using the normal Options UI'; await save();
+    receipt.baseline=baseline;
+    const screen=await terminalRead();receipt.rootScreen={lane:screenLane,attempt,limit,naturalRoots:screen.rootIds,kind:'natural'};
+    assert(screen.rootIds.length>=1,'No bookmark root after a uniquely owned Today setup');
+    if(screen.rootIds.length===1 && attempt<limit)throw screened;
+    if(screenLane==='baseline' && screen.rootIds.length===1){
+      // Explicit synthetic calibration only; never count this as a naturally reproduced defect.
+      receipt.rootScreen.kind='seeded-calibration';
+      receipt.rootScreen.added=await control.evaluate(async()=> (await chrome.bookmarks.create({title:'Arcify'})).id);
+    }
+    if(screenLane==='readonly')assert.equal(screen.rootIds.length,1,'The read-only candidate unexpectedly began with ambiguous bookmark roots');
+    receipt.stage='enable one-minute archive using the normal Options UI'; await save();
     // The interval control is disabled when the feature is off; enable first.
     assert.equal(await control.$eval('#autoArchiveEnabled',e=>e.checked),false);
     await control.click('label.toggle-label[for="autoArchiveEnabled"]'); await control.locator('#autoArchiveIdleMinutes').fill('1');
@@ -206,6 +219,6 @@ try {
     }
     assert(passed,'No exact native closure and recoverable row within bounded natural alarm window');
     assert.deepEqual(await inventory(extension),receipt.inventory); receipt.status='passed';await save();
-} catch(error){receipt.status='failed';receipt.error=error.message;receipt.errorStack=error.stack;process.exitCode=1;}
+ } catch(error){if(error===screened){receipt.status='screened-single-root';process.exitCode=75;}else{receipt.status='failed';receipt.error=error.message;receipt.errorStack=error.stack;process.exitCode=1;}}
 finally{if(terminalRead)try{receipt.terminal=await terminalRead();}catch(e){receipt.terminalError=String(e?.message??e).slice(0,180);}try{await browser?.close();await rm(scratch,{recursive:true,force:true});}finally{server.close();await save();}}
 console.log(JSON.stringify({arm,status:receipt.status,outcome:receipt.outcome,error:receipt.error}));
