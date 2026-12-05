@@ -48,9 +48,9 @@ export async function exerciseDirectHandoff({flow,apiPage,ui,poll,read,trace,res
  },{t,c,w,sibling,interrupt:arm==='interrupt'});
  await save('armed');
  await ui(flow.page,'One trusted Open in Space click',async()=>{
-   assert.match(await frame.$eval('#review',el=>el.textContent),/^Open in /);await frame.click('#review');
+   await ready('#review');await frame.$eval('#review',el=>el.addEventListener('click',e=>{window.__directPress={trusted:e.isTrusted,label:el.textContent};},{capture:true,once:true}));assert.match(await frame.$eval('#review',el=>el.textContent),/^Open in /);await frame.click('#review');
  });
- await poll(()=>apiPage.evaluate(async({t,w})=>(await chrome.tabs.get(t)).windowId===w,{t,w}),Boolean,'same page attached to selected window');
+ try{await poll(()=>apiPage.evaluate(async({t,w})=>(await chrome.tabs.get(t)).windowId===w,{t,w}),Boolean,'same page attached to selected window');}catch(e){const observed={click:await frame.evaluate(()=>window.__directPress||null).catch(()=>null),header:await view().catch(()=>null),messages:(await trace()).filter(x=>x.type==='external').map(x=>({action:x.data?.message?.action,outcome:x.data?.response?.status||x.data?.response?.code})),page:await apiPage.evaluate(async id=>{const z=await chrome.tabs.get(id);return {windowId:z.windowId,active:z.active};},t),native:await details()};await save('placement did not attach',observed);console.log('MISSED_PLACEMENT '+JSON.stringify(observed));throw e;}
  // Observe only; no replay even when the race is missed or the outcome is ambiguous.
  await new Promise(done=>setTimeout(done,1200));
  const after=await read(), events=await trace(), native=await details(), afterDraft=await flow.page.evaluate(readPage);
