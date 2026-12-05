@@ -29,6 +29,49 @@ test('global archive popup preserves same-URL rows across Spaces and renders nam
     assert.deepEqual([...f.list().children].map(node => node.dataset.archiveEntryId), ['one', 'two']);
     assert.equal(f.list().children[0].querySelector('.tab-title-display').textContent, '<b>Archived</b>');
 });
+test('identical archived titles show original Spaces; button activation restores only the selected exact entry', async () => {
+    const f = fixture();
+    const spaces = [{ id: 's', bookmarkFolderId: 'folder', name: 'Personal' },
+        { id: 'another-space', bookmarkFolderId: 'another-folder', name: '<b>Work</b>' }];
+    await showArchivedTabsPopup('s', () => spaces);
+    const [personal, work] = f.list().children;
+    assert.equal(personal.querySelector('.archive-space-label').textContent, 'Original Space: Personal');
+    assert.equal(work.querySelector('.archive-space-label').textContent, 'Original Space: <b>Work</b>');
+    assert.equal(f.list().querySelector('b'), null);
+    assert.equal(work.querySelector('button').getAttribute('aria-label'), 'Restore <b>Archived</b> to <b>Work</b>');
+    // A native button click also represents the browser's Enter/Space activation.
+    f.click(work.querySelector('button')); await tick();
+    assert.equal(f.requests.length, 1);
+    assert.deepEqual(f.requests[0][0], entry('two', 'another-space'));
+    assert.equal(f.requests[0][1].bookmarkFolderId, 'another-folder');
+    assert.equal(f.list().children.length, 1);
+    assert.equal(f.list().children[0].dataset.archiveEntryId, 'one');
+});
+test('reopening the popup uses the current Space name without altering archived records', async () => {
+    const f = fixture(), work = { id: 'another-space', bookmarkFolderId: 'another-folder', name: 'Work' };
+    await showArchivedTabsPopup('s', () => [work]);
+    assert.equal(f.list().children[1].querySelector('.archive-space-label').textContent, 'Original Space: Work');
+    work.name = 'Design';
+    await showArchivedTabsPopup('s', () => [work]);
+    assert.equal(f.list().children[1].querySelector('.archive-space-label').textContent, 'Original Space: Design');
+    assert.equal(f.requests.length, 0);
+});
+test('missing, mismatched, ambiguous and unnamed original Spaces are not guessed from the active Space', async () => {
+    for (const spaces of [
+        [], null, [{ id: 'another-space', bookmarkFolderId: 'folder', name: 'Wrong folder' }],
+        [{ id: 'another-space', bookmarkFolderId: 'another-folder', name: 'First' }, { id: 'another-space', bookmarkFolderId: 'other', name: 'Second' }],
+        [{ id: 'another-space', bookmarkFolderId: 'another-folder', name: 'First' }, { id: 'other', bookmarkFolderId: 'another-folder', name: 'Second' }],
+        [{ id: 'another-space', bookmarkFolderId: 'another-folder', name: 'First' }, { bookmarkFolderId: 'another-folder' }],
+        [{ id: 'another-space', bookmarkFolderId: 'another-folder', name: '   ' }],
+    ]) {
+        const f = fixture(); await showArchivedTabsPopup('s', () => spaces);
+        const row = f.list().children[1];
+        assert.equal(row.querySelector('.archive-space-label').textContent, 'Original Space: unknown');
+        assert.equal(row.querySelector('button').getAttribute('aria-label'), 'Restore <b>Archived</b> (original Space unknown)');
+        assert.equal(row.dataset.archiveEntryId, 'two');
+        assert.equal(f.requests.length, 0);
+    }
+});
 test('pending reopen keeps exact row visible and suppresses double clicks until confirmation', async () => {
     const f = fixture(); let resolve; f.hooks.restore = () => new Promise(done => { resolve = done; });
     await showArchivedTabsPopup('s'); const row = f.list().children[0];

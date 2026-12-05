@@ -400,7 +400,27 @@ export function showTabContextMenu(x, y, tab, isPinned, isBookmarkOnly, tabEleme
     activeTabContextMenuCleanup = closeMenu;
 }
 
-export async function showArchivedTabsPopup(activeSpaceId) {
+// Sidebar Space metadata is presentation only. Only show a current name when the
+// archived descriptor's Space and folder identify one sidebar Space. Never use
+// this index to authorize a reopen or change the archived entry sent to the store.
+function archiveSpaceLabels(spaces) {
+    const byId = new Map(), seenFolders = new Set(), sharedFolders = new Set();
+    for (const space of Array.isArray(spaces) ? spaces : []) {
+        if (!space) continue;
+        if (typeof space.id === 'string' && space.id) {
+            byId.set(space.id, byId.has(space.id) ? null : space);
+        }
+        if (seenFolders.has(space.bookmarkFolderId)) sharedFolders.add(space.bookmarkFolderId);
+        seenFolders.add(space.bookmarkFolderId);
+    }
+    return (spaceId, folderId) => {
+        const space = byId.get(spaceId);
+        return typeof folderId === 'string' && folderId && space?.bookmarkFolderId === folderId
+            && !sharedFolders.has(folderId) && typeof space.name === 'string' ? space.name.trim() : '';
+    };
+}
+
+export async function showArchivedTabsPopup(activeSpaceId, getSpaces = () => []) {
     const spaceElement = document.querySelector(`[data-space-id="${activeSpaceId}"]`);
     const popup = spaceElement.querySelector('.archived-tabs-popup');
     const list = popup.querySelector('.archived-tabs-list');
@@ -482,11 +502,15 @@ export async function showArchivedTabsPopup(activeSpaceId) {
     } else {
         message.textContent = '';
         list.style.display = 'block';
+        const originalSpaceName = archiveSpaceLabels(getSpaces());
         allArchived.forEach(({ entry: archivedTab, bookmarkFolderId }) => {
             const item = document.createElement('div');
             item.className = 'tab archived-item';
             item.dataset.archiveEntryId = archivedTab.entryId;
-            item.title = `${archivedTab.name}\n${archivedTab.url}\nArchived: ${new Date(archivedTab.archivedAt).toLocaleString()}`;
+            const title = typeof archivedTab.name === 'string' && archivedTab.name.trim() ? archivedTab.name : (archivedTab.url || 'Archived tab');
+            const spaceName = originalSpaceName(archivedTab.spaceId, bookmarkFolderId);
+            const spaceLabel = spaceName ? `Original Space: ${spaceName}` : 'Original Space: unknown';
+            item.title = `${title}\n${archivedTab.url}\n${spaceLabel}\nArchived: ${new Date(archivedTab.archivedAt).toLocaleString()}`;
 
             const favicon = document.createElement('img');
             favicon.src = Utils.getFaviconUrl(archivedTab.url);
@@ -497,17 +521,22 @@ export async function showArchivedTabsPopup(activeSpaceId) {
             details.className = 'tab-details';
             const titleSpan = document.createElement('span');
             titleSpan.className = 'tab-title-display';
-            titleSpan.textContent = archivedTab.name;
+            titleSpan.textContent = title;
             details.appendChild(titleSpan);
+            const destination = document.createElement('span');
+            destination.className = 'tab-domain-display archive-space-label';
+            destination.textContent = spaceLabel;
+            details.appendChild(destination);
 
             const restoreButton = document.createElement('button');
             restoreButton.innerHTML = RESTORE_ICON;
             restoreButton.className = 'tab-restore';
-            restoreButton.setAttribute('aria-label', 'Restore archived tab');
+            restoreButton.type = 'button';
+            restoreButton.setAttribute('aria-label', spaceName
+                ? `Restore ${title} to ${spaceName}` : `Restore ${title} (original Space unknown)`);
             restoreButton.style.marginLeft = 'auto';
             let restoring = false;
             const requestId = crypto.randomUUID();
-            item.dataset.archiveEntryId = archivedTab.entryId;
             item.addEventListener('click', async (e) => {
                 e.stopPropagation();
                 if (restoring || !item.isConnected || !list.contains(item)) return;

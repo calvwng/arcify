@@ -21,6 +21,8 @@ Existing sidebar Utils functions use the authenticated `archiveStore` internal m
 
 `view(windowId)` returns that source context and the global list of `{entry, bookmarkFolderId}` descriptors. An unchanged legacy object without `entryId` resolves only if its entire remaining record has exactly one match. URL-only removal is no longer accepted. Full-array replacement requires the complete expected prior snapshot, preventing a stale sidebar from erasing concurrent additions.
 
+The sidebar shows the current name of each entry's original Space under its title, including when that Space is not active. “Original Space: unknown” means the current sidebar metadata cannot uniquely match both the recorded Space and its captured folder; it does not redirect a restore to the active Space. The keyboard-accessible restore button names the entry and its known destination. These labels are display-only: reopening still uses the exact original entry and the store's checks, never the displayed name.
+
 A stale ordinary sidebar row has no archived timestamp or entry identity. Its old first-URL fallback now asks the user to choose the exact entry in the existing archive popup. It never guesses among archived rows or rebuilds a pin.
 
 ## Reopen lifecycle
