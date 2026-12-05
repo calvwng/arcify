@@ -79,7 +79,7 @@ async function setup(identity) {
 for (const [label, identity, held] of [
     ['rotated proven pairing epoch', newEpoch, true], ['no recovered identity', null, true],
     ['unchanged old epoch control', oldEpoch, false]
-]) test('native projection after ' + label + ': complete incumbent identity matters', async () => {
+]) test('native projection after ' + label + ': stale versus current binding controls the projection gate', async () => {
     const { f, fresh, ledger, originals } = await setup(identity);
     const epochs = await explicitTodayEpochs(f.store);
     const gate = () => pendingLayoutWindowIds(f.store, f.tabs, epochs);
@@ -96,6 +96,9 @@ for (const [label, identity, held] of [
     // This is a projection-boundary test, not a replacement for the browser creation test.
     fresh.temporaryTabs.push(added.id);
     assert(!ledger.cohorts.some(c => c.signature.some(slot => slot.url === added.url)));
+    assert(!explicitTodayOwner(f.store, added), 'a canonical new tab is not yet an explicit current witness');
+    const targetIds = new Set(f.tabs.filter(t => t.windowId === target).map(t => t.id));
+    const targetGroupIds = new Set(f.groups.filter(g => g.windowId === target).map(g => g.id));
     const membership = copy(f.store.spaces);
     const baselineLedger = copy(f.store.durableLayout);
     assert.deepEqual(baselineLedger, ledger);
@@ -110,6 +113,11 @@ for (const [label, identity, held] of [
     assert(!withheld.has(20));
     assert(f.tabs.find(t => t.id === 201).groupId >= 0, 'other windows still project');
     if (held) {
+        const targetWrites = f.effects.filter(([op, arg]) =>
+            op === 'group' && (arg.createProperties?.windowId === target || targetGroupIds.has(arg.groupId) || arg.tabIds.some(id => targetIds.has(id))) ||
+            op === 'move' && [].concat(arg).some(id => targetIds.has(id)) ||
+            ['groupMove', 'groupUpdate'].includes(op) && targetGroupIds.has(arg));
+        assert.deepEqual(targetWrites, [], 'a withheld window receives no native grouping, ordering or metadata write');
         assert.deepEqual(originals.map(t => t.groupId), [61, 61, 61, 61, 61, 62, 62]);
         assert(!Object.keys(f.session.spaceGroupProjection).some(key => key.endsWith(':' + target)));
     }
