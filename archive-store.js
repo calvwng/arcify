@@ -3,7 +3,7 @@ import { observeArchiveCreate } from './archive-create-settlement.js';
 import { getSpaceBookmarkFolder } from './space-bookmarks.js';
 import { isStartupLauncherTab, isStartupLauncherUrl } from './startup-launcher-tab.js';
 import { isPracticeUrl } from './tour-practice.js';
-import { assertNotNativeSplit } from './native-split-safety.js';
+import { assertNotNativeSplit, hasNativeSplit } from './native-split-safety.js';
 import { isSafeUrl } from './spotlight-bridge-protocol.js';
 import { Utils } from './utils.js';
 
@@ -88,12 +88,13 @@ export class ArchiveStore {
     add(entry) { return this.run(() => this.addUnlocked(entry)); }
     archive(request, options) { return this.run(() => this.archiveUnlocked(request, options)); }
     reopen(request) { return this.run(() => this.reopenUnlocked(request)); }
-    async listUnlocked() {
+    async listUnlocked() { return (await this.readEntriesUnlocked()).entries; }
+    async readEntriesUnlocked() {
         const stored = (await chrome.storage.local.get(ARCHIVE_KEY))[ARCHIVE_KEY];
         const value = stored === undefined ? [] : stored;
         const entries = migrateArchiveEntries(value);
         if (!same(value, entries)) await chrome.storage.local.set({ [ARCHIVE_KEY]: entries });
-        return entries;
+        return { entries, absent: stored === undefined };
     }
     async initializeClaimsUnlocked() {
         const sessionId = (await chrome.storage.session.get(ARCHIVE_SESSION_KEY))[ARCHIVE_SESSION_KEY];
@@ -125,15 +126,16 @@ export class ArchiveStore {
         await chrome.storage.local.set({ [ARCHIVE_KEY]: entries.filter(value => value.entryId !== entry.entryId) });
         return { entryId: entry.entryId };
     }
-    async addUnlocked(data, { beforeWrite = async () => {} } = {}) {
+    async addUnlocked(data, { beforeWrite = async () => {}, onAdded } = {}) {
         if (!record(data) || !data.url || !data.name || !data.spaceId || isStartupLauncherUrl(data.url)) return null;
-        const entries = await this.listUnlocked();
+        const { entries, absent } = await this.readEntriesUnlocked();
         const existing = entries.find(entry => entry.url === data.url);
         if (existing) return { entry: existing, added: false };
         const entry = { ...copy(data), entryId: crypto.randomUUID(), archivedAt: Date.now() };
         const next = [...entries, entry].sort((a, b) => b.archivedAt - a.archivedAt).slice(0, 100);
         await beforeWrite();
         await chrome.storage.local.set({ [ARCHIVE_KEY]: next });
+        onAdded?.(absent ? undefined : entries, next);
         return { entry, added: true };
     }
     space(spaceId, bookmarkFolderId) {
@@ -407,7 +409,8 @@ export class ArchiveStore {
                 { tabId: claim.tabId, entryId: entry.entryId, consumed: false });
         } finally { settlement?.stop(); }
     }
-    async archiveUnlocked(request, { automatic = false, protectedUrlKeys = new Set() } = {}) {
+    async archiveUnlocked(request, { automatic = false, protectedUrlKeys = new Set(), isStillIdle } = {}) {
+        const autoRevoked = new Error('Automatic archive eligibility changed.');
         const resolve = async () => {
             const { tabId, windowId, spaceId, bookmarkFolderId, url } = request;
             assertNotTransient(this.store, { windowId, tabId });
@@ -417,17 +420,48 @@ export class ArchiveStore {
             const tab = await chrome.tabs.get(tabId), owners = locations(this.store, tabId);
             assertNotTransient(this.store, { windowId, tab });
             if (!tab || tab.id !== tabId || tab.windowId !== windowId || tab.url !== url
-                || tab.pendingUrl && tab.pendingUrl !== url || tab.incognito || tab.pinned
+                || tab.incognito || tab.pinned
                 || this.store.isGlobalTab(tab) || isStartupLauncherTab(tab) || owners.length !== 1 || owners[0].space.id !== spaceId) stale();
+            const pendingNavigation = tab.pendingUrl && tab.pendingUrl !== url;
+            if (pendingNavigation && !(automatic && isStillIdle && owners[0].section === 'temporaryTabs')) stale();
+            // Only the alarm supplies this cancellation guard. Joining a native
+            // split after its queued check also revokes an unissued close: use
+            // the same exact pre-close rollback as a last-moment activation.
+            if (automatic && isStillIdle && (hasNativeSplit(tab) || tab.active || tab.audible || !isStillIdle(tab))) throw autoRevoked;
             assertNotNativeSplit(tab);
             if (automatic && (this.store.favoriteStore?.recovery?.protects(tab) || tab.active || tab.audible || owners[0].section === 'spaceBookmarks' || bindings[tabId]?.bookmarkId
                 || [tab.url, tab.pendingUrl].some(value => value && protectedUrlKeys.has(Utils.getPinnedUrlKey(value))))) stale();
+            // A proven change local to this still-exact owned native tab: a
+            // pending navigation (not a committed new URL) cancels an unissued
+            // automatic close. Shared identity and protected state were checked
+            // first. Use the existing exact compensation, never catch generic stale.
+            if (pendingNavigation) throw autoRevoked;
             return tab;
         };
-        const tab = await resolve();
-        const result = await this.addUnlocked({ url: tab.url, name: tab.title || tab.url, spaceId: request.spaceId }, { beforeWrite: resolve });
-        if (!result) return { archived: false };
-        await resolve();
+        let tab, result, inserted;
+        try {
+            tab = await resolve();
+            result = await this.addUnlocked({ url: tab.url, name: tab.title || tab.url, spaceId: request.spaceId }, {
+                beforeWrite: resolve,
+                onAdded: automatic && isStillIdle ? (before, after) => { inserted = { before, after }; } : undefined
+            });
+            if (!result) return { archived: false };
+            await resolve();
+        } catch (error) {
+            if (error !== autoRevoked) throw error;
+            if (inserted) {
+                // The native close has NOT been dispatched. Inside the sole
+                // archive writer's queue, reverse only our exact committed
+                // insertion (including a row evicted by the cap). Never touch
+                // a deduped entry, divergent data or an uncertain native close.
+                const current = (await chrome.storage.local.get(ARCHIVE_KEY))[ARCHIVE_KEY];
+                if (!same(current, inserted.after)) fail('ARCHIVE_ROLLBACK_CONFLICT',
+                    'Automatic archive was cancelled. The tab was kept open; changed archive history was not overwritten.');
+                if (inserted.before === undefined) await chrome.storage.local.remove(ARCHIVE_KEY);
+                else await chrome.storage.local.set({ [ARCHIVE_KEY]: inserted.before });
+            }
+            return { archived: false };
+        }
         await chrome.tabs.remove(tab.id);
         this.store.forgetTab(tab.id);
         await this.store.persist();
