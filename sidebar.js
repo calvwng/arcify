@@ -3631,6 +3631,7 @@ async function handleTabRemove(tabId) {
 // Prevent overlapping membership changes for the same tab.
 const processingTabMoves = new Set();
 const activationSequenceByWindow = new Map();
+const observedActivationTabByWindow = new Map();
 let latestActivationWindowId = null;
 let activationEventSequence = 0;
 let latestAcceptedActivationSequence = 0;
@@ -3643,12 +3644,15 @@ function handleTabActivated(activeInfo) {
     // cancel this panel's still-current pending activation.
     const activationSequence = (activationSequenceByWindow.get(activeInfo.windowId) || 0) + 1;
     activationSequenceByWindow.set(activeInfo.windowId, activationSequence);
+    const previousObservedTabId = observedActivationTabByWindow.get(activeInfo.windowId);
+    observedActivationTabByWindow.set(activeInfo.windowId, activeInfo.tabId);
     if (isCreatingSpace) {
         Logger.log('Skipping tab creation handler - space is being created');
         return;
     }
     const completeSelectionActivation = bookmarkSelection.captureActivation();
-    const completeTodayActivation = todayActivationSelection.consume(activeInfo) || todaySelection.captureActivation();
+    const ownedTodayActivation = todayActivationSelection.consume(activeInfo);
+    const completeTodayActivation = ownedTodayActivation || todaySelection.captureActivation();
     chrome.windows.getCurrent({ populate: false }, async (currentWindow) => {
         if (activeInfo.windowId !== currentWindow.id
             || activationSequence !== activationSequenceByWindow.get(activeInfo.windowId)
@@ -3663,8 +3667,15 @@ function handleTabActivated(activeInfo) {
         latestAcceptedActivationSequence = eventSequence;
         Logger.log('Tab activated:', activeInfo);
         completeSelectionActivation();
-        completeTodayActivation();
         const activeTabChanged = activeChromeTabId !== activeInfo.tabId;
+        // A contiguous duplicate of the already accepted local active tab is
+        // not a second navigation. Do not erase a fresh Today pair before its
+        // menu opens, but keep the conservative frozen-operation invalidation.
+        const duplicateBeforeMenu = !ownedTodayActivation && !activeTabChanged
+            && latestActivationWindowId === activeInfo.windowId
+            && previousObservedTabId === activeInfo.tabId && !pendingActiveSpaceId
+            && !editorSessions.isActive() && !document.getElementById('tab-context-menu');
+        if (!duplicateBeforeMenu) completeTodayActivation();
         activeChromeTabId = activeInfo.tabId;
         latestActivationWindowId = activeInfo.windowId;
         let authoritativeSpaces, latestWindow, activeTabs;
@@ -3674,13 +3685,22 @@ function handleTabActivated(activeInfo) {
                 chrome.windows.getCurrent({ populate: false }),
                 chrome.tabs.query({ windowId: activeInfo.windowId, active: true })
             ]);
-        } catch (error) { Logger.warn('Activation refresh deferred:', error); return; }
+        } catch (error) {
+            if (duplicateBeforeMenu) completeTodayActivation();
+            Logger.warn('Activation refresh deferred:', error); return;
+        }
         // The authoritative read can complete after another activation or after
         // this panel moves. Guard every ensuing Space, DOM and reveal effect.
         if (activationSequence !== activationSequenceByWindow.get(activeInfo.windowId)
             || eventSequence !== latestAcceptedActivationSequence
             || latestActivationWindowId !== activeInfo.windowId || activeChromeTabId !== activeInfo.tabId
-            || latestWindow.id !== activeInfo.windowId || activeTabs[0]?.id !== activeInfo.tabId) return;
+            || latestWindow.id !== activeInfo.windowId || activeTabs[0]?.id !== activeInfo.tabId) {
+            // If the read contradicts the presumed duplicate, retire only the
+            // selection still current for this notification.
+            if (duplicateBeforeMenu && activationSequence === activationSequenceByWindow.get(activeInfo.windowId)
+                && eventSequence === latestAcceptedActivationSequence) completeTodayActivation();
+            return;
+        }
         paintLinkedSplitForPane(activeInfo.tabId);
         const spaceWithTab = authoritativeSpaces.find(space =>
             space.spaceBookmarks.includes(activeInfo.tabId) ||

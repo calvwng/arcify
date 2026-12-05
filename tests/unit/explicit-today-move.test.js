@@ -80,13 +80,22 @@ test('new browser epoch cannot replay numeric IDs as explicit identity; next exp
     const request={...f.request,spaceId:source,bookmarkFolderId:`${source}-root`,destinationSpaceId:target,destinationBookmarkFolderId:`${target}-root`,entries:ids.map(tabId=>({tabId,url:`https://selected.test/${tabId}`}))};
     await moveTodayTabsToSpace(cold,request);for(const id of ids)assert.equal(owner(cold.spaces,id),target);
 });
-test('unrelated native tab can recover its historical record sharing an explicitly moved URL',async()=>{
+for(const hasHistoricalStrip of [true,false])test(hasHistoricalStrip
+    ? 'unrelated native tab can recover its historical record sharing an explicitly moved URL'
+    : 'the same explicitly moved duplicate cannot give an unrelated bound tab a missing historical identity',async()=>{
     const f=await setup();await f.move();
     const record=f.store.restoreQueue.find(r=>r.url==='https://selected.test/106');
     const tab={id:900,windowId:90,url:record.url,index:0,pinned:false,incognito:false};
+    assert.equal(f.store.savedWindows.some(w=>w.key===record.windowKey),false);
+    // The positive case has a complete one-occurrence inventory. The original
+    // unmodified input (no saved strip) is now the explicit negative control:
+    // its manually bound key alone cannot exclude a missing duplicate ordinal.
+    if(hasHistoricalStrip)f.store.savedWindows.push({key:record.windowKey,tabs:[{index:0,url:record.url,pinned:false}]});
     f.tabs.push(tab);f.store.liveTabs.set(tab.id,tab);f.store.restoreWindowKeys.set(90,record.windowKey);
-    f.store.track(tab);assert.equal(owner(f.store.spaces,900),'target');
-    assert.equal(f.store.restoreQueue.length,f.history.length-1);assert.equal(owner(f.store.spaces,106),'target');
+    f.store.track(tab);assert.equal(owner(f.store.spaces,900),hasHistoricalStrip?'target':'source');
+    assert.equal(f.store.restoreQueue.length,f.history.length-Number(hasHistoricalStrip));
+    if(!hasHistoricalStrip)assert.deepEqual(f.store.restoreQueue,f.history);
+    assert.equal(owner(f.store.spaces,106),'target');
     assert.equal(f.store.explicitToday.has(900),false);
 });
 test('historical metadata stays historical and current names stay bound to exact live tab',async()=>{
