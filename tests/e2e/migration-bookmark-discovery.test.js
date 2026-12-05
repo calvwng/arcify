@@ -49,7 +49,46 @@ describe('Migration of an existing bookmark tree into the Arcify sidebar', () =>
         (await chrome.storage.local.get('spaces')).spaces.find(s => s.bookmarkFolderId === folder).id, fixture.folder);
       if (pass === 0) savedSpaceId = spaceId;
       expect(spaceId).toBe(savedSpaceId);
-      await page.click(`#spaceSwitcher button[data-space-id="${spaceId}"]`);
+      // The switcher can replace its chip DOM as discovery/persistence settles.
+      // Wait for the actual intended chip to be connected, stable and hit-testable
+      // before sending exactly one pointer click. A detached handle must not
+      // trigger a second click, nor should a test synthetic-dispatch the action.
+      const selector = `#spaceSwitcher button[data-space-id="${spaceId}"]`;
+      const ready = await page.waitForFunction(async selector => {
+        const exact = () => {
+          const matches = document.querySelectorAll(selector);
+          return matches.length === 1 ? matches[0] : null;
+        };
+        const button = exact();
+        if (!button?.isConnected || button.disabled) return false;
+        button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        const sample = () => {
+          if (exact() !== button || !button.isConnected || button.disabled) return null;
+          const r = button.getBoundingClientRect();
+          const x = r.x + r.width / 2, y = r.y + r.height / 2;
+          const hit = document.elementFromPoint(x, y);
+          return r.width > 0 && r.height > 0 && hit && button.contains(hit)
+            ? { x, y, width: r.width, height: r.height } : null;
+        };
+        const first = sample();
+        if (!first) return false;
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        const second = sample();
+        if (!second) return false;
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        const third = sample();
+        return third && Object.keys(first).every(k => first[k] === second[k] && second[k] === third[k])
+          ? { x: third.x, y: third.y } : false;
+      }, {}, selector);
+      const point = await ready.jsonValue();
+      await ready.dispose();
+      expect(await page.evaluate(({ selector, point }) => {
+        const buttons = document.querySelectorAll(selector);
+        const b = buttons.length === 1 ? buttons[0] : null;
+        const hit = document.elementFromPoint(point.x, point.y);
+        return !!b && b.isConnected && !b.disabled && !!hit && b.contains(hit);
+      }, { selector, point })).toBe(true);
+      await page.mouse.click(point.x, point.y);
       const section = `.space.active[data-space-id="${spaceId}"] [data-tab-type="pinned"]`;
       await page.waitForFunction((sel, last) => document.querySelector(sel)?.querySelector(`[data-bookmark-id="${last}"]`),
         {}, section, fixture.expected.at(-1).id);
