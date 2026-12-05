@@ -97,9 +97,12 @@ try {
         assert.equal(registered.enabled, true);
         receipt.package = { id, version: manifest.version };
     } finally { await browserSession.detach(); }
-    const control = await browser.newPage();
-    await control.goto('chrome-extension://' + id + '/options.html');
-    await control.waitForFunction(() => !!document.querySelector('#defaultSpaceName option'));
+    receipt.stage = 'open options controller'; await save();
+            const control = await browser.newPage();
+    receipt.stage = 'navigate options'; await save();
+            await control.goto('chrome-extension://' + id + '/options.html');
+    receipt.stage = 'await options initialization'; await save();
+            await control.waitForFunction(() => !!document.querySelector('#defaultSpaceName option'));
     const rows = {};
     const alarmName = 'autoArchiveTabsAlarm';
     const observe = () => control.evaluate(async rows => {
@@ -118,6 +121,7 @@ try {
     }, rows);
     await runObservedAutoArchiveScenario({
         async setup() {
+            receipt.stage = 'create exact synthetic tabs'; await save();
             const actual = await control.evaluate(async origin => {
                 const controller = await chrome.tabs.getCurrent();
                 const created = {};
@@ -130,6 +134,7 @@ try {
             }, origin);
             Object.assign(rows, actual.created);
             const selected = Object.values(rows).map(row => row.id);
+            receipt.stage = 'read exact Space ownership'; await save();
             const owners = await poll(() => control.evaluate(async ids => {
                 const result = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' });
                 const tabs = await chrome.tabs.query({});
@@ -144,9 +149,11 @@ try {
                 return map;
             }, selected), Boolean, 'complete native tabs with one real Today Space owner each');
             for (const row of Object.values(rows)) row.spaceId = owners[row.id];
+            receipt.stage = 'verify archive initially disabled'; await save();
             assert.equal(await control.$eval('#autoArchiveEnabled', item => item.checked), false);
             // A previous browser's numeric ID may be reused. Only a disposable
             // fixture's legacy local map is seeded; it must not grant idle permission.
+            receipt.stage = 'seed old local grace clock'; await save();
             await control.evaluate(async id => {
                 const { tabLastActivity = {} } = await chrome.storage.local.get('tabLastActivity');
                 tabLastActivity[id] = Date.now() - 60 * 60_000;
@@ -211,6 +218,7 @@ try {
 } catch (error) {
     receipt.status = 'failed';
     receipt.error = error.message;
+    receipt.errorStack = error.stack;
     process.exitCode = 1;
 } finally {
     try { await browser?.close(); await rm(scratch, { force: true, recursive: true }); }
