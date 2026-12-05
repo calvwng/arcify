@@ -49,7 +49,7 @@ const server = createServer((request, response) => {
     response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
     response.end('<title>Synthetic Arcify idle test</title>' + (request.url === '/favicon.ico' ? '' : '<main>Local fixture</main>'));
 });
-let browser;
+let browser,terminalRead;
 await mkdir(output, { recursive: true });
 try {
     await save();
@@ -131,6 +131,15 @@ try {
         chrome.tabs.onRemoved.addListener((id,info)=>{if(id===exact.target||id===exact.guard)trace.removed.push({at:Date.now(),id,win:info.windowId,windowClosing:info.isWindowClosing});});
         return exact;
     },origin,arm,traced);
+    // A single passive read after pass/fail is fixed, so it cannot warm a preceding alarm.
+    terminalRead=()=>control.evaluate(async ids=>{
+      const [roots,local,tabs]=await Promise.all([chrome.bookmarks.search({title:'Arcify'}),chrome.storage.local.get(['spaces','archivedTabs']),chrome.tabs.query({windowId:ids.win})]);
+      const identified=(roots||[]).filter(r=>!r.url);
+      const folders=await Promise.all((local.spaces||[]).map(async s=>{let f;try{[f]=await chrome.bookmarks.get(s.bookmarkFolderId);}catch{}
+        return {spaceId:s.id,folder:s.bookmarkFolderId,parent:f?.parentId??null,targetOccurrences:(s.temporaryTabs||[]).filter(id=>id===ids.target).length};}));
+      return {rootIds:identified.map(r=>r.id),folders,live:tabs.map(t=>({id:t.id,urlClass:t.url?.split(':')[0],pending:!!t.pendingUrl,pinned:!!t.pinned,split:t.splitViewId??null})),
+        entries:(local.archivedTabs||[]).map(r=>({spaceId:r.spaceId,urlClass:r.url?.split(':')[0]}))};
+    },created);
     receipt.created=created; receipt.stage='await ordinary Today ownership using passive local storage reads'; await save();
     const observe=()=>control.evaluate(async ids=>{
         const [local,session,tabs,sync,alarm]=await Promise.all([chrome.storage.local.get(['spaces','archivedTabs']),chrome.storage.session.get('tabLastActivitySessionV1'),
@@ -198,5 +207,5 @@ try {
     assert(passed,'No exact native closure and recoverable row within bounded natural alarm window');
     assert.deepEqual(await inventory(extension),receipt.inventory); receipt.status='passed';await save();
 } catch(error){receipt.status='failed';receipt.error=error.message;receipt.errorStack=error.stack;process.exitCode=1;}
-finally{try{await browser?.close();await rm(scratch,{recursive:true,force:true});}finally{server.close();await save();}}
+finally{if(terminalRead)try{receipt.terminal=await terminalRead();}catch(e){receipt.terminalError=String(e?.message??e).slice(0,180);}try{await browser?.close();await rm(scratch,{recursive:true,force:true});}finally{server.close();await save();}}
 console.log(JSON.stringify({arm,status:receipt.status,outcome:receipt.outcome,error:receipt.error}));

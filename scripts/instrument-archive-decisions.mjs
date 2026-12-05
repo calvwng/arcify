@@ -56,3 +56,40 @@ for(const [before,after] of [
     source=source.replace(before,()=>after);
 }
 await writeFile(f,source);
+
+const af=new URL('../archive-store.js',import.meta.url);let a=await readFile(af,'utf8');
+assert.equal(createHash('sha1').update('blob '+Buffer.byteLength(a)+'\0').update(a).digest('hex'),'e632b27f18857ccfcc2e88fd612faa6089783b3d','wrong archive store source');
+for(const [before,after] of [
+  [
+    "export const ARCHIVE_KEY = 'archivedTabs';",
+    "const qaArchiveReason=(at,fields={})=>{ try { const c=new BroadcastChannel('arcify-synthetic-archive-stage-v3');c.postMessage({stage:'writer-refusal',at:Date.now(),where:at,...fields});c.close();}catch{} };\nexport const ARCHIVE_KEY = 'archivedTabs';"
+  ],
+  [
+    "            || this.store.spaces.filter(space => space.bookmarkFolderId === bookmarkFolderId).length !== 1) stale();",
+    "            || this.store.spaces.filter(space => space.bookmarkFolderId === bookmarkFolderId).length !== 1) {\n            qaArchiveReason('space-identity',{spaceId,bookmarkFolderId,matches:matches.map(s=>[s.id,s.bookmarkFolderId]),folderOwners:this.store.spaces.filter(s=>s.bookmarkFolderId===bookmarkFolderId).map(s=>s.id)}); stale();\n        }"
+  ],
+  [
+    "        if (!nativeId(windowId)) stale();",
+    "        if (!nativeId(windowId)) {qaArchiveReason('window-id',{windowId});stale();}"
+  ],
+  [
+    "        if (window?.id !== windowId || window.type !== 'normal' || window.incognito) stale();",
+    "        if (window?.id !== windowId || window.type !== 'normal' || window.incognito) {qaArchiveReason('window-type',{windowId,native:window?.id??null,type:window?.type??null,private:!!window?.incognito});stale();}"
+  ],
+  [
+    "        if (roots.length !== 1 || folder.id !== space.bookmarkFolderId || folder.parentId !== roots[0].id) stale();",
+    "        if (roots.length !== 1 || folder.id !== space.bookmarkFolderId || folder.parentId !== roots[0].id) {\n            qaArchiveReason('ambiguous-or-wrong-root',{roots:roots.map(r=>r.id),expected:space.bookmarkFolderId,folder:folder.id,parent:folder.parentId});stale();\n        }"
+  ],
+  [
+    "                || this.store.isGlobalTab(tab) || isStartupLauncherTab(tab) || owners.length !== 1 || owners[0].space.id !== spaceId) stale();",
+    "                || this.store.isGlobalTab(tab) || isStartupLauncherTab(tab) || owners.length !== 1 || owners[0].space.id !== spaceId) {\n                qaArchiveReason('tab-or-owners',{id:tabId,windowId,nativeId:tab?.id??null,nativeWindow:tab?.windowId??null,sameUrl:tab?.url===url,pending:!!tab?.pendingUrl,pendingSame:tab?.pendingUrl===url,private:!!tab?.incognito,pinned:!!tab?.pinned,global:tab?this.store.isGlobalTab(tab):null,launcher:tab?isStartupLauncherTab(tab):null,expectedSpace:spaceId,owners:owners.map(o=>[o.space.id,o.section])});stale();\n            }"
+  ],
+  [
+    "                || [tab.url, tab.pendingUrl].some(value => value && protectedUrlKeys.has(Utils.getPinnedUrlKey(value))))) stale();",
+    "                || [tab.url, tab.pendingUrl].some(value => value && protectedUrlKeys.has(Utils.getPinnedUrlKey(value))))) {\n                qaArchiveReason('auto-protection',{id:tabId,active:!!tab.active,audible:!!tab.audible,section:owners[0]?.section??null,bound:!!bindings[tabId]?.bookmarkId});stale();\n            }"
+  ]
+]){
+    assert.equal(a.split(before).length,2,'expected exactly one writer site: '+before);
+    a=a.replace(before,()=>after);
+}
+await writeFile(af,a);
