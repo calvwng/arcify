@@ -12,20 +12,37 @@ $ae=[Windows.Automation.AutomationElement]
 $scope=[Windows.Automation.TreeScope]
 $all=[Windows.Automation.Condition]::TrueCondition
 function Buttons($window) { @($window.FindAll($scope::Descendants,$all) | Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and $_.Current.AutomationId -eq '1' -and $_.Current.Name.Replace('&','') -eq 'Open' }) }
+$mainExe=(Get-Process -Id $ChromePid).Path
+function IsChromeFamily([int]$candidateId) {
+ if($candidateId -eq $ChromePid){return $true}
+ $n=$candidateId
+ for($i=0;$i -lt 6;$i++){
+   if($n -eq $ChromePid){return $true}
+   $proc=Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$n"
+   if(-not $proc -or $proc.ExecutablePath -ine $mainExe -or $proc.ParentProcessId -le 0){return $false}
+   $n=[int]$proc.ParentProcessId
+ }
+ return $false
+}
 function VerifyOwner($dlg) {
- if($dlg.Current.ProcessId -ne $ChromePid -or $dlg.Current.ClassName -ne '#32770' -or $dlg.Current.Name -ne 'Open'){return $false}
- $owner=[OwnedChromeWindow]::GetWindow([IntPtr]$dlg.Current.NativeWindowHandle,4)
- if($owner -eq [IntPtr]::Zero){return $false}
- [uint32]$processOwnerId=0;[void][OwnedChromeWindow]::GetWindowThreadProcessId($owner,[ref]$processOwnerId)
- $title=New-Object Text.StringBuilder 512;[void][OwnedChromeWindow]::GetWindowText($owner,$title,512)
- return ($processOwnerId -eq $ChromePid -and $title.ToString() -match '(?i)Bookmarks.*Helium')
+ if($dlg.Current.ClassName -ne '#32770' -or $dlg.Current.Name -ne 'Open'){return $false}
+ if(-not (IsChromeFamily $dlg.Current.ProcessId)){return $false}
+ $owner=[IntPtr]$dlg.Current.NativeWindowHandle
+ for($i=0;$i -lt 6;$i++) {
+  $owner=[OwnedChromeWindow]::GetWindow($owner,4)
+  if($owner -eq [IntPtr]::Zero){return $false}
+  [uint32]$processOwnerId=0;[void][OwnedChromeWindow]::GetWindowThreadProcessId($owner,[ref]$processOwnerId)
+  $title=New-Object Text.StringBuilder 512;[void][OwnedChromeWindow]::GetWindowText($owner,$title,512)
+  if($processOwnerId -eq $ChromePid -and $title.ToString() -eq 'Bookmarks - Helium'){return $true}
+ }
+ return $false
 }
 $end=(Get-Date).AddSeconds(22)
 $owned=@()
 do {
  $top=@($ae::RootElement.FindAll($scope::Children,$all))
  $ourWindows=@($top | Where-Object {$_.Current.ProcessId -eq $ChromePid})
- $cand=@($ourWindows)
+ $cand=@($top | Where-Object {$_.Current.ClassName -eq '#32770'})
  $dialogCondition=New-Object Windows.Automation.PropertyCondition($ae::ClassNameProperty, '#32770')
  foreach($parentWindow in $ourWindows){$cand+=@($parentWindow.FindAll($scope::Descendants,$dialogCondition))}
  $map=@{};foreach($candidate in $cand){if(VerifyOwner $candidate){$map[[string]$candidate.Current.NativeWindowHandle]=$candidate}}
@@ -33,7 +50,7 @@ do {
  if($owned.Count -gt 0){break}
  Start-Sleep -Milliseconds 200
 }while((Get-Date) -lt $end)
-if($owned.Count -ne 1){$diag=@($top | Where-Object {$_.Current.ProcessId -eq $ChromePid} | ForEach-Object {"$($_.Current.ClassName):$($_.Current.Name)"}); throw ('No exactly owned Open dialog for synthetic browser. Its windows: '+($diag -join ', '))}
+if($owned.Count -ne 1){$diag=@($cand | Where-Object {$_.Current.ClassName -eq '#32770' -and (IsChromeFamily $_.Current.ProcessId)} | ForEach-Object {"$($_.Current.ClassName):$($_.Current.Name); process=$($_.Current.ProcessId); owner=$([OwnedChromeWindow]::GetWindow([IntPtr]$_.Current.NativeWindowHandle,4))"}); throw ('No exactly owned Open dialog for synthetic browser. Its windows: '+($diag -join ', '))}
 $dlg=$owned[0]
 $allEl=@($dlg.FindAll($scope::Descendants,$all))
 $fn=@($allEl | Where-Object {$_.Current.ControlType -eq [Windows.Automation.ControlType]::ComboBox -and $_.Current.AutomationId -eq '1148'})
