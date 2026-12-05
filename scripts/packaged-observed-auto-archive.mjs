@@ -98,7 +98,23 @@ try {
         receipt.package = { id, version: manifest.version };
     } finally { await browserSession.detach(); }
     receipt.stage = 'open options controller'; await save();
-            const control = await browser.newPage();
+            // Passive diagnostics in the synthetic-only profile; attach to the installed
+    // worker so a refusal/exception can be distinguished from a delayed alarm.
+    const workerTarget = await browser.waitForTarget(target => target.type() === 'service_worker' &&
+        target.url() === 'chrome-extension://' + id + '/background.js', { timeout: 15_000 });
+    const workerSession = await workerTarget.createCDPSession();
+    receipt.workerMessages = [];
+    workerSession.on('Runtime.consoleAPICalled', event => {
+        if (!['error','warning','warn'].includes(event.type) || receipt.workerMessages.length >= 100) return;
+        receipt.workerMessages.push({ type: event.type, args: event.args.map(arg => String(arg.value ?? arg.description ?? '').slice(0, 500)) });
+    });
+    workerSession.on('Runtime.exceptionThrown', event => {
+        if (receipt.workerMessages.length < 100) receipt.workerMessages.push({ type: 'exception', text: String(event.exceptionDetails?.text ?? '').slice(0, 500), description: String(event.exceptionDetails?.exception?.description ?? '').slice(0, 500) });
+    });
+    await workerSession.send('Runtime.enable');
+    receipt.workerDiagnostics = 'Passive console observer attached; not a worker-lifetime test';
+    await save();
+    const control = await browser.newPage();
     receipt.stage = 'navigate options'; await save();
             await control.goto('chrome-extension://' + id + '/options.html');
     receipt.stage = 'await options initialization'; await save();
@@ -215,6 +231,24 @@ try {
             const before = await observe();
             for (const name of positives) assert(before[name].live && !before[name].active && before[name].archiveCount === 0,
                 'Positive control must be live, inactive and unarchived before its one-shot alarm: ' + name);
+            receipt.stage = 'verify real alarm and positive tab state'; await save();
+            const preflight = await control.evaluate(async ids => {
+                const settings = await chrome.storage.sync.get(['autoArchiveEnabled', 'autoArchiveIdleMinutes']);
+                const local = await chrome.storage.local.get(['pinnedTabStatesById', 'persistentFavorites']);
+                const result = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' });
+                const tree = await chrome.bookmarks.search({ title: 'Arcify' });
+                const tabs = await Promise.all(ids.map(id => chrome.tabs.get(id)));
+                return { settings, roots: tree.filter(node => !node.url).map(node => node.id),
+                    owners: (result.spaces ?? []).map(space => ({ id: space.id, bookmarkFolderId: space.bookmarkFolderId,
+                        today: space.temporaryTabs.filter(id => ids.includes(id)), pinned: space.spaceBookmarks.filter(id => ids.includes(id)) })),
+                    tabs: tabs.map(({ id, windowId, pinned, active, audible, status, splitViewId, pendingUrl, lastAccessed }) =>
+                        ({ id, windowId, pinned, active, audible, status, splitViewId, pendingUrl: Boolean(pendingUrl), lastAccessed })),
+                    bindings: ids.filter(id => local.pinnedTabStatesById?.[id]?.bookmarkId),
+                    savedFavoritesCount: local.persistentFavorites?.length ?? 0 };
+            }, positives.map(name => rows[name].id));
+            receipt.alarmPreflights ??= [];
+            receipt.alarmPreflights.push(preflight);
+            await save();
             const alarm = await control.evaluate(runGuardedAutoArchiveAlarm,
                 { name: alarmName, targets: positives.map(name => ({ ...rows[name], name })) });
             receipt.alarmDeliveries.push({ ...alarm, positiveCandidates: positives, before });
