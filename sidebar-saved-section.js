@@ -17,7 +17,7 @@ export function observeSavedSectionChanges(api = chrome) {
         // Still fence in-flight reads; fresh membership and native metadata remain mandatory.
         const bookkeeping = key => (area === 'local' && ['tabLastActivity', 'favoriteContinuity',
             'spaceDurableTodayLayout', 'spaceExplicitTodayCheckpoint'].includes(key)) ||
-            (area === 'session' && key === 'favoriteContinuityReceipt');
+            (area === 'session' && ['favoriteContinuityReceipt', 'tabLastActivitySessionV1'].includes(key));
         const relevant = Object.keys(changes).filter(key => area === 'sync' || (!modelKeys.has(key) && !unchangedSchema(key)));
         if (relevant.length) {
             // Receipts do not describe bookmark structure, but still invalidate
