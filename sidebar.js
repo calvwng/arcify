@@ -61,6 +61,7 @@ import { EditSessionRegistry } from './edit-sessions.js';
 import { isProtectedFavorite } from './favorite-safety.js';
 import { getTabRowAction } from './tab-row-action.js';
 import { createTabMenuActions } from './tab-menu-ui.js';
+import { createUnresolvedSavedPinRow } from './unresolved-saved-pin-row.js';
 import { selectWindowSpaceTabs, reconcileWindowPinOrder, mergeVisibleOrder, mergeCapturedTemporaryOrder, canonicalOrderFromDisplay, saveBookmarkOperation } from './sidebar-tabs.js';
 import { ownerOf } from './space-store.js';
 import { canCreateFolder, createFolder } from './folder-policy.js';
@@ -842,10 +843,15 @@ async function initSidebar() {
             try {
                 const previousMembership = JSON.stringify([space.spaceBookmarks, space.temporaryTabs]);
                 const folder = await getSpaceBookmarkFolder(space);
-                const bound = await BookmarkUtils.matchTabsWithBookmarks(folder, space.id,
+                const verifiedOrUnresolvedPins = await BookmarkUtils.matchTabsWithBookmarks(folder, space.id,
                     Utils.setTabNameOverride.bind(Utils), Utils.setPinnedTabState.bind(Utils), null, Utils.getPinnedUrlKey.bind(Utils), currentWindow.id);
                 const previousPins = space.spaceBookmarks;
-                space.spaceBookmarks = reconcileWindowPinOrder(previousPins, bound, windowTabIds);
+                const liveHere=new Set((await chrome.tabs.query({windowId:currentWindow.id})).filter(t=>t.windowId===currentWindow.id).map(t=>t.id));
+                // A removed/attached tab must not lose saved membership or its
+                // exact binding because this panel started in a different strip.
+                if(previousPins.some(id=>windowTabIds.has(id)!==liveHere.has(id)))
+                    throw Error('Saved tabs moved to another window during recovery.');
+                space.spaceBookmarks = reconcileWindowPinOrder(previousPins, verifiedOrUnresolvedPins, liveHere);
                 space.temporaryTabs = [...new Set([...space.temporaryTabs, ...previousPins])].filter(id => !space.spaceBookmarks.includes(id));
                 membershipChanged ||= previousMembership !== JSON.stringify([space.spaceBookmarks, space.temporaryTabs]);
                 for (const id of previousPins) if (!space.spaceBookmarks.includes(id)) await Utils.removePinnedTabState(id, { preserveNativePinned: true });
@@ -2692,6 +2698,17 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
             continue;
         }
         if (representedPinnedTabIds.has(tabId)) continue;
+        if (space.spaceBookmarks.includes(tabId) && !pinnedStatesById[tabId]?.bookmarkId) {
+            // Never turn an unresolved saved member into a Today row with
+            // ordinary move/close commands or attach it to the first URL twin.
+            if (!retainedSaved) {
+                pinnedFragment.appendChild(createUnresolvedSavedPinRow(document,tab,{spaceId:space.id,
+                    folderId:space.bookmarkFolderId,windowId:currentWindow.id,
+                    isCurrent:()=>activeSpaceId===space.id&&currentWindow?.id===tab.windowId,onError:showFavoritesStatus}));
+                representedPinnedTabIds.add(tabId);
+            }
+            continue;
+        }
         const isFavoriteFallback = !treeAvailable && space.spaceBookmarks.includes(tabId);
         if (isFavoriteFallback) {
             tab.bookmarkId = pinnedStatesById[tabId]?.bookmarkId;
@@ -2739,7 +2756,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
         return false;
     }
     const restoreViewport = captureSidebarViewport(pinnedContainer.closest('.space-content'));
-    if (!retainedSaved) pinnedContainer.querySelectorAll('.tab, .folder, .bookmark-association-error').forEach(el => {
+    if (!retainedSaved) pinnedContainer.querySelectorAll('.tab, .folder, .bookmark-association-error, .unresolved-saved-pin').forEach(el => {
         disposeEditorsInElement(el);
         el.remove();
     });
