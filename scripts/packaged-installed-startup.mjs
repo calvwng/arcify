@@ -167,6 +167,6 @@ try {
       receipt.afterSandbox=validateChromeNamespaceSandboxStatus(await safety.evaluate(()=>({url:location.href,evaluation:document.querySelector('#evaluation').textContent,rows:[...document.querySelectorAll('#sandbox-status tr')].map(row=>({name:row.querySelectorAll('td')[0]?.textContent||'',value:row.querySelectorAll('td')[1]?.textContent||''}))})));await safety.close();return {runtime:true,sandbox:true,registry:true};
     }}); 
     assert.deepEqual(await inventory(extension),receipt.inventory);receipt.status='passed';await save();
-}catch(error){receipt.status='failed';receipt.error=error.message;receipt.stack=error.stack;process.exitCode=1;}
+}catch(error){receipt.status='failed';receipt.error=error.message;receipt.stack=error.stack; const snapshot=await readFile(path.join(scratch,'verified-synthetic-chooser.png')).catch(()=>null);if(snapshot)receipt.syntheticNativeChooserPng=snapshot.toString('base64');process.exitCode=1;}
 finally{try{await browser?.close();await rm(scratch,{recursive:true,force:true});}finally{server.close();await save();}}
 console.log(JSON.stringify({arm,status:receipt.status,diagnostic:receipt.after?.diagnostic,opened:receipt.opened?.events,error:receipt.error}));

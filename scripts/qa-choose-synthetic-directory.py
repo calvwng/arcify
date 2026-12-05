@@ -74,6 +74,24 @@ def mnemonic(letter):
 if chooser()[0]==[(wid,title)]:mnemonic("o")
 if chooser()[0]==[(wid,title)]:mnemonic("s")
 if chooser()[0]==[(wid,title)]:
+    # Only this verified synthetic chooser; capture its actual state rather than send more guessed input.
+    import struct,zlib,base64
+    at=Attributes();assert x.XGetWindowAttributes(d,wid,ctypes.byref(at));assert 40<at.width<3000 and 40<at.height<2200
+    x.XGetImage.argtypes=[ptr,ul,ci,ci,ui,ui,ul,ci];x.XGetImage.restype=ptr
+    im=x.XGetImage(d,wid,0,0,at.width,at.height,ul(-1).value,2);assert im
+    x.XGetPixel.argtypes=[ptr,ci,ci];x.XGetPixel.restype=ul
+    def chunk(t,v):return struct.pack(">I",len(v))+t+v+struct.pack(">I",zlib.crc32(t+v)&0xffffffff)
+    b=bytearray()
+    for yy in range(at.height):
+        b.append(0)
+        for xx in range(at.width):
+            rgb=x.XGetPixel(im,xx,yy);b.extend(((rgb>>16)&255,(rgb>>8)&255,rgb&255))
+    png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",at.width,at.height,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(b,6))+chunk(b"IEND",b"")
+    assert len(png)<450000
+    import pathlib
+    # The temp helper writes only its evidence. The parent job will append bytes to the JSON artifact.
+    pathlib.Path(os.path.dirname(folder),"verified-synthetic-chooser.png").write_bytes(png)
+    print("Observed synthetic chooser geometry:",at.width,at.height,file=sys.stderr)
     import shutil
     # Read only the disposable picker itself; never capture any other window or real user data.
     if shutil.which("import") and shutil.which("tesseract"):
