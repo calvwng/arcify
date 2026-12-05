@@ -28,13 +28,16 @@ jobs:
       - name: Prepare unprivileged X11 file-picker input
         run: |
           set -eu
-          if ! command -v xdotool >/dev/null; then
+          if ! command -v xdotool >/dev/null || ! command -v xprop >/dev/null || ! command -v xwininfo >/dev/null; then
             D="$RUNNER_TEMP/migration-ui-tools"; mkdir -p "$D"; cd "$D"
-            apt-get download xdotool libxdo3
+            apt-get download xdotool libxdo3 x11-utils libxcb-shape0 libxcb-render0 libxcb-util1 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 libxcb-xkb1 libxcb-xinerama0
             for pkg in ./*.deb; do dpkg-deb -x "$pkg" prefix; done
             echo "$D/prefix/usr/bin" >> "$GITHUB_PATH"
             echo "LD_LIBRARY_PATH=$D/prefix/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
           fi
+      - name: Check file picker tools
+        run: |
+          for exe in xdotool xprop xwininfo; do command -v "$exe"; if ldd "$(command -v "$exe")" | grep 'not found'; then exit 1; fi; done
       - name: Import synthetic HTML and compare bookmark evidence
         run: xvfb-run -a --server-args="-screen 0 1440x1000x24" node scripts/qa-synthetic-bookmark-import.mjs
       - uses: actions/upload-artifact@v4

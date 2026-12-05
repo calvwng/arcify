@@ -77,7 +77,7 @@ try{
  await manager.screenshot({path:join(out,'01-import-menu.png')});await option.click();await mark('Clicked visible Import bookmarks command');
  const focused=()=>{const id=tool('xdotool','getwindowfocus');let title=tool('xdotool','getwindowname',id);let properties=tool('xprop','-id',id,'WM_TRANSIENT_FOR','WM_CLASS','_NET_WM_PID','_NET_WM_WINDOW_TYPE');return {id,title,properties}};
  let last;let chooser;
- try{chooser=await poll(async()=>{last=focused();return /open|import bookmark|choose.*file/i.test(last.title)&&/WM_TRANSIENT_FOR.*window id # 0x[1-9a-f]/i.test(last.properties)&&/google-chrome/i.test(last.properties)&&last.properties.includes(String(browser.process().pid))?last:null;},12)}catch(err){await mark('No verified focused Chrome picker',{last,tree:tool('xwininfo','-root','-tree').slice(0,3500)});throw err;}
+ try{chooser=await poll(async()=>{try { last=focused(); } catch(error) {last={probeError:String(error)};return null;} return /open|import bookmark|choose.*file/i.test(last.title)&&/WM_TRANSIENT_FOR.*window id # 0x[1-9a-f]/i.test(last.properties)&&/google-chrome/i.test(last.properties)&&new RegExp('_NET_WM_PID\\(CARDINAL\\) = '+browser.process().pid+'(?:\\n|$)').test(last.properties)?last:null;},12)}catch(err){await mark('No verified focused Chrome picker',{last,tree:tool('xwininfo','-root','-tree').slice(0,3500)});throw err;}
  const sameChooser=()=>{const fresh=focused();assert.equal(fresh.id,chooser.id);assert.equal(fresh.title,chooser.title);assert.equal(fresh.properties,chooser.properties)};
  sameChooser();tool('xdotool','key','ctrl+l');await new Promise(r=>setTimeout(r,250));sameChooser();
  tool('xdotool','type','--clearmodifiers','--delay','8',file);sameChooser();tool('xdotool','key','Return');
