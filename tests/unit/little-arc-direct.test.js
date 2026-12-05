@@ -33,3 +33,44 @@ test('paired worker identity alone cannot mint authorization without live regist
 test('old direct grants cannot survive controller replacement or explicit record revocation',async()=>{
  for(const revoke of [false,true]){const f=fixture(),grant=await f.prepare();if(revoke)f.service.revokeRecord(f.record.token);f.record.controllerTabId=9;await assert.rejects(f.place(grant));assert.equal(f.calls.length,0);}
 });
+
+for (const [name, targetChanges, delivered, returnsToDestination] of [
+ ['foreground controller, observed', false, true, false],
+ ['foreground controller, event delayed', false, false, false],
+ ['sibling selected, observed', true, true, false],
+ ['sibling selected, event delayed', true, false, false],
+ ['focus leaves and returns before readback', false, true, true],
+ ['selection leaves and returns before readback', true, true, true],
+]) test('committed direct move does not close the controller after '+name, async () => {
+ const f=fixture();
+ const events=()=>{const listeners=new Set();return {listeners,addListener:fn=>listeners.add(fn),removeListener:fn=>listeners.delete(fn),emit:(...args)=>listeners.forEach(fn=>fn(...args))};};
+ const focus=f.api.windows.onFocusChanged=events();
+ const activate=f.api.tabs.onActivated=events();
+ f.tabs.get(3).windowId=10;
+ f.tabs.set(6,{id:6,windowId:10,active:false});
+ const get=f.api.tabs.get;let controllerReads=0,controllerReadReached,releaseRead;
+ const reached=new Promise(resolve=>{controllerReadReached=resolve;});
+ const blocked=new Promise(resolve=>{releaseRead=resolve;});
+ f.api.tabs.get=async id=>{
+  if(id===2&&++controllerReads===2){controllerReadReached();await blocked;}
+  return get(id);
+ };
+ const placed=finishLittleArcPlacement(f.api,f.record,{tabId:3,windowId:10,spaceId:'chosen',phase:'committed'});
+ await reached;
+ if(targetChanges){
+  f.tabs.get(3).active=false;f.tabs.get(6).active=true;
+  if(delivered)activate.emit({windowId:10,tabId:6});
+  if(returnsToDestination){f.tabs.get(6).active=false;f.tabs.get(3).active=true;activate.emit({windowId:10,tabId:3});}
+ }else{
+  f.windows.get(10).focused=false;f.windows.get(20).focused=true;
+  if(delivered)focus.emit(20);
+  if(returnsToDestination){f.windows.get(10).focused=true;f.windows.get(20).focused=false;focus.emit(10);}
+ }
+ releaseRead();
+ const result=await placed;
+ assert.deepEqual(result,{phase:'committed',tabId:3,windowId:10,spaceId:'chosen',focused:returnsToDestination,controllerClosed:false});
+ assert.equal(f.tabs.get(3).windowId,10);
+ assert(f.tabs.has(2));assert(f.tabs.has(4));
+ assert.deepEqual(f.calls,[['activate',3],['focus',10]]);
+ assert.equal(focus.listeners.size,0);assert.equal(activate.listeners.size,0);
+});
