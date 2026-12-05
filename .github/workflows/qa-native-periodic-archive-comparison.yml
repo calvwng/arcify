@@ -1,4 +1,4 @@
-name: Isolate native periodic archive delivery
+name: Native archive decision trace and uninstrumented replication
 on:
   pull_request:
     branches: [review/observed-auto-archive-20261205]
@@ -7,16 +7,18 @@ permissions:
   contents: read
 jobs:
   native-archive:
-    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-archive-localization-20261205'
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-archive-decision-trace-20261205'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        arm: [passive, space-read, no-page-alarm]
+        arm: [passive, no-page-alarm]
+        trace: ['true', 'false']
     env:
       CI: 'true'
       ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_ARCHIVE_STAGE_TRACE: ${{ matrix.trace }}
       ARCIFY_ARCHIVE_ARM: ${{ matrix.arm }}
       PUPPETEER_SKIP_DOWNLOAD: 'true'
     steps:
@@ -37,13 +39,21 @@ jobs:
           node --check scripts/packaged-natural-archive.mjs
           npm run build
           echo 'e4343761df9012b59b94ecdfe892aa600582ac7e4af9f8463aed0cdff1bf9ec7  dist/background.js' | sha256sum --check
+      - name: Instrument decision points only in the traced profiles
+        if: matrix.trace == 'true'
+        run: |
+          set -eu
+          node --check scripts/instrument-archive-decisions.mjs
+          node scripts/instrument-archive-decisions.mjs
+          node --check background.js
+          npm run build
       - name: Run regular alarm with the native sandbox
         run: xvfb-run --auto-servernum node scripts/packaged-natural-archive.mjs
       - name: Retain synthetic checkpoint
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: natural-archive-${{ matrix.arm }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: natural-archive-${{ matrix.arm }}-trace-${{ matrix.trace }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: test-results/archive-periodic-qa/receipt.json
           if-no-files-found: warn
           retention-days: 7
