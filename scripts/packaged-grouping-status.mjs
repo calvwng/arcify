@@ -1,6 +1,8 @@
 // Runs only inside the existing normally sandboxed hosted Chrome lifecycle,
 // after its own final assertions. Disposable windows and synthetic URLs only.
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
+import { createHash } from 'node:crypto';
 import { sealDurableLayout, readDurableLayout } from '../durable-today-layout.js';
 
 export async function checkPackagedGroupingStatus({ browser, control, extensionId, base, poll, record }) {
@@ -24,28 +26,54 @@ export async function checkPackagedGroupingStatus({ browser, control, extensionI
     };
     const a=await reporter(setup.held.win), b=await reporter(setup.clear.win);
     const readState=page=>page.evaluate(async ({held,clear})=>{
-        const projection=(await chrome.storage.session.get('spaceGroupProjection')).spaceGroupProjection||{};
-        const local=await chrome.storage.local.get(['spaces','pinnedTabStatesById','tabNameOverridesById']);
+        const session=await chrome.storage.session.get(['spaceGroupProjection','spaceGroupSplitDeferrals','spaceSession','activeSpaces','spaceRestoreQueue','spaceWindowKeys','spaceRestoreWindowKeys','restoredTabRanks','spaceRecoveryCandidates']);
+        const local=await chrome.storage.local.get(['spaces','pinnedTabStatesById','tabNameOverridesById','spaceDurableTodayLayout','spaceTabSnapshot','spaceRankCheckpoint','spaceWindowSnapshot','spaceExplicitTodayCheckpoint','spaceContinuityStamp']);
         const tabs=await chrome.tabs.query({}),groups=await chrome.tabGroups.query({});
         const own=tab=>tab.windowId===held.win||tab.windowId===clear.win;
         return {
             tabs:tabs.filter(own).map(t=>[t.id,t.windowId,t.index,t.groupId,t.pinned,t.url]),
             groups:groups.filter(own).map(g=>[g.id,g.windowId,g.title,g.color,g.collapsed]),
-            projection,spaces:local.spaces,pins:local.pinnedTabStatesById||{},names:local.tabNameOverridesById||{}
+            local,session,sync:(await chrome.storage.sync.get('syncTabGroups')).syncTabGroups,spaces:local.spaces
         };
     },setup);
     const status=page=>page.evaluate(async()=>{const r=await chrome.runtime.sendMessage({type:'arcifyWindowGroupingStatus'});return Object.keys(r||{}).length===1?r.status:'malformed';});
-    const clicked=async(page,expect,pattern)=>{
+    const evidence={},digest=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
+    const clicked=async(page,win,expect,pattern,phase)=>{
+        await page.evaluate(async({win,options})=>{
+            const t=await chrome.tabs.getCurrent();
+            if(t?.windowId!==win||t.url!==options||t.incognito)throw Error('Unexpected Options sender');
+            await chrome.tabs.update(t.id,{active:true});await chrome.windows.update(win,{focused:true});
+        },{win,options});
         await page.bringToFront();
-        await poll(()=>status(page),v=>v===expect,'read-only status '+expect);
-        const before=await readState(page);
+        const source=()=>page.evaluate(async({win,options})=>{
+            const t=await chrome.tabs.getCurrent(),w=await chrome.windows.get(win);
+            const [active]=await chrome.tabs.query({windowId:win,active:true});
+            return t?.windowId===win&&t.url===options&&t.incognito===false&&w.type==='normal'&&w.incognito===false
+                &&w.focused===true&&active?.id===t.id&&document.visibilityState==='visible'?{windowId:win,tabId:t.id}:null;
+        },{win,options});
+        const sender=await poll(source,s=>Boolean(s),phase+' focused Options sender');
+        // Fixture preparation only. A queued prior synthetic activation must not
+        // be confused with a write by the single status click below.
+        await page.evaluate(async()=>{const r=await chrome.runtime.sendMessage({type:'spaceStore',action:'get'});if(!r?.success)throw Error('Space queue barrier failed');});
+        let since=0,previous=null,observations=0;
+        const pre=await poll(async()=>({source:await source(),status:await status(page),state:await readState(page)}),v=>{
+            observations++;if(!isDeepStrictEqual(v.source,sender)||v.status!==expect){previous=null;since=0;return false;}
+            if(!previous||!isDeepStrictEqual(v,previous)){previous=v;since=Date.now();return false;}
+            return Date.now()-since>=600;
+        },phase+' stable focused baseline before one click');
+        const stage={expectedStatus:expect,sender,quietMs:Date.now()-since,observations,beforeDigest:digest(pre.state)};
+        evidence[phase]=stage;await record(evidence);
         await page.click('#grouping-status-check');
         await page.waitForFunction(s=>document.querySelector('#grouping-status-result')?.textContent.includes(s),{},pattern);
         const after=await readState(page);
-        assert.deepEqual(after,before,'A status click must not change native groups, order, Space membership, or pin/alias state');
-        return {buttonTextObserved:true,noChangeToTabsGroupsSpacesOrPins:true};
+        stage.afterDigest=digest(after);stage.senderAfter=await source();stage.text=await page.$eval('#grouping-status-result',e=>e.textContent);
+        if(!isDeepStrictEqual(after,pre.state)){stage.syntheticBefore=pre.state;stage.syntheticAfter=after;}
+        await record(evidence);
+        assert.deepEqual(stage.senderAfter,sender,'Options context changed');
+        assert.deepEqual(after,pre.state,'A status click must not change tabs, groups, Space membership, settings or durable recovery state');
+        stage.buttonTextObserved=true;stage.noChangeToTabsGroupsSpacesOrPins=true;return stage;
     };
-    const evidence={syncOff:await clicked(a,'off','tab group sync is off')};await record(evidence);
+    await clicked(a,setup.held.win,'off','tab group sync is off','syncOff');await record(evidence);
     // Establish real current Space ownership before providing only ambiguous
     // historical INPUT. Never inject a receipt or substitute a product method.
     const baseline=await poll(()=>control.evaluate(async ids=>{
@@ -73,8 +101,8 @@ export async function checkPackagedGroupingStatus({ browser, control, extensionI
     const stillHistorical=observed.cohorts.find(c=>c.id===history.id);
     assert.deepEqual({...stillHistorical,overrides:[]},history,'Unbound historical precondition must survive a real worker restart');
     await control.evaluate(()=>chrome.storage.sync.set({syncTabGroups:true}));
-    evidence.held=await clicked(a,'deferred','paused Space-to-Chrome grouping');await record(evidence);
-    evidence.clear=await clicked(b,'not-deferred','was not paused for restored tabs');
+    await clicked(a,setup.held.win,'deferred','paused Space-to-Chrome grouping','held');await record(evidence);
+    await clicked(b,setup.clear.win,'not-deferred','was not paused for restored tabs','clear');
     const end=await readState(b),held=end.tabs.find(t=>t[0]===setup.held.tab),clear=end.tabs.find(t=>t[0]===setup.clear.tab);
     assert.equal(held[3],-1,'Observed held native tab must remain ungrouped');
     assert(clear[3]>=0,'Unaffected native control tab must actually be grouped');
