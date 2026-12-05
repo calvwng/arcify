@@ -1,3 +1,4 @@
+import { bindArchiveIntervalInput } from './archive-interval-input.js';
 import { applySpaceTheme } from './sidebar-theme.js';
 import { placeNewTabRow } from './sidebar-new-tab.js';
 import { appendTodayMovePicker } from './today-space-move-ui.js';
@@ -439,34 +440,30 @@ export async function showArchivedTabsPopup(activeSpaceId) {
     toggleLabel.appendChild(document.createTextNode('Auto-archive inactive tabs'));
     controls.appendChild(toggleLabel);
 
-    // Archive time input (styled) - display in hours, store in minutes
+    // Keep the exact stored minute value in both editors; never convert a draft
+    // (e.g. an empty field while replacing it) into a shorter interval.
     const timeContainer = document.createElement('div');
     timeContainer.className = 'archiving-time-container';
     const timeInput = document.createElement('input');
     timeInput.type = 'number';
-    timeInput.min = '0.25'; // 15 minutes minimum
-    timeInput.step = '0.25'; // 15 minute increments
-    timeInput.value = (archiveTime / 60).toFixed(2); // Convert minutes to hours
+    timeInput.value = String(archiveTime ?? '');
     timeInput.className = 'archiving-time-input';
+    timeInput.setAttribute('aria-label', 'Auto-archive inactivity interval in minutes');
     timeInput.disabled = !archivingEnabled;
-    const hrLabel = document.createElement('span');
-    hrLabel.textContent = 'hr';
+    const unit = document.createElement('span');
+    unit.textContent = 'min';
     timeContainer.appendChild(timeInput);
-    timeContainer.appendChild(hrLabel);
+    timeContainer.appendChild(unit);
     controls.appendChild(timeContainer);
+    bindArchiveIntervalInput(timeInput, minutes => Utils.setArchiveTime(minutes), () => {
+        message.textContent = 'Could not confirm the new interval. Reopen Archive to check.';
+        message.style.display = 'block';
+    });
 
-    // Event listeners
-    toggle.addEventListener('change', async (e) => {
+    toggle.addEventListener('change', async () => {
         const enabled = toggle.checked;
         timeInput.disabled = !enabled;
         await Utils.setArchivingEnabled(enabled);
-    });
-    timeInput.addEventListener('change', async (e) => {
-        let val = parseFloat(timeInput.value);
-        if (isNaN(val) || val < 0.25) val = 0.25; // Minimum 15 minutes
-        timeInput.value = val.toFixed(2);
-        const minutes = Math.round(val * 60); // Convert hours to minutes
-        await Utils.setArchiveTime(minutes);
     });
 
     // --- End Archiving Controls ---
