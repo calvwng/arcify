@@ -1,0 +1,60 @@
+name: Disposable native Options root and dropdown
+on:
+  pull_request:
+    branches: [fix/readonly-options-space-list-main-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  exact-root:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/options-root-main-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [1, 2, 3]
+    env:
+      CI: 'true'
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_PRODUCT_HEAD: 928cd40482a930d2437ba0badd61b52464f3bab6
+      ARCIFY_PROFILE_LANE: ${{ matrix.lane }}
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Verify only two QA files differ from the frozen product
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          git merge-base --is-ancestor "$ARCIFY_PRODUCT_HEAD" HEAD
+          printf '%s\n' '.github/workflows/qa-native-readonly-options-root.yml' 'scripts/packaged-readonly-options-root.mjs' | diff - <(git diff --name-only "$ARCIFY_PRODUCT_HEAD" HEAD)
+          test "$(git hash-object localstorage.js)" = 9cdcc7e299861936070f3674c0b3622991fa3cba
+          test "$(git hash-object onboarding-bookmarks.js)" = 96aa7f7ab5393cfabc71e600b4878473621cde5e
+          test "$(git hash-object options.js)" = d8a5e7f8257631106316699e4386341b78ccbea0
+          test "$(git hash-object tests/unit/localstorage-option-root.test.js)" = 22b00f8f259d12ec07404e11061a000522365b47
+          node --check "scripts/packaged-readonly-options-root.mjs"
+      - name: Validate exact dependencies, test and build
+        run: |
+          set -eu
+          npm ci
+          npm ci --prefix scripts/paired-chrome-runtime
+          npm test --prefix scripts/paired-chrome-runtime
+          node --test tests/unit/localstorage-option-root.test.js tests/unit/space-bookmarks.test.js tests/unit/startup-launcher-options.test.js tests/unit/today-order-options.test.js
+          npm run build
+      - name: Verify the native root and real Options page with an isolated Chrome profile
+        run: xvfb-run --auto-servernum node "scripts/packaged-readonly-options-root.mjs"
+      - name: Preserve synthetic native receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: readonly-options-native-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/readonly-options-root-qa/receipt.json
+          if-no-files-found: warn
+          retention-days: 7
