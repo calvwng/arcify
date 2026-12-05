@@ -246,6 +246,7 @@ export function showTabContextMenu(x, y, tab, isPinned, isBookmarkOnly, tabEleme
         addAction('Copy Link', tabActions.copyLink, 'copyLink');
         addAction('Rename…', tabActions.rename, 'rename');
         addAction('Edit Pinned URL…', tabActions.editUrl, 'editUrl');
+        addAction('Open saved URL in a new tab', tabActions.openSavedAddress, 'openSavedAddress');
         addAction(tabActions.muted ? 'Unmute Tab' : 'Mute Tab', tabActions.mute, 'mute');
         addAction('Duplicate Tab', tabActions.duplicate, 'duplicate');
         addAction('Move to New Window', tabActions.moveToNewWindow, 'moveToNewWindow');

@@ -123,6 +123,12 @@ globalThis.chrome = {
         async query(query) { return structuredClone(tabs.filter(tab => (!query.windowId || tab.windowId === query.windowId) && (!query.active || tab.active))); },
         async get(id) { await beforeGetTab?.(id); return structuredClone(tabs.find(tab => tab.id === id)); },
         async remove(id) { tabs.splice(tabs.findIndex(tab => tab.id === id), 1); await beforeRemove?.(id); await chrome.tabs.onRemoved.emit(id, { windowId: 10 }); },
+        async create(properties) {
+            const next = { id: 988, index: tabs.length, groupId: -1, incognito: false,
+                pinned: false, title: 'New tab for saved address', ...properties };
+            tabs.push(next); mutations.push(['tab-create', structuredClone(properties)]);
+            return structuredClone(next);
+        },
         async duplicate(id) { const next = { ...structuredClone(tabs.find(tab => tab.id === id)), id: 88, active: false }; tabs.push(next); return next; },
         async update(id, properties) { mutations.push(['tab-update', id, properties]); Object.assign(tabs.find(tab => tab.id === id), properties); return this.get(id); }
     },
@@ -1521,4 +1527,31 @@ for(const detachId of [4,5]) test(`return probe detaching ${detachId===4?'the ex
    tabs.splice(0,tabs.length,...saved.tabs);folders.splice(0,folders.length,...saved.folders);
    mutations.length=saved.mutationCount;clear();await publishSpaces();await refresh();
  }
+});
+
+
+test('real sidebar keyboard Open saved URL preserves the original pinned document and opens one ordinary Today row', async () => {
+    assert.equal(document.querySelector('.space.active').dataset.spaceId, 'alpha');
+    // Late route tests above replace the session fixture's backing object.
+    // Point the fake worker at the authoritative map for the displayed Space.
+    store.active = session.activeSpaces;
+    assert.equal(store.active[10], 'alpha');
+    const source = tabs.find(tab => tab.id === 1), saved = bookmarks.find(node => node.id === 'b0');
+    assert(source && saved);
+    source.status = 'complete'; source.url = 'https://away.test/unsaved';
+    await chrome.tabs.onUpdated.emit(1, { url: source.url }, structuredClone(source)); await wait(250);
+    const row = live(1), originalSource = structuredClone(source), beforeBookmarks = structuredClone(bookmarks),
+        beforeBindings = structuredClone(local.pinnedTabStatesById), before = mutations.length;
+    assert.equal(row.dataset.pinnedUrl, saved.url);
+    row.focus(); event(row, 'keydown', { key: 'F10', shiftKey: true }); await wait(120);
+    const option = menuItem('openSavedAddress');
+    assert(option); assert.equal(option.textContent, 'Open saved URL in a new tab');
+    option.focus(); event(option, 'keydown', { key: 'Enter' }); await wait(400);
+    assert.deepEqual(mutations.slice(before), [['tab-create', { windowId: 10, url: saved.url, active: true }]]);
+    assert.deepEqual(source, originalSource); assert.deepEqual(bookmarks, beforeBookmarks); assert.deepEqual(local.pinnedTabStatesById, beforeBindings);
+    assert.equal(live(1).dataset.bookmarkId, 'b0'); assert.equal(live(1).dataset.url, source.url);
+    assert.equal(live(988).closest('[data-tab-type="temporary"]').dataset.tabType, 'temporary');
+    assert.equal(live(988).dataset.url, saved.url);
+    await pinContext('b10'); assert.equal(menuItem('openSavedAddress'), null);
+    await context(988); assert.equal(menuItem('openSavedAddress'), null);
 });
