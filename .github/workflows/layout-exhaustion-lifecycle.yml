@@ -21,6 +21,9 @@ on:
       - 'manifest.json'
       - 'package*.json'
       - 'vite.config.js'
+      - 'bookmark-utils.js'
+      - 'startup-saved-pin-bindings.js'
+      - 'unresolved-saved-pin-row.js'
 permissions:
   contents: read
 jobs:
@@ -60,6 +63,8 @@ jobs:
           set -o pipefail
           mkdir -p test-results/layout-exhaustion
           xvfb-run --auto-servernum node scripts/packaged-layout-exhaustion.mjs 2>&1 | tee test-results/layout-exhaustion/runner.log
+      - name: Compare ambiguous and exact saved pins in a fresh native Chrome profile
+        run: xvfb-run --auto-servernum node scripts/packaged-layout-exhaustion-saved-pin-twins.mjs
       - name: Preserve synthetic success or failure evidence only
         if: always()
         uses: actions/upload-artifact@v4

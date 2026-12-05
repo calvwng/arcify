@@ -2490,8 +2490,8 @@ select:focus-visible,
 .tab[data-split-outline="last"]::after { border-style: solid; border-top: 0; border-radius: 0 0 10px 10px; }
 .tab[data-split-outline] .today-split-badge { opacity: 1; font-weight: 600; white-space: normal; }
 
-.shared-today-remote { display:block; width:100%; text-align:left; padding:8px; margin:2px 0; border:0; border-radius:6px; background:transparent; color:inherit; font:inherit; cursor:pointer; overflow-wrap:anywhere; }
-.shared-today-remote:hover, .shared-today-remote:focus-visible { background:rgba(127,127,127,.18); }
+.unresolved-saved-pin, .shared-today-remote { display:block; width:100%; text-align:left; padding:8px; margin:2px 0; border:0; border-radius:6px; background:transparent; color:inherit; font:inherit; cursor:pointer; overflow-wrap:anywhere; }
+.unresolved-saved-pin:hover, .unresolved-saved-pin:focus-visible, .shared-today-remote:hover, .shared-today-remote:focus-visible { background:rgba(127,127,127,.18); }
 
 
 /* Explicit saved-Favorite reattachment keeps existing pages in place. */
