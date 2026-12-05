@@ -1,0 +1,71 @@
+name: Windows Helium exact keyboard selection A/B
+on:
+  pull_request:
+    branches: [review/sidebar-selection-delete-focus-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  helium-delete:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/helium158-selection-delete-20261205'
+    name: Helium keyboard close ${{ matrix.variant }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: baseline
+            product: 05119b08d3463199d011fd3e37c0a0484b775cde
+            digest: 001bda7b8c6702f1b2dd23ab51212ed6a07265d72800ab9d01d189515e1ddf74
+          - variant: candidate
+            product: e58dd6de5ae3b2728e93f507c210af3040a6b34e
+            digest: 6a0ec45726b0683099e19c75d38144229bc710ace7cc1169d914798851092911
+    env:
+      ARCIFY_VARIANT: ${{ matrix.variant }}
+      ARCIFY_PRODUCT: ${{ matrix.product }}
+      ARCIFY_SIDEBAR_DIGEST: ${{ matrix.digest }}
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ matrix.product }}
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.22.3'
+      - run: npm ci
+        working-directory: product
+      - run: npm run build
+        working-directory: product
+      - name: Copy QA-only script into exact product worktree
+        shell: pwsh
+        run: Copy-Item scripts/qa-helium-selection-delete.mjs product/scripts/qa-helium-selection-delete.mjs
+      - name: Fetch and verify the pinned Helium ZIP
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'helium_0.22.6.1_x64-windows.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'arcify-helium-0.22.6.1'
+          Invoke-WebRequest 'https://github.com/imputnet/helium-windows/releases/download/0.22.6.1/helium_0.22.6.1_x64-windows.zip' -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() -ne 'e8c2e72adfedf0b8c0ccf32f473b4c978d23f4d84834c10fa09393987327f5b6') { throw 'Unexpected Helium ZIP digest' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $bins = @(Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object { $_.Name -in @('chrome.exe', 'helium.exe') })
+          if ($bins.Count -ne 1) { throw 'Cannot identify exactly one Helium executable' }
+          if ($bins[0].VersionInfo.FileVersion -notmatch '^0\.22\.6\.1(\D|$)') { throw 'Unexpected Helium executable version' }
+          "HELIUM_BIN=$($bins[0].FullName)" >> $env:GITHUB_ENV
+      - run: node scripts/qa-helium-selection-delete.mjs
+        working-directory: product
+      - name: Retain synthetic selection receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: helium-delete-${{ matrix.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: product/test-results/helium-delete/receipt.json
+          if-no-files-found: warn
+          retention-days: 7
