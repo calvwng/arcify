@@ -1,0 +1,70 @@
+name: Disposable native Little Arc direct handoff
+on:
+  pull_request:
+    branches: [review/little-arc-direct-focus-20261205]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  direct:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-little-arc-direct-handoff-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [control, interrupt]
+    env:
+      CI: 'true'
+      ARCIFY_PAIRED_RUN_MODE: little-arc
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      PRODUCT: c31ee9188aad1a67b6a39cc24a60ac27d30677dd
+      ARCIFY_SPOTLIGHT_HEAD: df3b38e9d41eb8ada553f64efda6e033f815ab70
+      ARCIFY_DIRECT_ARM: ${{ matrix.arm }}
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: arcify
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: ${{ env.ARCIFY_SPOTLIGHT_HEAD }}
+          path: arcify-spotlight
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Verify exact unchanged product and build the pair
+        run: |
+          set -eu
+          test "$(git -C arcify rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          test "$(git -C arcify-spotlight rev-parse HEAD)" = "$ARCIFY_SPOTLIGHT_HEAD"
+          git -C arcify diff --exit-code "$PRODUCT" HEAD -- . ':!.github/workflows/qa-native-direct-handoff.yml' ':!scripts/qa-native-direct-handoff.mjs' ':!scripts/qa-compose-direct-runner.mjs'
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm test --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+          node --check arcify/scripts/qa-native-direct-handoff.mjs
+          node arcify/scripts/qa-compose-direct-runner.mjs
+          node --check arcify/scripts/qa-direct-runner.generated.mjs
+          node --check arcify/scripts/qa-direct-flow.generated.mjs
+      - name: Exercise real paired header and native Chrome window
+        working-directory: arcify
+        run: xvfb-run --auto-servernum node scripts/qa-direct-runner.generated.mjs ../arcify-spotlight
+      - name: Retain synthetic observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: direct-handoff-${{ matrix.arm }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            arcify/test-results/direct-handoff/receipt.json
+            arcify/test-results/paired-chrome-little-arc/report.json
+          if-no-files-found: warn
+          retention-days: 7
