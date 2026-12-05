@@ -51,12 +51,15 @@ export function createLittleArcDirectService(store, api, {sourceRecord, destinat
 // Never remove a window: closing its exact controller leaves unrelated pages intact.
 export async function finishLittleArcPlacement(api,record,result){
  if(result?.phase!=='committed'||result.tabId!==record.tabId||result.windowId===record.windowId)throw Error('Placement was not confirmed. Check your windows; it will not be retried.');
- let focused=false,controllerClosed=false,changed=false;const removers=[];
+ let focused=false,controllerClosed=false,changed=false,handoffInterrupted=false;const removers=[];
  const listen=(event,fn)=>{event?.addListener(fn);if(event)removers.push(()=>event.removeListener(fn));};
  const ids=new Set([record.controllerTabId,result.tabId]);
  listen(api.tabs.onUpdated,(id,change)=>{if(ids.has(id)&&(['url','pendingUrl','pinned','splitViewId'].some(k=>Object.hasOwn(change,k))||change.status==='loading'))changed=true;});
  listen(api.tabs.onDetached,id=>{if(ids.has(id))changed=true;});listen(api.tabs.onReplaced,(added,removed)=>{if(ids.has(added)||ids.has(removed))changed=true;});listen(api.tabs.onRemoved,id=>{if(ids.has(id))changed=true;});
  listen(api.windows.onRemoved,id=>{if(id===record.windowId||id===result.windowId)changed=true;});
+ // Once the destination accepted focus, an observed departure cancels ancillary cleanup, even if it returns.
+ listen(api.windows.onFocusChanged,id=>{if(focused&&id!==result.windowId)handoffInterrupted=true;});
+ listen(api.tabs.onActivated,({windowId,tabId})=>{if(focused&&windowId===result.windowId&&tabId!==result.tabId)handoffInterrupted=true;});
  try{
   let tab=await api.tabs.get(result.tabId);
   if(tab.id!==record.tabId||tab.windowId!==result.windowId)throw Error('Moved page changed.');
@@ -69,9 +72,13 @@ export async function finishLittleArcPlacement(api,record,result){
   if(controller.id===record.controllerTabId&&controller.windowId===record.windowId&&!controller.incognito&&controller.url===expected&&!controller.pinned&&(controller.splitViewId===undefined||controller.splitViewId===-1)&&(!controller.pendingUrl||controller.pendingUrl===expected)){
    // Re-read destination immediately before cleanup; no URL-based page lookup.
    tab=await api.tabs.get(result.tabId);
-   if(tab.windowId!==result.windowId||!tab.active)throw Error('Destination changed.');
+   if(tab.id!==result.tabId||tab.windowId!==result.windowId||!tab.active){focused=false;return {...result,focused,controllerClosed};}
    const lastController=await api.tabs.get(record.controllerTabId);
-   if(changed||lastController.windowId!==record.windowId||lastController.url!==expected||lastController.pendingUrl&&lastController.pendingUrl!==expected||lastController.incognito||lastController.pinned||lastController.splitViewId!==undefined&&lastController.splitViewId!==-1)throw Error('Controller changed during cleanup.');
+   // A tab can remain active inside an unfocused window; recheck both exact native targets after awaited controller work.
+   const [finalTab,finalWindow]=await Promise.all([api.tabs.get(result.tabId),api.windows.get(result.windowId)]);
+   focused=finalTab?.id===result.tabId&&finalTab.windowId===result.windowId&&finalTab.active===true&&finalWindow?.id===result.windowId&&finalWindow.focused===true;
+   if(!focused||handoffInterrupted)return {...result,focused,controllerClosed};
+   if(changed||lastController.id!==record.controllerTabId||lastController.windowId!==record.windowId||lastController.url!==expected||lastController.pendingUrl&&lastController.pendingUrl!==expected||lastController.incognito||lastController.pinned||lastController.splitViewId!==undefined&&lastController.splitViewId!==-1)throw Error('Controller changed during cleanup.');
    await api.tabs.remove(controller.id);
    try{await api.tabs.get(controller.id);}catch{controllerClosed=true;}
   }
