@@ -339,6 +339,55 @@ test('same-window duplicate URLs recover by position rather than query order', a
     assert.deepEqual(local.tabNameOverridesById, { 10: 'First', 20: 'Second' });
 });
 
+// Snapshot capture excludes our startup pages, but retains absolute native strip positions.
+for (const [kind, helper, moved, recover] of [
+    ['our launcher', { url: 'chrome-extension://arcify/startup-launcher.html?restored=1' }, false, true],
+    ['pending navigation to our prompt', { url: 'about:blank', pendingUrl: 'chrome-extension://arcify/startup-prompt.html' }, false, true],
+    ['another extension’s lookalike', { url: 'chrome-extension://unrelated/startup-launcher.html' }, false, false],
+    ['an extra ordinary tab', { url: 'https://example.test/new' }, false, false],
+    ['our launcher with shifted native positions', { url: 'chrome-extension://arcify/startup-launcher.html' }, true, false],
+]) test(`same-window duplicate recovery with ${kind} respects the captured cohort`, async () => {
+    const duplicate = 'https://example.test/same';
+    tabs = [1, 2].map((id, index) => ({ id, windowId: 1, index, url: duplicate }));
+    local.tabNameOverridesById = { 1: 'First', 2: 'Second' };
+    await new SpaceStore().dispatch({ action: 'get' });
+    session = {}; chrome.storage.session = area(session);
+    tabs = [
+        { id: 20, windowId: 11, index: moved ? 2 : 1, url: duplicate },
+        { id: 90, windowId: 11, index: moved ? 0 : 2, ...helper },
+        { id: 10, windowId: 11, index: moved ? 1 : 0, url: duplicate },
+    ];
+    const store = new SpaceStore();
+    await store.dispatch({ action: 'get' });
+    assert.deepEqual(local.tabNameOverridesById, recover ? { 10: 'First', 20: 'Second' } : {});
+    assert.equal(store.restoreQueue.filter(record => record.url === duplicate).length, recover ? 0 : 2);
+    if (recover) {
+        assert.equal(ownerOf(local.spaces, 10)?.id, 'a');
+        assert.equal(ownerOf(local.spaces, 20)?.id, 'b');
+        assert.equal(ownerOf(local.spaces, 90), undefined);
+    }
+});
+
+test('a startup helper alone cannot distinguish two equal live windows on restore', async () => {
+    const duplicate = 'https://example.test/same';
+    tabs = [1, 2].map((id, index) => ({ id, windowId: 1, index, url: duplicate }));
+    local.tabNameOverridesById = { 1: 'First', 2: 'Second' };
+    await new SpaceStore().dispatch({ action: 'get' });
+    session = {}; chrome.storage.session = area(session);
+    tabs = [
+        { id: 10, windowId: 11, index: 0, url: duplicate },
+        { id: 20, windowId: 11, index: 1, url: duplicate },
+        { id: 90, windowId: 11, index: 2, url: chrome.runtime.getURL('startup-launcher.html') },
+        { id: 30, windowId: 22, index: 0, url: duplicate },
+        { id: 40, windowId: 22, index: 1, url: duplicate },
+    ];
+    const store = new SpaceStore();
+    await store.dispatch({ action: 'get' });
+    assert.deepEqual(local.tabNameOverridesById, {});
+    assert.equal(store.restoreWindowKeys.size, 0);
+    assert.equal(store.restoreQueue.filter(record => record.url === duplicate).length, 2);
+});
+
 test('identical windows retain ambiguous recovery metadata without assigning it arbitrarily', async () => {
     tabs = [{ id: 1, windowId: 1, index: 0, url: 'https://same.test/' },
         { id: 2, windowId: 2, index: 0, url: 'https://same.test/' }];
@@ -902,17 +951,21 @@ for (const inverted of [false, true]) for (const top of [false, true]) test(`unc
 });
 
 for (const inverted of [false, true]) test(`late other-window restore retains exact pending window scope and authored order inverted=${inverted}`, async () => {
-    sync.invertTabOrder = inverted; tabs[1].windowId = 2;
+    sync.invertTabOrder = inverted; tabs[0].index = 0; tabs[1].windowId = 2; tabs[1].index = 0;
     local.spaces = [space('a', [1, 2])];
     session.restoredTabRanks = [[1, 0], [2, 2]];
     session.spaceRestoreWindowKeys = [[2, 'second-window']];
-    session.spaceRestoreQueue = [{ spaceId: 'a', section: 'temporaryTabs', order: 1, url: 'https://late-window.test/', windowKey: 'second-window' }];
+    local.spaceWindowSnapshot = [{ key: 'second-window', tabs: [
+        { index: 0, url: tabs[1].url }, { index: 1, url: 'https://late-window.test/' }
+    ] }];
+    session.spaceRestoreQueue = [{ tabId: 40, spaceId: 'a', section: 'temporaryTabs', order: 1,
+        url: 'https://late-window.test/', windowKey: 'second-window', tabIndex: 1 }];
     const store = new SpaceStore(); store.install(); await store.run(() => {});
     const fresh = { id: 3, windowId: 1, url: 'https://fresh-window.test/' };
     tabs.push(fresh); chrome.tabs.onCreated.emit(fresh); await store.run(() => {});
     const intended = [...store.spaces[0].temporaryTabs];
     const reload = new SpaceStore(); await reload.initialize();
-    const late = { id: 4, windowId: 2, url: 'https://late-window.test/' }; tabs.push(late);
+    const late = { id: 4, windowId: 2, index: 1, url: 'https://late-window.test/' }; tabs.push(late);
     reload.track(late); await reload.persist();
     assert.deepEqual(reload.spaces[0].temporaryTabs.filter(id => id !== 4), intended);
     assert.equal(reload.restoreQueue.length, 0);
@@ -1280,6 +1333,12 @@ test('a restored child retains its saved section and Space ahead of recovery-par
     store.restoreQueue.push({ spaceId: 'b', section: 'spaceBookmarks', order: 0, url: 'https://restored-child.test/' });
     const child = { id: 3, windowId: 1, openerTabId: 1, pendingUrl: 'https://restored-child.test/' }; tabs.push(child);
     chrome.tabs.onCreated.emit(child); await store.run(() => {});
+    // A tentative target must not consume the historical row, even in the
+    // older no-window-key format. The normal native commit restores it.
+    assert.deepEqual(store.spaces[1].spaceBookmarks, []); assert(store.recoveryCandidates.has(3));
+    assert(store.restoreQueue.some(r => r.url === child.pendingUrl));
+    child.url = child.pendingUrl; delete child.pendingUrl;
+    chrome.tabs.onUpdated.emit(3, { url: child.url }, structuredClone(child)); await store.run(() => {});
     assert.deepEqual(store.spaces[1].spaceBookmarks, [3]);
     assert(!store.spaces[0].temporaryTabs.includes(3)); assert(store.recoveryCandidates.has(1));
 });
@@ -1308,3 +1367,947 @@ test('recovery-parent siblings retain existing newest-nearest-parent policy', as
     const visible = visibleToday(store), parent = visible.indexOf(1);
     assert.deepEqual(visible.slice(parent + 1, parent + 3), [5, 3]); assert(store.recoveryCandidates.has(1));
 });
+
+// Model two truly indistinguishable normal windows, not duplicate URL as proof.
+// Their tabs have separate native IDs; only the order of native observations changes.
+for (const arrival of ['before-read', 'created-during-io', 'visible-without-event', 'navigated-during-io',
+    'created-across-native-read', 'after-first-match']) test(`cold legacy restore sees the full live cohort: ${arrival}`, async () => {
+    const duplicate = 'https://example.test/same';
+    const twin = (windowId, ids) => ids.map((id, index) => ({ id, index, windowId, url: duplicate }));
+    const helper = (id, windowId) => ({ id, windowId, index: 2, url: chrome.runtime.getURL('startup-launcher.html') });
+    tabs = [...twin(1, [1, 2]), helper(3, 1)];
+    local.tabNameOverridesById = { 1: 'First', 2: 'Second' };
+    await new SpaceStore().dispatch({ action: 'get' });
+    assert.equal(local.spaceWindowSnapshot.length, 1);
+    assert.deepEqual(local.spaceWindowSnapshot[0].tabs.map(t => [t.url, t.index]), [[duplicate, 0], [duplicate, 1]]);
+
+    const historical = structuredClone(local.spaceTabSnapshot);
+    session = {}; chrome.storage.session = area(session);
+    const competitors = twin(22, [30, 40]);
+    tabs = [...twin(11, [10, 20]), helper(90, 11)];
+    if (arrival === 'before-read') tabs.push(...competitors);
+    if (arrival === 'navigated-during-io') tabs.push(...competitors.map(t => ({ ...t, url: `https://example.test/other-${t.index}` })));
+    const cold = new SpaceStore();
+    const firstRead = [], firstDecision = [], nameWrites = [];
+    const peerIds = rows => rows.filter(t => t.windowId === 22 && t.url === duplicate).map(t => t.id);
+    let ioStarted = false, appeared = arrival === 'before-read';
+    const appear = () => {
+        assert.equal(appeared, false);
+        appeared = true;
+        if (arrival === 'navigated-during-io') {
+            for (const t of competitors) {
+                const existing = tabs.find(row => row.id === t.id);
+                existing.url = duplicate;
+                chrome.tabs.onUpdated.emit(t.id, { url: duplicate }, structuredClone(existing));
+            }
+        } else {
+            tabs.push(...competitors);
+            if (arrival !== 'visible-without-event') for (const t of competitors) chrome.tabs.onCreated.emit(structuredClone(t));
+        }
+    };
+    const read = chrome.tabs.query.bind(chrome.tabs);
+    chrome.tabs.query = async query => {
+        const result = await read(query);
+        if (!firstRead.length) firstRead.push(...result.map(t => t.id));
+        // The browser already took the returned snapshot before both real-shape events
+        // arrived. Another unconditional query alone cannot certify this observation.
+        if (!appeared && ioStarted && !firstDecision.length && arrival === 'created-across-native-read') appear();
+        return result;
+    };
+    const epoch = chrome.storage.session.get.bind(chrome.storage.session);
+    chrome.storage.session.get = async keys => {
+        if (!ioStarted && keys === 'spaceExplicitTodayEpoch') {
+            assert(firstRead.length >= 3);
+            assert.equal(firstDecision.length, 0);
+            ioStarted = true;
+            if (['created-during-io', 'visible-without-event', 'navigated-during-io'].includes(arrival)) appear();
+        }
+        return epoch(keys);
+    };
+    const track = cold.track.bind(cold);
+    cold.track = (tab, opts) => {
+        if (!firstDecision.length && !cold.initialized && cold.restoreQueue.length) firstDecision.push(peerIds(tabs));
+        return track(tab, opts);
+    };
+    const persist = cold.persist.bind(cold);
+    cold.persist = async (...args) => {
+        if (!appeared && arrival === 'after-first-match') {
+            assert.equal(cold.restoreQueue.length, 0, 'expected an earlier admitted match before this control event');
+            appear();
+        }
+        return persist(...args);
+    };
+    const write = chrome.storage.local.set.bind(chrome.storage.local);
+    chrome.storage.local.set = async patch => {
+        if (patch.tabNameOverridesById && Object.keys(patch.tabNameOverridesById).length)
+            nameWrites.push(structuredClone(patch.tabNameOverridesById));
+        return write(patch);
+    };
+    cold.install(); await cold.run(() => {}); await cold.chain;
+    assert.equal(appeared, true, 'fixture missed its ordering');
+    const after = arrival === 'after-first-match';
+    assert.deepEqual(firstDecision, [after ? [] : [30, 40]]);
+    const expected = after ? { 10: 'First', 20: 'Second' } : {};
+    assert.deepEqual(nameWrites, after ? [expected] : [], 'no transient guessed name write');
+    assert.deepEqual(local.tabNameOverridesById, expected);
+    assert.deepEqual([...cold.restoreWindowKeys.keys()], after ? [11] : []);
+    assert.deepEqual(cold.restoreQueue.filter(record => record.url === duplicate), after ? [] : historical);
+    assert.deepEqual(cold.spaces.find(space => space.id === 'b').temporaryTabs, after ? [20] : []);
+});
+
+
+test('unavailable optional native evidence preserves exact history until a later complete read', async () => {
+    const url = 'https://example.test/duplicate';
+    tabs = [1, 2].map((id, index) => ({ id, index, windowId: 1, url }));
+    local.tabNameOverridesById = { 1: 'First', 2: 'Second' };
+    await new SpaceStore().dispatch({ action: 'get' });
+    const historical = structuredClone(local.spaceTabSnapshot);
+    session = {}; chrome.storage.session = area(session);
+    tabs = [10, 20].map((id, index) => ({ id, index, windowId: 11, url }));
+    const cold = new SpaceStore(), read = chrome.tabs.query.bind(chrome.tabs);
+    const evidence = cold.readRestoreView.bind(cold);
+    let optional = false, unavailable = true, refused = 0;
+    cold.readRestoreView = async opts => {
+        optional = opts?.optionalNativeRead === true;
+        try { return await evidence(opts); } finally { optional = false; }
+    };
+    chrome.tabs.query = async query => {
+        if (optional && unavailable) { refused++; throw Error('native evidence unavailable'); }
+        return read(query);
+    };
+    await cold.dispatch({ action: 'get' });
+    assert(refused > 0);
+    assert.deepEqual(local.tabNameOverridesById, {});
+    assert.deepEqual(cold.restoreQueue, historical);
+    unavailable = false;
+    await cold.run(() => cold.persist());
+    assert.deepEqual(local.tabNameOverridesById, { 10: 'First', 20: 'Second' });
+    assert.deepEqual(cold.restoreQueue, []);
+});
+
+test('a successful optional native read cannot suppress a failed containment observation', async () => {
+    const store = new SpaceStore();
+    store.transientWindows = { observe() {}, async flushObservedUnlocked() { throw Error('containment not confirmed'); } };
+    await assert.rejects(store.readRestoreView({ optionalNativeRead: true }), /containment not confirmed/);
+});
+
+test('a preflight tab cannot inherit another current tab’s unique-URL record', async () => {
+    const a = 'https://example.test/a', b = 'https://example.test/b', fresh = 'https://example.test/new';
+    const strip = (ids, windowId) => [
+        { id: ids[0], windowId, index: 0, url: a }, { id: ids[1], windowId, index: 1, url: b }
+    ];
+    tabs = strip([1, 2], 1); local.tabNameOverridesById = { 1: 'First', 2: 'Second' };
+    await new SpaceStore().dispatch({ action: 'get' });
+    session = {}; chrome.storage.session = area(session); tabs = strip([10, 20], 11);
+    const cold = new SpaceStore(), epoch = chrome.storage.session.get.bind(chrome.storage.session);
+    let changed = false;
+    chrome.storage.session.get = async keys => {
+        if (!changed && keys === 'spaceExplicitTodayEpoch') {
+            changed = true;
+            tabs[0] = { id: 10, windowId: 11, index: 2, url: fresh };
+            tabs.push({ id: 30, windowId: 11, index: 0, url: a });
+            chrome.tabs.onUpdated.emit(10, { url: fresh }, structuredClone(tabs[0]));
+            chrome.tabs.onCreated.emit(structuredClone(tabs.at(-1)));
+        }
+        return epoch(keys);
+    };
+    const write = chrome.storage.local.set.bind(chrome.storage.local), captured = [];
+    chrome.storage.local.set = async patch => {
+        if (patch.tabNameOverridesById) captured.push(structuredClone(patch.tabNameOverridesById));
+        return write(patch);
+    };
+    cold.install(); await cold.run(() => {}); await cold.chain;
+    assert.equal(changed, true);
+    assert(!captured.some(overrides => Object.hasOwn(overrides, 10)), 'the newly navigated ID never receives the old name');
+    assert.deepEqual(local.tabNameOverridesById, { 20: 'Second', 30: 'First' });
+    assert.equal(cold.restoreQueue.length, 0);
+});
+
+test('a direct reconcile cannot reuse a cached cohort after an observed creation', async () => {
+    const duplicate = 'https://example.test/dupe';
+    const rows = (ids, windowId) => ids.map((id, index) => ({ id, index, windowId, url: duplicate }));
+    tabs = rows([1, 2], 1);
+    local.tabNameOverridesById = { 1: 'First', 2: 'Second' };
+    await new SpaceStore().dispatch({ action: 'get' });
+    session = {}; chrome.storage.session = area(session);
+    const first = rows([10, 20], 11), second = rows([30, 40], 22);
+    tabs = [...first, ...second];
+    const cold = new SpaceStore(); cold.install(); await cold.run(() => {}); await cold.chain;
+    assert.equal(cold.restoreQueue.length, 2);
+    await cold.run(async () => {
+        // A synchronous reconciler has a complete, once-unique cache. The new
+        // twin's handlers are queued behind us but its creation already invalidated it.
+        tabs = [...first];
+        await cold.refreshLiveTabs();
+        tabs.push(...second);
+        for (const t of second) chrome.tabs.onCreated.emit(structuredClone(t));
+        for (const t of first) cold.track(t);
+        assert.deepEqual([...cold.restoreWindowKeys], []);
+        assert.equal(cold.restoreQueue.length, 2);
+        assert.equal(cold.restoredMetadata.length, 0);
+    });
+    await cold.chain;
+    assert.deepEqual(local.tabNameOverridesById, {});
+    assert.equal(cold.restoreQueue.length, 2);
+});
+
+// Reproduce the native Helium failure with a real warm checkpoint and a new
+// browser session, including its durable context without explicit placements.
+const heliumColdCases = [
+    { name: 'settled, no Setup', expected: true },
+    { name: 'settled, Setup appended', extra: { url: 'chrome://setup/' }, expected: true },
+    { name: 'unloaded with committed URL, no Setup', readiness: 'unloaded', expected: true },
+    { name: 'unloaded with committed URL, Setup appended', readiness: 'unloaded', extra: { url: 'chrome://setup/' }, expected: true },
+    { name: 'missing URL, no Setup', readiness: 'missing', settle: true },
+    { name: 'missing URL, Setup appended', readiness: 'missing', extra: { url: 'chrome://setup/' }, settle: true },
+    { name: 'pending URL only, no Setup', readiness: 'pending', settle: true },
+    { name: 'pending URL only, Setup appended', readiness: 'pending', extra: { url: 'chrome://setup/' }, settle: true },
+    { name: 'contradictory committed and pending URLs', readiness: 'contradictory' },
+    { name: 'contradictory URLs, Setup appended', readiness: 'contradictory', extra: { url: 'chrome://setup/' } },
+    { name: 'ordinary extra URL', extra: { url: 'https://example.test/unrelated' } },
+    { name: 'unrelated browser URL', extra: { url: 'chrome://version/' } },
+    { name: 'Setup URL lookalike', extra: { url: 'chrome://setup/other' } },
+    { name: 'Setup navigating to an unrelated page', extra: { url: 'chrome://setup/', pendingUrl: 'https://example.test/unrelated' } },
+    { name: 'pinned Setup', extra: { url: 'chrome://setup/', pinned: true } },
+    { name: 'Setup interposed before the original positions', extra: { url: 'chrome://setup/' }, interposed: true },
+    { name: 'Setup at a nonadjacent raw index', extra: { url: 'chrome://setup/', index: 3 } },
+    { name: 'two appended Setup tabs', extra: { url: 'chrome://setup/' }, anotherSetup: true },
+    { name: 'comparable rival without Setup', extra: { url: 'chrome://setup/' }, twin: true },
+    { name: 'both comparable windows with Setup', extra: { url: 'chrome://setup/' }, twin: true, rivalSetup: true },
+    { name: 'an otherwise exact strip has a Setup-suffixed rival', twin: true, rivalSetup: true },
+    { name: 'a rival with a contradictory pending user URL is still possible', extra: { url: 'chrome://setup/' }, twin: true, rivalPending: 'user' },
+    { name: 'an unsettled browser-owned Setup on a rival does not erase the rival', twin: true, rivalSetup: true, rivalPending: 'setup' },
+    { name: 'an inverse pending navigation still makes the rival possible', extra: { url: 'chrome://setup/' }, twin: true, rivalPending: 'inverse-user' },
+    { name: 'pending-only Setup on an otherwise exact rival cannot make it invisible', twin: true, rivalSetup: true, rivalPending: 'pending-setup' },
+    { name: 'rival appears while a duplicate destination is awaiting commitment', readiness: 'pending', extra: { url: 'chrome://setup/' }, settle: true, settleWithTwin: true },
+];
+for (const example of heliumColdCases) test('Windows Helium cold legacy replay: ' + example.name, async () => {
+    const { extra, expected, readiness, interposed, twin, rivalSetup, rivalPending, anotherSetup, settle, settleWithTwin } = example;
+    const url = 'http://127.0.0.1:54137/arcify-today/synthetic';
+    const row = (id, windowId, index, value = url) => ({
+        id, windowId, index, url: value, pinned: false, incognito: false, groupId: -1, status: 'complete'
+    });
+    const beta = { name: 'QA Beta kept', originalDomain: '127.0.0.1' };
+    const alpha = { name: 'QA Alpha kept', originalDomain: '127.0.0.1' };
+    const expectedNames = { 10: beta, 20: alpha };
+    local.spaces = [{ ...space('home', [2]), name: 'Home' }, { ...space('blue', [1]), name: 'QA Recovery Blue' }];
+    tabs = [row(1, 1, 0), row(2, 1, 1)];
+    chrome.tabs.get = async id => structuredClone(tabs.find(tab => tab.id === id));
+    const warm = new SpaceStore();
+    warm.favoriteStore = {
+        initialize: async () => {}, reconcile: async () => {}, ownsTab: () => false,
+        ownershipPersistence: { browserIdentity: async () => ({ epoch: 'old-browser-epoch', generation: 'test-package-generation' }) }
+    };
+    await warm.dispatch({ action: 'get' });
+    assert.equal(local.spaceDurableTodayLayout.cohorts[0].placements.length, 2);
+    await Utils.setTabNameOverride(1, url, beta.name);
+    await Utils.setTabNameOverride(2, url, alpha.name);
+    await warm.run(() => warm.persist());
+    const historic = structuredClone(local.spaceTabSnapshot);
+    const saved = [{ index: 0, url, pinned: false }, { index: 1, url, pinned: false }];
+    assert.deepEqual(local.spaceWindowSnapshot.map(window => window.tabs), [saved]);
+    assert.equal(local.spaceExplicitTodayCheckpoint, null);
+    assert.deepEqual(local.spaceDurableTodayLayout.cohorts.map(cohort => ({
+        signature: cohort.signature, placements: cohort.placements, overrides: cohort.overrides,
+        nativeIds: cohort.binding.tabIds, epoch: cohort.binding.epoch.kind
+    })), [{ signature: saved, placements: [], overrides: [], nativeIds: [1, 2], epoch: 'browser' }]);
+    assert.deepEqual(historic.map(record => [record.tabIndex, record.spaceId, record.nameOverride]).sort(),
+        [[0, 'blue', beta], [1, 'home', alpha]]);
+
+    session = {}; chrome.storage.session = area(session);
+    const liveBeta = row(10, 11, interposed ? 1 : 0);
+    const liveAlpha = row(20, 11, interposed ? 2 : 1);
+    if (readiness === 'unloaded') Object.assign(liveAlpha, { status: 'unloaded', discarded: true });
+    if (readiness === 'pending' || readiness === 'missing') {
+        delete liveAlpha.url;
+        liveAlpha.status = 'loading';
+        if (readiness === 'pending') liveAlpha.pendingUrl = url;
+    }
+    if (readiness === 'contradictory') Object.assign(liveAlpha, { status: 'loading', pendingUrl: 'https://example.test/other-target' });
+    // Deliberately enumerate alpha before beta; the identity source is absolute native index.
+    tabs = [liveAlpha, liveBeta];
+    if (extra) tabs.push({ ...row(90, 11, interposed ? 0 : 2), ...extra });
+    if (anotherSetup) tabs.push(row(92, 11, 3, 'chrome://setup/'));
+    if (twin) {
+        const rivalBeta = row(30, 22, 0);
+        const rivalAlpha = row(40, 22, 1);
+        if (rivalPending === 'user') rivalAlpha.pendingUrl = 'https://example.test/other-target';
+        if (rivalPending === 'inverse-user') {
+            Object.assign(rivalBeta, { url: 'https://example.test/beta-target', pendingUrl: url });
+            Object.assign(rivalAlpha, { url: 'https://example.test/alpha-target', pendingUrl: url });
+        }
+        tabs.push(rivalBeta, rivalAlpha);
+        if (rivalSetup) {
+            const setup = row(91, 22, 2, 'chrome://setup/');
+            if (rivalPending === 'setup') setup.pendingUrl = 'https://example.test/other-target';
+            if (rivalPending === 'pending-setup') {
+                delete setup.url;
+                setup.pendingUrl = 'chrome://setup/';
+            }
+            tabs.push(setup);
+        }
+    }
+    const cold = new SpaceStore();
+    const decisions = [], writes = [];
+    const track = cold.track.bind(cold);
+    cold.track = (tab, options) => {
+        if (!cold.initialized && [10, 20].includes(tab.id)) decisions.push({
+            id: tab.id, index: tab.index, url: tab.url, pendingUrl: tab.pendingUrl,
+            provisional: cold.layoutProvisional?.has(tab.id) ?? false,
+            contextPlacements: cold.durableLayout.cohorts[0].placements.length,
+            observed: options?.restoreView?.tabs.map(item => [item.id, item.index, item.url, item.pendingUrl])
+        });
+        return track(tab, options);
+    };
+    const write = chrome.storage.local.set.bind(chrome.storage.local);
+    chrome.storage.local.set = async values => {
+        if (values.tabNameOverridesById && Object.keys(values.tabNameOverridesById).length)
+            writes.push(structuredClone(values.tabNameOverridesById));
+        return write(values);
+    };
+    cold.install();
+    await cold.dispatch({ action: 'get' });
+    await cold.chain;
+    assert.deepEqual(decisions.map(decision => decision.id), [20, 10]);
+    assert(decisions.every(decision => decision.contextPlacements === 0 && decision.observed.length === tabs.length));
+    const alive = decision => ({
+        writes, overrides: local.tabNameOverridesById, destinations: [10,20].map(id => ownerOf(cold.spaces, id)?.id),
+        queued: cold.restoreQueue.filter(tab => tab.url === url).map(tab => tab.tabId),
+        decisions: decision ? decisions : undefined
+    });
+    if (process.env.ARCIFY_HELIUM_MATRIX_TRACE) console.log(example.name, JSON.stringify(alive(true)));
+    assert.deepEqual(local.tabNameOverridesById, expected ? expectedNames : {}, 'active metadata after cold initial reconciliation');
+    assert.deepEqual(writes, expected ? [expectedNames] : [], 'no transient guessed write');
+    assert.equal(ownerOf(cold.spaces, 10)?.id, expected ? 'blue' : 'home');
+    assert.equal(ownerOf(cold.spaces, 20)?.id, 'home');
+    assert.deepEqual(cold.restoreQueue.filter(tab => tab.url === url), expected ? [] : historic);
+    if (extra) {
+        assert.equal(ownerOf(cold.spaces, 90)?.id, extra.pinned ? undefined : 'home', 'a helper must not be globally hidden');
+        assert.equal(local.spaceTabSnapshot.find(tab => tab.tabId === 90)?.tabIndex,
+            extra.pinned ? undefined : (extra.index ?? (interposed ? 0 : 2)), 'retain the actual Today row and raw index');
+    }
+    if (twin) {
+        assert.equal(cold.restoreWindowKeys.size, 0);
+        assert.equal(ownerOf(cold.spaces, 30)?.id, 'home');
+        assert.equal(ownerOf(cold.spaces, 40)?.id, 'home');
+    }
+    if (settle) {
+        if (settleWithTwin) {
+            // A prior unique anchor may already be persisted after a partial
+            // restore/worker suspension. It must not vouch for either new name.
+            cold.restoreWindowKeys.set(11, historic[0].windowKey);
+            tabs.push(row(30, 22, 0), row(40, 22, 1));
+        }
+        liveAlpha.url = url;
+        delete liveAlpha.pendingUrl;
+        liveAlpha.status = 'complete';
+        chrome.tabs.onUpdated.emit(liveAlpha.id, { url, status: 'complete' }, structuredClone(liveAlpha));
+        await cold.dispatch({ action: 'get' });
+        await cold.chain;
+        if (process.env.ARCIFY_HELIUM_MATRIX_TRACE) console.log(example.name + ' after settling', JSON.stringify(alive(false)));
+        assert.deepEqual(local.tabNameOverridesById, settleWithTwin ? {} : expectedNames,
+            'complete evidence permits placement only if the window is still distinguishable');
+        assert.deepEqual(writes, settleWithTwin ? [] : [expectedNames], 'no partial write before the completed observation');
+        assert.equal(ownerOf(cold.spaces, 10)?.id, settleWithTwin ? 'home' : 'blue');
+        assert.equal(ownerOf(cold.spaces, 20)?.id, 'home');
+        assert.deepEqual(cold.restoreQueue, settleWithTwin ? historic : []);
+    }
+    assert.deepEqual(mutations, []);
+});
+
+test('Windows Helium cold legacy matcher rechecks rivals despite a previously reserved window', async () => {
+    const { matchRestoreRecord } = await import('../../space-restore.js');
+    const url = 'https://duplicate.test/';
+    const row = (id, windowId, index, overrides = {}) => ({ id, windowId, index, url, pinned: false, ...overrides });
+    const queue = [0, 1].map(tabIndex => ({ windowKey: 'saved', url, tabIndex }));
+    const saved = [{ key: 'saved', tabs: [0, 1].map(index => ({ index, url, pinned: false })) }];
+    const current = [row(10, 11, 0), row(20, 11, 1), row(90, 11, 2, { url: 'chrome://setup/' })];
+    const rival = [row(30, 22, 0, { url: 'https://navigating.test/', pendingUrl: url }), row(40, 22, 1)];
+    assert.equal(matchRestoreRecord(current[0], queue, saved, new Map([[11, 'saved']]), current), 0);
+    assert.equal(matchRestoreRecord(current[0], queue, saved, new Map([[11, 'saved']]), [...current, ...rival]), -1);
+    assert.equal(matchRestoreRecord(current[1], queue, saved, new Map([[11, 'saved']]), [...current, ...rival]), -1);
+});
+
+test('Windows Helium cold legacy matcher preserves a historically recorded Setup slot', async () => {
+    const { matchRestoreRecord } = await import('../../space-restore.js');
+    const url = 'https://duplicate.test/';
+    const slots = [{ index: 0, url, pinned: false }, { index: 1, url, pinned: false }];
+    const setupSlot = { index: 2, url: 'chrome://setup/', pinned: false };
+    const saved = [{ key: 'had-setup', tabs: [...slots, setupSlot] }];
+    const newRows = [...slots, setupSlot].map((slot, index) => ({ ...slot, windowId: 11, id: index + 10 }));
+    const queue = [0, 1].map(tabIndex => ({ windowKey: 'had-setup', url, tabIndex }));
+    assert.equal(matchRestoreRecord(newRows[0], queue, saved, new Map(), newRows), 0);
+    assert.equal(matchRestoreRecord(newRows[0], queue, saved, new Map(), newRows.slice(0, 2)), -1);
+    // The browser's setup tab is not an anchor for choosing between two
+    // otherwise comparable historical records.
+    assert.equal(matchRestoreRecord(newRows[0],
+        [...queue, ...queue.map(record => ({ ...record, windowKey: 'no-setup' }))],
+        [...saved, { key: 'no-setup', tabs: slots }], new Map(), newRows), -1);
+});
+
+const coldRivalMatrix = [
+    ['missing duplicate URL resolves equal', { missing: 1, resolution: 'equal' }],
+    ['missing duplicate URL resolves different', { missing: 1, resolution: 'different' }],
+    ['unknown rival closes and original resolves', { missing: 1, resolution: 'closed' }],
+    ['an indefinitely unknown aligned rival stays pending across reads', { missing: 1, resolution: 'still-unknown' }],
+    ['missing first URL and reverse enumeration', { missing: 0, reverse: true, resolution: 'equal' }],
+    ['two missing URLs in a fully positioned rival', { missing: 'both', resolution: 'equal' }],
+    ['missing trailing URL may be Setup', { missing: 2, resolution: 'equal' }],
+    ['two full duplicate cores retain the separate durable ambiguity guard', { missing: 2, resolution: 'different', durableHolds: true }],
+    ['different known regular slot rules out rival despite unknown sibling', { missing: 1, conflicting: 'url' }],
+    ['different pin state rules out rival despite unknown sibling', { missing: 1, conflicting: 'pin' }],
+    ['different absolute position rules out rival despite unknown sibling', { missing: 1, conflicting: 'index' }],
+    ['extra third ordinary tab rules out rival despite unknown sibling', { missing: 1, conflicting: 'extra' }],
+    ['private lookalike is not a competing regular window', { missing: 1, conflicting: 'private' }],
+];
+for (const [name, spec] of coldRivalMatrix) test('Cold competing strip: ' + name, async () => {
+    const url = 'https://example.test/qa/duplicate', other = 'https://example.test/qa/unrelated', setup = 'chrome://setup/';
+    const row = (id, windowId, index, value = url) => ({ id, windowId, index, url: value,
+        pinned: false, incognito: false, groupId: -1, status: 'complete' });
+    const labels = { 10: { name: 'First saved', originalDomain: 'example.test' },
+        20: { name: 'Second saved', originalDomain: 'example.test' } };
+    tabs = [row(1, 1, 0), row(2, 1, 1)];
+    local.spaces = [{ ...space('blue', [1]), name: 'Blue' }, { ...space('home', [2]), name: 'Home' }];
+    chrome.tabs.get = async id => structuredClone(tabs.find(tab => tab.id === id));
+    const warm = new SpaceStore();
+    warm.favoriteStore = { initialize: async () => {}, reconcile: async () => {}, ownsTab: () => false,
+        ownershipPersistence: { browserIdentity: async () => ({ epoch: 'synthetic-old', generation: 'synthetic-package' }) } };
+    await warm.dispatch({action:'get'});
+    await Utils.setTabNameOverride(1, url, labels[10].name);
+    await Utils.setTabNameOverride(2, url, labels[20].name);
+    await warm.run(() => warm.persist());
+    const historic = structuredClone(local.spaceTabSnapshot);
+    assert.deepEqual(local.spaceWindowSnapshot.map(w => w.tabs.map(t => [t.index, t.url, t.pinned])),
+        [[[0,url,false],[1,url,false]]]);
+    assert.equal(local.spaceExplicitTodayCheckpoint, null);
+    assert.deepEqual(local.spaceDurableTodayLayout.cohorts.map(c => [c.placements, c.overrides]), [[[],[]]]);
+
+    session = {}; chrome.storage.session = area(session);
+    const destination = [row(10,11,0),row(20,11,1),row(90,11,2,setup)];
+    const rival = [row(30,22,0),row(40,22,1)];
+    if (spec.missing === 2) rival.push(row(91,22,2,setup));
+    const unseen = spec.missing === 'both' ? rival.slice() : [rival[spec.missing]];
+    for (const t of unseen) { delete t.url; t.status = 'loading'; }
+    if (spec.conflicting === 'url') rival[0].url = other;
+    if (spec.conflicting === 'pin') rival[0].pinned = true;
+    if (spec.conflicting === 'index') rival[1].index = 2;
+    if (spec.conflicting === 'extra') rival.push(row(91,22,2,other));
+    if (spec.conflicting === 'private') rival.forEach(t => t.incognito = true);
+    tabs = spec.reverse ? [...rival,...destination].reverse() : [...destination,...rival];
+    const cold = new SpaceStore(), writes = [], observations = [];
+    const set = chrome.storage.local.set.bind(chrome.storage.local);
+    chrome.storage.local.set = async value => {
+        if (Object.keys(value.tabNameOverridesById || {}).length) writes.push(structuredClone(value.tabNameOverridesById));
+        return set(value);
+    };
+    const track = cold.track.bind(cold);
+    cold.track = function(t, options) {
+        if (destination.slice(0,2).some(r => r.id === t.id) && !this.initialized) {
+            const view = options.restoreView;
+            observations.push({ target: t.id, coherent: view?.revision === (this.nativeRestoreRevision || 0),
+                rival: view?.tabs.filter(p => p.windowId === 22).map(p => [p.id,p.index,p.url,p.pendingUrl]) });
+        }
+        return track(t, options);
+    };
+    cold.install();
+    await cold.dispatch({action:'get'}); await cold.chain;
+    assert.equal(observations.length,2);
+    assert(observations.every(o => o.coherent && o.rival.length === (spec.conflicting === 'private' ? 0 : rival.length)));
+    const expectNames = (match, phase) => {
+        assert.deepEqual(local.tabNameOverridesById, match ? labels : {}, phase + ': no guessed labels');
+        assert.deepEqual(writes, match ? [labels] : [], phase + ': includes transient name writes');
+        assert.equal(ownerOf(cold.spaces,10)?.id, match ? 'blue' : 'home', phase + ': historical Space');
+        assert.equal(ownerOf(cold.spaces,20)?.id, 'home');
+        assert.deepEqual(cold.restoreQueue.filter(r => r.url === url), match ? [] : historic, phase + ': no lost history');
+        if (!match && !(spec.durableHolds && phase === 'after settled observation'))
+            assert.equal(cold.restoreWindowKeys.size, 0, phase + ': no guessed association');
+    };
+    expectNames(Boolean(spec.conflicting), 'before rival URLs arrive');
+    if (!spec.resolution) return;
+    if (spec.resolution === 'closed') {
+        const removed = new Set(rival.map(t => t.id));
+        tabs = tabs.filter(t => !removed.has(t.id));
+        for (const id of removed) chrome.tabs.onRemoved.emit(id,{windowId:22,isWindowClosing:true});
+        await cold.dispatch({action:'get'}); await cold.chain;
+        expectNames(true, 'after rival closes');
+        return;
+    }
+    if (spec.resolution === 'still-unknown') {
+        const observed = await Promise.all([cold.dispatch({action:'get'}), cold.dispatch({action:'get'})]);
+        assert.equal(observed.length,2);
+        expectNames(false, 'repeated normal reads without a disambiguating event');
+        assert.deepEqual(mutations, [], 'no synthetic tab-group or native moves');
+        return;
+    }
+    for (const t of unseen) {
+        t.url = spec.resolution === 'different' ? other : t.index === 2 ? setup : url;
+        t.status = 'complete';
+        chrome.tabs.onUpdated.emit(t.id,{url:t.url,status:t.status},structuredClone(t));
+    }
+    await cold.dispatch({action:'get'}); await cold.chain;
+    // Both duplicate cores can remain durable candidates despite a different extra
+    // URL. An otherwise valid legacy reservation must not override that separate guard.
+    if (spec.durableHolds) assert([10,20,30,40].every(id => cold.layoutProvisional.has(id)));
+    expectNames(spec.resolution === 'different' && !spec.durableHolds, 'after settled observation');
+});
+
+test('Cold competing strip: unrelated blank window does not block otherwise unique URL recovery', async () => {
+    const a = 'https://a.test/unique', b = 'https://b.test/unique';
+    const rows = (win, ids, urls) => ids.map((id,index) => ({id,windowId:win,index,url:urls[index],pinned:false,incognito:false}));
+    tabs = rows(1,[1,2],[a,b]);
+    local.tabNameOverridesById = { 1:'First unique', 2:'Second unique' };
+    await new SpaceStore().dispatch({action:'get'});
+    session = {}; chrome.storage.session = area(session);
+    tabs = [...rows(22,[30,40],[]), ...rows(11,[10,20],[a,b])];
+    const cold = new SpaceStore(); cold.install(); await cold.dispatch({action:'get'});
+    assert.deepEqual(local.tabNameOverridesById, {10:'First unique',20:'Second unique'});
+    assert.equal(ownerOf(cold.spaces, 10)?.id,'a');
+    assert.equal(ownerOf(cold.spaces, 20)?.id,'b');
+    assert.equal(cold.restoreQueue.length,0);
+});
+
+const uniqueSettleCases = [
+ ['committed exact ordinary', 'F',null,null,true],
+ ['same committed and pending URL is stable','F','F',null,true],
+ ['discarded reporting committed URL remains recoverable','F',null,null,true,'discarded'],
+ ['unreported URL resolves to saved page',null,null,'F',false],
+ ['unreported URL resolves otherwise',null,null,'H',false],
+ ['single pending resolves to saved page',null,'F','F',false],
+ ['single pending redirects same origin',null,'F','H',false],
+ ['committed old URL navigating away','F','H','H',false],
+ ['committed different URL navigating to saved','H','F','F',false],
+ ['conflicting navigation cancelled without URL-change event','F','H','F',false,'status'],
+ ['pending-only commitment without URL-change event',null,'F','F',false,'status'],
+ ['fragment remains exact, different commit is not a match','hash',null,null,false],
+ ['different trailing fragment is not equal until exact commit','F','hash','hash',false],
+ ['different fragment navigating back to exact saved URL','hash','F','F',false],
+ ['native pin sharing saved URL does not authorize pending sibling','F','H','H',false,'pin']
+];
+for (const [name,initial,pending,settled,granted,kind] of uniqueSettleCases)
+test('Unique Today committed-target gate: '+name,async()=>{
+ const urls={F:'https://same.test/old#saved',H:'https://same.test/unrelated',hash:'https://same.test/old#different',G:'https://anchor.test/'};
+ const row=(id,windowId,index,key,pinned=false)=>({id,windowId,index,...(key?{url:urls[key]}:{}),pinned,incognito:false,groupId:-1,status:'complete'});
+ const pin=kind==='pin',i=pin?1:0;
+ tabs=[...(pin?[row(3,1,0,'F',true)]:[]),row(1,1,i,'F'),row(2,1,i+1,'G')];
+ local.spaces=[{...space('blue',[1]),name:'Blue'},{...space('home',[2]),name:'Home'}];
+ chrome.tabs.get=async id=>structuredClone(tabs.find(t=>t.id===id));
+ const warm=new SpaceStore();warm.favoriteStore={initialize:async()=>{},reconcile:async()=>{},ownsTab:()=>false,
+     ownershipPersistence:{browserIdentity:async()=>({epoch:'synthetic-old',generation:'synthetic-package'})}};
+ await warm.dispatch({action:'get'});await Utils.setTabNameOverride(1,urls.F,'Old named Today');await warm.run(()=>warm.persist());
+ const historic=structuredClone(local.spaceTabSnapshot.find(r=>r.tabId===1)),label=historic.nameOverride;
+ session={};chrome.storage.session=area(session);
+ const target=row(10,11,i,initial);if(pending)target.pendingUrl=urls[pending];if(!initial||pending)target.status='loading';
+ if(kind==='discarded')target.discarded=true;
+ tabs=[...(pin?[row(30,11,0,null,true)]:[]),target,row(20,11,i+1,'G')];
+ const writes=[],localSet=chrome.storage.local.set.bind(chrome.storage.local);
+ chrome.storage.local.set=async(v)=>{writes.push(structuredClone(v));return localSet(v);};
+ const cold=new SpaceStore();cold.install();await cold.dispatch({action:'get'});await cold.chain;
+ const pendingHistory=()=>cold.restoreQueue.filter(t=>t.url===urls.F);
+ const before=phase=>{
+    assert.deepEqual(local.tabNameOverridesById,{},phase+': no assigned old name');
+    assert(!writes.some(v=>Object.hasOwn(v.tabNameOverridesById||{},10)),phase+': no transient name write');
+    assert.equal(ownerOf(cold.spaces,10)?.id,'home',phase+': only default Space');
+    assert(!writes.some(v=>v.spaces?.some(s=>s.id==='blue'&&s.temporaryTabs.includes(10))),phase+': no old Space write');
+    assert.deepEqual(pendingHistory(),[historic],phase+': exact historical role still available');
+    assert(local.spaceTabSnapshot.some(r=>r.tabId===1&&r.nameOverride?.name===label.name&&r.spaceId==='blue'),phase+': history actually persisted');
+ };
+ const recovered=(tabId,phase)=>{
+    assert.deepEqual(local.tabNameOverridesById,{[tabId]:label},phase);
+    assert.equal(ownerOf(cold.spaces,tabId)?.id,'blue',phase);assert.deepEqual(pendingHistory(),[],phase);
+ };
+ if(granted)recovered(10,'already committed');else before('first cold observation');
+ if(!settled)return;
+ target.url=urls[settled];delete target.pendingUrl;target.status='complete';
+ chrome.tabs.onUpdated.emit(10,kind==='status'?{status:'complete'}:{url:target.url,status:'complete'},structuredClone(target));await cold.chain;
+ if(settled==='F'){recovered(10,'settled to exact old URL');return;}
+ before('different page committed');
+});
+
+test('Unique Today committed-target gate: no window reservation from a pending-only or navigating anchor',async()=>{
+ const {matchRestoreRecord}=await import('../../space-restore.js');
+ const F='https://f.test/',G='https://g.test/',H='https://h.test/',X='https://x.test/';
+ const saved=[{key:'old',tabs:[{url:F,index:0},{url:G,index:1}]}],q=[{windowKey:'old',url:F,tabIndex:0}];
+ const caller={id:99,windowId:22,index:3,url:X};
+ for(const nav of [{pendingUrl:F},{url:F,pendingUrl:H},{url:H,pendingUrl:F}]){
+    const row={id:10,windowId:11,index:7,...nav}, keys=new Map();
+    assert.equal(matchRestoreRecord(caller,q,saved,keys,[row,caller]),-1);assert.deepEqual([...keys],[]);
+ }
+});
+test('Unique Today committed-target gate: all observed URLs can veto, only a committed one can establish an anchor',async()=>{
+ const {matchRestoreRecord}=await import('../../space-restore.js');
+ const F='https://f.test/',G='https://g.test/',H='https://h.test/';
+ const saved=[{key:'old',tabs:[{url:F,index:0},{url:G,index:1}]}],q=[{windowKey:'old',url:F,tabIndex:0}];
+ const a={id:10,windowId:11,index:7,url:F},b={id:20,windowId:22,index:6,url:H,pendingUrl:F};
+ const keys=new Map();assert.equal(matchRestoreRecord(a,q,saved,keys,[a,b]),-1);assert.deepEqual([...keys],[]);
+ delete b.pendingUrl;assert.equal(matchRestoreRecord(a,q,saved,keys,[a,b]),0);assert.deepEqual([...keys],[[11,'old']]);
+});
+test('Unique Today committed-target gate: pending same-window duplicate blocks a single scoped remaining history',async()=>{
+ const {matchRestoreRecord}=await import('../../space-restore.js');
+ const F='https://f.test/',G='https://g.test/',H='https://h.test/';
+ const saved=[{key:'old',tabs:[{url:F,index:0},{url:F,index:1},{url:G,index:2}]}],q=[{windowKey:'old',url:F,tabIndex:1}];
+ const a={id:10,windowId:11,index:5,url:F},b={id:20,windowId:11,index:6,url:H,pendingUrl:F}, keys=new Map([[11,'old']]);
+ assert.equal(matchRestoreRecord(a,q,saved,keys,[a,b]),-1);
+});
+for(const format of ['legacy','current-only'])test('Unique Today committed-target gate: '+format+' global singleton must count contrary native pending URLs',async()=>{
+ const {matchRestoreRecord}=await import('../../space-restore.js');
+ const F='https://f.test/',H='https://h.test/';
+ const saved=format==='current-only'?[{key:'new',recoveryRole:'current-only',tabs:[{url:F,index:0}]}]:[];
+ const q=[{...(format==='current-only'?{windowKey:'new'}:{}),url:F,section:'temporaryTabs',tabIndex:0}];
+ const a={id:10,windowId:11,index:0,url:F},b={id:20,windowId:22,index:3,url:H,pendingUrl:F};
+ assert.equal(matchRestoreRecord(a,q,saved,new Map(),[a,b]),-1);
+ delete b.pendingUrl;assert.equal(matchRestoreRecord(a,q,saved,new Map(),[a,b]),0);
+});
+test('Unique Today committed-target gate: ordinary status-only events without pending history do not add storage writes or native reads',async()=>{
+ const store=new SpaceStore();store.install();await store.dispatch({action:'get'});await store.chain;
+ const events=[];for(const [obj,key]of [[chrome.tabs,'query'],[chrome.storage.local,'set'],[chrome.storage.session,'set']]){
+    const f=obj[key].bind(obj);obj[key]=async(...args)=>{events.push(key);return f(...args);};}
+ for(const status of ['loading','complete','complete'])chrome.tabs.onUpdated.emit(1,{status},{...tabs[0],status});
+ await store.chain;assert.deepEqual(events,[]);
+});
+
+for (const authority of ['current','legacy'])for(const exact of [false,true])test('Mixed saved Today multiplicity: '+authority+' independent context='+exact,async()=>{
+ const F='https://same.test/f',G='https://g.test/',H='https://h.test/',X='https://other.test/';
+ const row=(id,windowId,index,url)=>({id,windowId,index,url,pinned:false,incognito:false,groupId:-1,status:'complete'});
+ tabs=[row(1,1,0,F),row(2,1,1,F),row(3,1,2,G),row(4,2,0,F),row(5,2,1,H)];
+ local.spaces=[{...space('blue',[1,3]),name:'Blue'},{...space('red',[2,4]),name:'Red'},{...space('home',[5]),name:'Home'}];
+ chrome.tabs.get=async id=>structuredClone(tabs.find(t=>t.id===id));
+ const warm=new SpaceStore();warm.favoriteStore={initialize:async()=>{},reconcile:async()=>{},ownsTab:()=>false,ownershipPersistence:{browserIdentity:async()=>({epoch:'synthetic-old',generation:'synthetic-package'})}};
+ await warm.dispatch({action:'get'});for(const [id,name] of [[1,'W1 First'],[2,'W1 Second'],[4,'W2 Only']])await Utils.setTabNameOverride(id,F,name);await warm.run(()=>warm.persist());
+ // This is a real warm checkpoint. The legacy control removes only the newer
+ // durable-layout authority, as on snapshots prior to that format.
+ if(authority==='legacy')delete local.spaceDurableTodayLayout;const old=structuredClone(local.spaceTabSnapshot);session={};chrome.storage.session=area(session);
+ tabs=[row(10,11,0,F),row(11,11,1,exact?H:X)];const cold=new SpaceStore();cold.install();await cold.dispatch({action:'get'});await cold.chain;
+ const historicF=old.filter(r=>r.url===F),keyB=historicF.find(r=>r.tabId===4).windowKey;
+ assert.equal(cold.restoreWindowKeys.get(11),exact?keyB:undefined);
+ assert.deepEqual(local.tabNameOverridesById,exact?{10:historicF.find(r=>r.tabId===4).nameOverride}:{});
+ assert.equal(ownerOf(cold.spaces,10)?.id,exact?'red':'home');
+ assert.deepEqual(cold.restoreQueue.filter(r=>r.url===F).map(r=>r.tabId).sort(),exact?[1,2]:[1,2,4]);
+});
+
+for(const exact of [false,true])test('Frozen v5.1.0 upgrade: mixed saved multiplicity, independent context='+exact,async()=>{
+    // Produced by unmodified SpaceStore at 1b55ffb3 (PR #77's parent); not a hand-written approximation.
+    const {readFile}=await import('node:fs/promises');
+    const bytes=await readFile(new URL('../fixtures/pre77-mixed-today.json',import.meta.url));
+    const {createHash}=await import('node:crypto');
+    assert.equal(createHash('sha256').update(bytes).digest('hex'),'00adedf92f93e6a10051baa4e4adbd832a5517f85fe82dc0313b39e9356f5ccf');
+    local=JSON.parse(bytes);chrome.storage.local=area(local);
+    assert(!Object.hasOwn(local,'spaceDurableTodayLayout'));assert(!Object.hasOwn(local,'spaceExplicitTodayCheckpoint'));
+    const F='https://same.test/f',H='https://h.test/',X='https://other.test/';
+    const historic=local.spaceTabSnapshot.filter(r=>r.url===F),ref=historic.find(r=>r.tabId===4);
+    assert.equal(historic.length,3);assert.equal(new Set(historic.map(r=>r.windowKey)).size,2);
+    session={};chrome.storage.session=area(session);
+    tabs=[{id:10,index:0,windowId:11,url:F},{id:11,index:1,windowId:11,url:exact?H:X}].map(r=>({...r,pinned:false,incognito:false,status:'complete',groupId:-1}));
+    chrome.tabs.get=async id=>structuredClone(tabs.find(t=>t.id===id));
+    const writes=[],save=chrome.storage.local.set.bind(chrome.storage.local);chrome.storage.local.set=async v=>{writes.push(structuredClone(v));return save(v);};
+    const cold=new SpaceStore();cold.install();await cold.dispatch({action:'get'});await cold.chain;
+    assert.deepEqual([...cold.restoreWindowKeys],exact?[[11,ref.windowKey]]:[]);
+    assert.deepEqual(local.tabNameOverridesById,exact?{10:ref.nameOverride}:{});
+    assert.equal(ownerOf(cold.spaces,10)?.id,exact?'red':'home');
+    assert.deepEqual(cold.restoreQueue.filter(r=>r.url===F).map(r=>r.tabId).sort(),exact?[1,2]:[1,2,4]);
+    if(!exact){
+        assert(!writes.some(v=>v.tabNameOverridesById?.[10]));assert(!writes.some(v=>v.spaces?.some(s=>s.id==='red'&&s.temporaryTabs.includes(10))));
+        assert(local.spaceTabSnapshot.some(r=>r.tabId===4&&r.nameOverride?.name==='W2 Only'));
+    }
+});
+
+test('Blank tab without history has no work on status alone',async()=>{
+    // Ordinary no-URL tab, no legacy rows to settle.
+    tabs.push({id:44,windowId:1,index:2,pinned:false,incognito:false,groupId:-1,status:'loading'});
+    const store=new SpaceStore();store.install();await store.dispatch({action:'get'});await store.chain;
+    assert.equal(store.restoreQueue.length,0);assert(store.provisional.has(44));
+    const calls=[];for(const [obj,key]of [[chrome.tabs,'query'],[chrome.storage.local,'set'],[chrome.storage.session,'set']]){
+        const fn=obj[key].bind(obj);obj[key]=async(...args)=>{calls.push(key);return fn(...args);};
+    }
+    for(const status of ['complete','complete'])chrome.tabs.onUpdated.emit(44,{status},{...tabs[2],status});
+    await store.chain;assert.deepEqual(calls,[]);
+});
+
+for (const anchorPosition of [0,1,2]) test(`Cold named Today never adopts a rival with delayed anchor at position ${anchorPosition}`, async () => {
+    const F='https://today.test/duplicate', X='https://today.test/independent-anchor';
+    const row=(id,windowId,index,url=F)=>({id,windowId,index,url,pinned:false,incognito:false,groupId:-1,status:'complete'});
+    const {durableRestartQueue}=await import('../../durable-today-layout.js');
+    tabs=[row(1,1,0),row(2,1,1)];
+    local.spaces=[{...space('blue',[1]),name:'Blue'},{...space('home',[2]),name:'Home'}];
+    chrome.tabs.get=async id=>structuredClone(tabs.find(t=>t.id===id));
+    const warm=new SpaceStore(); await warm.dispatch({action:'get'});
+    await Utils.setTabNameOverride(1,F,'Kept Blue by original');
+    await Utils.setTabNameOverride(2,F,'Kept Home by original');
+    await warm.run(()=>warm.persist());
+    const ordered=[3,4];ordered.splice(anchorPosition,0,5);
+    for(const [index,id] of ordered.entries()) {
+        const t=row(id,2,index,id===5?X:F);tabs.push(t);
+        await warm.run(async()=>{warm.track(t,{nativeTabs:tabs,created:true});await warm.persist();});
+    }
+    const warmWindows=structuredClone(local.spaceWindowSnapshot), pending=structuredClone(await durableRestartQueue(local));
+    assert.deepEqual(pending.map(t=>t.tabId).sort(),[1,2]);
+    const sibling=warmWindows.find(w=>w.tabs.some(t=>t.url===X));
+    assert(sibling && sibling.tabs.length===3 && !pending.some(t=>t.windowKey===sibling.key));
+
+    session={};chrome.storage.session=area(session);
+    const visible=[row(30,22,0),row(40,22,1)];tabs=visible.slice();
+    const writes=[], setter=chrome.storage.local.set.bind(chrome.storage.local);
+    chrome.storage.local.set=async value=>{
+        if(Object.keys(value.tabNameOverridesById||{}).length)writes.push(structuredClone(value.tabNameOverridesById));
+        return setter(value);
+    };
+    const expectHolding=async(current,phase)=>{
+        await current.dispatch({action:'get'});await current.chain;
+        assert.deepEqual(local.tabNameOverridesById,{},phase);
+        assert(!local.spaces.find(s=>s.id==='blue').temporaryTabs.some(id=>[30,40].includes(id)),phase);
+        assert.equal(current.restoreQueue.length,2,phase);
+        assert.equal(current.restoreWindowKeys.size,0,phase);
+        assert.deepEqual(local.spaceWindowSnapshot.find(w=>w.key===sibling.key),sibling,phase);
+    };
+    const beforeWorkerSleep=new SpaceStore();
+    await expectHolding(beforeWorkerSleep,'first durable checkpoint');
+    const resumed=new SpaceStore();resumed.install();
+    await expectHolding(resumed,'fresh worker in same browser session');
+    for(const t of [row(10,11,0),row(20,11,1)]){
+        tabs.push(t);chrome.tabs.onCreated.emit(structuredClone(t));await expectHolding(resumed,'other window partial or unanchored');
+    }
+    for(const [index,id] of ordered.entries())if(id!==5)visible.find(t=>t.id===id*10).index=index;
+    const settled=row(50,22,anchorPosition,X);
+    tabs.push(settled);chrome.tabs.onCreated.emit(structuredClone(settled));
+    // Full overlapping cohorts already have a separate durable ambiguity guard.
+    await expectHolding(resumed,'settled sibling still cannot bypass the durable guard');
+    assert.deepEqual(writes,[]);
+    assert.deepEqual(mutations,[]);
+});
+
+for (const outcome of ['same worker', 'stale session after worker replacement', 'genuine retained duplicate']) {
+    test(`A named legacy duplicate needs a genuine indexed strip after an observed close: ${outcome}`, async () => {
+        const F = 'https://restore.example.invalid/duplicate';
+        const X = 'https://restore.example.invalid/anchor';
+        const Y = 'https://restore.example.invalid/sibling';
+        const row = (id, windowId, index, url = F) => ({id, windowId, index, url, status:'complete', pinned:false, incognito:false, groupId:-1});
+        const history = (key, urls) => ({key, tabs:urls.map((url,index)=>({url,index,pinned:false}))});
+        const pending = {windowKey:'existing-a', tabId:1, tabIndex:0, section:'temporaryTabs', spaceId:'b',
+            order:0, url:F, nameOverride:'Old first occurrence'};
+        local.spaces = [space('a',[30]), space('b')];
+        // Chrome storage preserves explicit nulls; the generic test mock treats
+        // them as defaults. Exact checkpoint readback needs the native rule.
+        chrome.storage.local.get = async keys => {
+            const names = typeof keys === 'string' ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys || local);
+            return Object.fromEntries(names.map(key => [key, structuredClone(Object.hasOwn(local,key) ? local[key] : keys?.[key])]));
+        };
+        local.spaceWindowSnapshot = [history('existing-a',[F,F,X]), history('sibling',[F,X,Y])];
+        local.spaceTabSnapshot = [pending];
+        Object.assign(session, { activeSpaces:{11:'a'}, spaceWindowKeys:[[11,'existing-a']],
+            spaceRestoreWindowKeys:[[11,'existing-a']], spaceRestoreQueue:[pending] });
+        tabs = [row(10,11,0), row(30,11,1,X)];
+        let store = new SpaceStore();
+        store.install();
+        await store.dispatch({action:'get'});
+        assert.equal(store.restoreQueue.length,1);
+        assert(store.recoveryCandidates.has(10));
+        assert(!local.spaceTabSnapshot.some(r=>r.tabId===10), 'unsettled tab is not already a local positive witness');
+        const before = structuredClone(session.spaceRestoreQueue);
+        const held = outcome !== 'genuine retained duplicate';
+        const assertHold = () => {
+            assert.equal(store.restoreQueue[0]?.legacyDuplicateCloseHold,true);
+            assert.equal(session.spaceRestoreQueue[0]?.legacyDuplicateCloseHold,true);
+            assert.equal(local.spaceTabSnapshot.find(r=>r.tabId===1)?.legacyDuplicateCloseHold,true);
+            assert.deepEqual(local.tabNameOverridesById || {},{});
+        };
+        if (held) {
+            tabs = [row(30,11,0,X)];
+            chrome.tabs.onRemoved.emit(10,{windowId:11,isWindowClosing:false});
+            assert.equal(store.restoreQueue[0]?.legacyDuplicateCloseHold,true, 'negative evidence precedes queued matching');
+            await store.chain;
+            assertHold();
+        }
+        if (outcome === 'stale session after worker replacement') {
+            session.spaceRestoreQueue = before; // the local checkpoint finished, the session write did not
+            for (const event of Object.values(chrome.tabs)) if (event.listeners) event.listeners = [];
+            store = new SpaceStore();
+            store.install();
+            await store.dispatch({action:'get'});
+            assertHold();
+        }
+
+        // The competing strip now has its own independent full anchor. The
+        // primary strip arrives all at once, not as a compacted singleton.
+        const rival = [row(40,22,0), row(50,22,1,X), row(60,22,2,Y)];
+        tabs.push(...rival);
+        for (const tab of rival) chrome.tabs.onCreated.emit(tab);
+        await store.chain;
+        tabs.find(t=>t.id===30).index=2;
+        const arrivals = held ? [row(20,11,0), row(70,11,1)] : [row(20,11,1)];
+        tabs.push(...arrivals);
+        for (const tab of arrivals) chrome.tabs.onCreated.emit(tab);
+        await store.chain;
+        if (held) {
+            assertHold();
+            assert(!local.spaces.find(s=>s.id==='b').temporaryTabs.some(id=>[20,70].includes(id)));
+        } else {
+            assert.equal(store.restoreQueue.length,0);
+            assert.deepEqual(Object.keys(local.tabNameOverridesById || {}).map(Number),[10]);
+            assert.deepEqual(local.spaces.find(s=>s.id==='b').temporaryTabs,[10]);
+        }
+        assert.deepEqual(mutations,[]);
+    });
+}
+
+// Two same-URL rows arrive before their identifying third tab. A close and
+// exact same-slot refill must remain a different history from no close at all.
+for (const mode of ['no close', 'close/refill', 'worker restart, stale session', 'creation still queued']) {
+    test(`Unbound duplicate, replacement and late anchor: ${mode}`, async () => {
+        const F='https://restore.test/f', X='https://restore.test/x';
+        const row=(id,index,url=F)=>({id,index,windowId:11,url,status:'complete',pinned:false,incognito:false,groupId:-1});
+        const record={windowKey:'primary', tabId:11, tabIndex:1, url:F, spaceId:'b', section:'temporaryTabs', order:0,
+            nameOverride:{title:'Only original 11'}};
+        local.spaces=[space('a'),space('b')];
+        local.spaceTabSnapshot=[record];
+        local.spaceWindowSnapshot=[{key:'primary',tabs:[F,F,X].map((url,index)=>({url,index,pinned:false}))}];
+        session.spaceRestoreQueue=[record];
+        session.activeSpaces={11:'a'};
+        tabs=mode==='creation still queued'?[row(210,0)]:[row(210,0),row(211,1)];
+        let store=new SpaceStore();store.install();await store.dispatch({action:'get'});
+        assert.equal(store.restoreWindowKeys.size,0);
+        if(mode==='creation still queued'){
+            const victim={...row(211,1),url:'',pendingUrl:F};
+            tabs.push(victim);chrome.tabs.onCreated.emit(victim);
+            assert(!store.liveTabs.has(211),'creation has not yet been ingested');
+        }else assert(store.recoveryCandidates.has(211));
+        const before=structuredClone(session.spaceRestoreQueue);
+        if(mode !== 'no close'){
+            tabs=tabs.filter(t=>t.id!==211);
+            chrome.tabs.onRemoved.emit(211,{windowId:11,isWindowClosing:false});
+            assert.deepEqual(store.restoreQueue[0]?.legacyDuplicateCloseHold?.windowIds,[11]);
+            await store.chain;
+            assert.deepEqual(local.spaceTabSnapshot.find(r=>r.tabId===11)?.legacyDuplicateCloseHold?.windowIds,[11]);
+            if(mode.startsWith('worker restart')){
+                session.spaceRestoreQueue=before; // canonical local persisted before worker interruption
+                for(const event of Object.values(chrome.tabs))if(event.listeners)event.listeners=[];
+                store=new SpaceStore();store.install();await store.dispatch({action:'get'});
+                assert.deepEqual(store.restoreQueue[0]?.legacyDuplicateCloseHold?.windowIds,[11]);
+            }
+            const refill=row(999,1);
+            tabs.push(refill);chrome.tabs.onCreated.emit(refill);await store.chain;
+        }
+        assert.deepEqual(local.tabNameOverridesById||{},{}, 'not recovered before delayed anchor');
+        const anchor=row(220,2,X);
+        tabs.push(anchor);chrome.tabs.onCreated.emit(anchor);await store.chain;
+        if(mode==='no close'){
+            assert.deepEqual(local.tabNameOverridesById,{211:record.nameOverride});
+            assert.equal(ownerOf(store.spaces,211)?.id,'b');
+            assert.equal(store.restoreQueue.length,0);
+        }else{
+            assert.deepEqual(local.tabNameOverridesById||{},{});
+            assert.equal(ownerOf(store.spaces,999)?.id,'a');
+            assert.equal(ownerOf(store.spaces,210)?.id,'a');
+            assert.equal(store.restoreQueue.length,1);
+            assert.deepEqual(store.restoreQueue[0].nameOverride,record.nameOverride);
+        }
+        assert.deepEqual(mutations,[]);
+    });
+}
+
+
+test('Unbound close captured while initial storage read is still queued excludes same-slot refill', async () => {
+    const F='https://restore.test/early-f',X='https://restore.test/early-x';
+    const native=(id,index,url=F)=>({id,index,windowId:11,url,pinned:false,incognito:false,status:'complete',groupId:-1});
+    const record={windowKey:'w',tabId:11,tabIndex:1,url:F,spaceId:'b',section:'temporaryTabs',order:0,nameOverride:{title:'Original only'}};
+    local.spaces=[space('a'),space('b')];
+    local.spaceTabSnapshot=[record];session.spaceRestoreQueue=[record];session.activeSpaces={11:'a'};
+    local.spaceWindowSnapshot=[{key:'w',tabs:[F,F,X].map((url,index)=>({url,index,pinned:false}))}];
+    const store=new SpaceStore();store.install();
+    tabs=[native(210,0),native(211,1)];
+    chrome.tabs.onCreated.emit(tabs[1]);
+    tabs.pop();chrome.tabs.onRemoved.emit(211,{windowId:11,isWindowClosing:false});
+    tabs.push(native(999,1),native(220,2,X));
+    chrome.tabs.onCreated.emit(tabs[1]);chrome.tabs.onCreated.emit(tabs[2]);
+    await store.chain;
+    assert.deepEqual(local.tabNameOverridesById||{},{});
+    assert.equal(ownerOf(store.spaces,999)?.id,'a');
+    assert.deepEqual(store.restoreQueue.map(r=>r.tabId),[11]);
+    assert.deepEqual(mutations,[]);
+});
+
+for (const [prior, commit] of [['','committed'], ['https://restore.test/previous','committed'], ['https://restore.test/previous','pending'], ['https://restore.test/same','departed']]) {
+    test(`An existing row updated to an alias then removed before tracking cannot attest a fresh tab: ${prior || 'blank'} / ${commit}`, async () => {
+        const F='https://restore.test/same',X='https://restore.test/identifying';
+        const tab=(id,index,url)=>({id,index,url,windowId:11,pinned:false,incognito:false,groupId:-1,status:'complete'});
+        const original={windowKey:'original',tabId:11,tabIndex:1,url:F,spaceId:'b',section:'temporaryTabs',order:0,nameOverride:{title:'Original only'}};
+        local.spaces=[space('a'),space('b')]; local.spaceTabSnapshot=[original];
+        local.spaceWindowSnapshot=[{key:'original',tabs:[F,F,X].map((url,index)=>({index,url,pinned:false}))}];
+        session.spaceRestoreQueue=[original]; session.activeSpaces={11:'a'};
+        tabs=[tab(210,0,F),tab(211,1,prior)];
+        const store=new SpaceStore();store.install();await store.dispatch({action:'get'});
+        assert.equal(store.restoreWindowKeys.size,0);
+        assert(!store.pendingCreations.has(211),'this row was not a pending creation');
+        const before=store.liveTabs.get(211)?.url;
+        if(commit==='pending'){tabs[1].pendingUrl=F;chrome.tabs.onUpdated.emit(211,{pendingUrl:F},structuredClone(tabs[1]));}
+        else{tabs[1].url=commit==='departed'?'https://restore.test/other':F;chrome.tabs.onUpdated.emit(211,{url:tabs[1].url},structuredClone(tabs[1]));}
+        assert.equal(store.liveTabs.get(211)?.url,before,'the native update is still queued');
+        tabs.pop();chrome.tabs.onRemoved.emit(211,{windowId:11,isWindowClosing:false});
+        tabs.push(tab(999,1,F),tab(220,2,X));
+        chrome.tabs.onCreated.emit(tabs[1]);chrome.tabs.onCreated.emit(tabs[2]);
+        await store.chain;
+        assert.deepEqual(local.tabNameOverridesById||{},{});
+        assert.equal(ownerOf(store.spaces,999)?.id,'a');
+        assert.deepEqual(store.restoreQueue.map(r=>r.tabId),[11]);
+        assert.deepEqual(mutations,[]);
+    });
+}
+
+test('Moving a compromised duplicate strip cannot launder its late-arriving legacy identity', async () => {
+    const F='https://restore.test/move-f', X='https://restore.test/move-x', Y='https://restore.test/other';
+    const tab=(id,windowId,index,url)=>({id,windowId,index,url,pinned:false,incognito:false,groupId:-1,status:'complete'});
+    const record={windowKey:'original',tabId:11,tabIndex:1,url:F,spaceId:'b',section:'temporaryTabs',order:0,nameOverride:{title:'Original only'}};
+    local.spaces=[space('a'),space('b')];local.spaceTabSnapshot=[record];
+    local.spaceWindowSnapshot=[{key:'original',tabs:[F,F,X].map((url,index)=>({index,url,pinned:false}))}];
+    session.spaceSession=false;
+    const event=()=>({listeners:[],addListener(fn){this.listeners.push(fn)},emit(...args){for(const fn of this.listeners)fn(...args)}});
+    chrome.tabs.onDetached=event();chrome.tabs.onAttached=event();
+    chrome.tabs.get=async id=>structuredClone(tabs.find(t=>t.id===id));
+    tabs=[tab(210,1,0,F),tab(211,1,1,F)];
+    const store=new SpaceStore();store.install();await store.dispatch({action:'get'});
+    tabs=tabs.filter(t=>t.id!==211);chrome.tabs.onRemoved.emit(211,{windowId:1,isWindowClosing:false});await store.chain;
+    const refill=tab(999,1,1,F),filler=tab(212,1,2,Y);
+    tabs.push(refill,filler);chrome.tabs.onCreated.emit(refill);chrome.tabs.onCreated.emit(filler);await store.chain;
+    const carried=[tabs.find(t=>t.id===210),refill];
+    for(const [index,t] of carried.entries()){
+        chrome.tabs.onDetached.emit(t.id,{oldWindowId:1,oldPosition:t.index});
+        t.windowId=2;t.index=index;
+        chrome.tabs.onAttached.emit(t.id,{newWindowId:2,newPosition:index});
+    }
+    filler.index=0;await store.chain;
+    assert.deepEqual(store.restoreQueue[0]?.legacyDuplicateCloseHold?.windowIds,[1,2]);
+    const anchor=tab(220,2,2,X);tabs.push(anchor);chrome.tabs.onCreated.emit(anchor);await store.chain;
+    assert.deepEqual(local.tabNameOverridesById||{},{});
+    assert.equal(ownerOf(store.spaces,999)?.id,'a');
+    assert.deepEqual(store.restoreQueue.map(r=>r.tabId),[11]);
+    assert.deepEqual(mutations,[]);
+});
+
+for (const start of ['before initialization','after initialization']) {
+    test(`Rejected canonical veto write keeps the known close through a retry: ${start}`, async () => {
+        const F='https://restore.test/retry-f', X='https://restore.test/retry-x';
+        const tab=(id,index,url=F)=>({id,index,windowId:11,url,pinned:false,incognito:false,status:'complete',groupId:-1});
+        const record={windowKey:'w',tabId:11,tabIndex:1,url:F,spaceId:'b',section:'temporaryTabs',order:0,nameOverride:{title:'Original only'}};
+        local.spaces=[space('a'),space('b')];local.spaceTabSnapshot=[record];session.spaceRestoreQueue=[record];session.activeSpaces={11:'a'};
+        local.spaceWindowSnapshot=[{key:'w',tabs:[F,F,X].map((url,index)=>({url,index,pinned:false}))}];
+        let rejected=0;
+        const write=chrome.storage.local.set;
+        chrome.storage.local.set=async data=>{
+            if(!rejected && data.spaceTabSnapshot?.some(r=>r.legacyDuplicateCloseHold)){rejected++;throw Error('Synthetic one-time veto checkpoint rejection');}
+            await write(data);
+        };
+        tabs=[tab(210,0),tab(211,1)];
+        const store=new SpaceStore();store.install();
+        if(start==='after initialization')await store.dispatch({action:'get'});
+        else chrome.tabs.onCreated.emit(tabs[1]);
+        tabs.pop();chrome.tabs.onRemoved.emit(211,{windowId:11,isWindowClosing:false});
+        if(start==='after initialization')await store.chain;
+        tabs.push(tab(999,1),tab(220,2,X));chrome.tabs.onCreated.emit(tabs[1]);chrome.tabs.onCreated.emit(tabs[2]);
+        await store.chain;
+        assert.equal(rejected,1);
+        assert.deepEqual(local.tabNameOverridesById||{},{});
+        assert.equal(ownerOf(store.spaces,999)?.id,'a');
+        assert.deepEqual(store.restoreQueue.map(r=>r.tabId),[11]);
+        assert.deepEqual(local.spaceTabSnapshot.find(r=>r.tabId===11)?.legacyDuplicateCloseHold?.windowIds,[11]);
+        assert.equal(store.uncommittedLegacyCloseGuards.size,0,'guard retired after successful local write, not before');
+        assert.deepEqual(mutations,[]);
+    });
+}
