@@ -420,8 +420,10 @@ export class ArchiveStore {
             const tab = await chrome.tabs.get(tabId), owners = locations(this.store, tabId);
             assertNotTransient(this.store, { windowId, tab });
             if (!tab || tab.id !== tabId || tab.windowId !== windowId || tab.url !== url
-                || tab.pendingUrl && tab.pendingUrl !== url || tab.incognito || tab.pinned
+                || tab.incognito || tab.pinned
                 || this.store.isGlobalTab(tab) || isStartupLauncherTab(tab) || owners.length !== 1 || owners[0].space.id !== spaceId) stale();
+            const pendingNavigation = tab.pendingUrl && tab.pendingUrl !== url;
+            if (pendingNavigation && !(automatic && isStillIdle && owners[0].section === 'temporaryTabs')) stale();
             // Only the alarm supplies this cancellation guard. Joining a native
             // split after its queued check also revokes an unissued close: use
             // the same exact pre-close rollback as a last-moment activation.
@@ -429,6 +431,11 @@ export class ArchiveStore {
             assertNotNativeSplit(tab);
             if (automatic && (this.store.favoriteStore?.recovery?.protects(tab) || tab.active || tab.audible || owners[0].section === 'spaceBookmarks' || bindings[tabId]?.bookmarkId
                 || [tab.url, tab.pendingUrl].some(value => value && protectedUrlKeys.has(Utils.getPinnedUrlKey(value))))) stale();
+            // A proven change local to this still-exact owned native tab: a
+            // pending navigation (not a committed new URL) cancels an unissued
+            // automatic close. Shared identity and protected state were checked
+            // first. Use the existing exact compensation, never catch generic stale.
+            if (pendingNavigation) throw autoRevoked;
             return tab;
         };
         let tab, result, inserted;
