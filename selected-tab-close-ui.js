@@ -37,3 +37,19 @@ export function installSelectionCloseKeys(document, actionForRow) {
         event.preventDefault(); event.stopImmediatePropagation(); void action.close();
     }, true);
 }
+
+// Unlike an explicit context-menu click, keyboard focus can move without a
+// selection gesture (Tab navigation or focus restoration after row removal).
+// Never replace a still-visible selection with a different focused row.
+export function createSelectionCloseKeyAction({ bookmarkSelection, todaySelection, selectedTabClose, showStatus, isBlocked = () => false }) {
+    return row => {
+        if (isBlocked()) return null;
+        const selection = row.dataset.bookmarkId ? bookmarkSelection : todaySelection;
+        const other = selection === bookmarkSelection ? todaySelection : bookmarkSelection;
+        if (other.hasSelection() || (selection.hasSelection() && !selection.isSelected(row))) {
+            return { close: () => showStatus('Focus a selected row to close the selection, or press Escape to clear it.') };
+        }
+        const snapshot = selection.freeze(row);
+        return selectedTabClose(snapshot, selection);
+    };
+}
