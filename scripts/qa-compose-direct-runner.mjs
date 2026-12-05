@@ -1,0 +1,21 @@
+import assert from 'node:assert/strict';
+import {readFile,writeFile} from 'node:fs/promises';
+const root=new URL('./',import.meta.url);
+const read=p=>readFile(new URL(p,root),'utf8'), write=(p,c)=>writeFile(new URL(p,root),c);
+function one(c,a,b){assert.equal(c.split(a).length,2,'source must have one exact anchor');return c.replace(a,b);}
+const event=JSON.parse(await readFile(process.env.GITHUB_EVENT_PATH,'utf8'));
+assert.equal(process.env.GITHUB_ACTIONS,'true');assert.equal(process.env.GITHUB_EVENT_NAME,'pull_request');assert.equal(event.pull_request.head.repo.full_name,'calvwng/arcify');
+assert.equal(event.pull_request.base.repo.full_name,'calvwng/arcify');assert.equal(event.pull_request.head.ref,'qa/native-little-arc-direct-handoff-20261205');
+assert.equal(event.pull_request.base.ref,'review/little-arc-direct-focus-20261205');assert.equal(event.pull_request.base.sha,'c31ee9188aad1a67b6a39cc24a60ac27d30677dd');
+assert.equal(event.pull_request.head.sha,process.env.ARCIFY_TEST_HEAD);
+const companion='df3b38e9d41eb8ada553f64efda6e033f815ab70';assert.equal(process.env.ARCIFY_SPOTLIGHT_HEAD,companion);
+let standard=await read('paired-chrome-smoke.mjs'),flow=await read('paired-chrome-little-arc.mjs');
+const old='Little Arc trusted launch and same-tab transfer preserve documents with missing-controller reload fallback',name='One trusted Little Arc direct placement preserves its page during controller handoff';
+standard=one(standard,old,name);flow=one(flow,old,name);
+standard=one(standard,"from './paired-chrome-little-arc.mjs'","from './qa-direct-flow.generated.mjs'");
+standard=one(standard,"process.env.ARCIFY_LITTLE_ARC_UX === '1' ? readLittleArcUxContext(process.env,report.environment.arcifyHead) : readLittleArcAcceptanceContext(process.env, report.environment.arcifyHead)","{scope:'native-direct-handoff',product:'c31ee9188aad1a67b6a39cc24a60ac27d30677dd',spotlightHead:'"+companion+"'}");
+standard=one(standard,"process.env.ARCIFY_LITTLE_ARC_UX === '1' ? report.environment.acceptanceContext.spotlightHead : PINNED_LITTLE_ARC_SPOTLIGHT","report.environment.acceptanceContext.spotlightHead");
+flow="import {exerciseDirectHandoff} from './qa-native-direct-handoff.mjs';\n"+flow;
+const start=flow.indexOf("        if (spaceIcons) await exerciseLittleArcSpaceIcons("),end=flow.indexOf("    } catch (error) { primaryError = error;",start);
+assert(start>0&&end>start);flow=flow.slice(0,start)+"        await exerciseDirectHandoff({flow:first,apiPage,ui,poll,read,trace,reset,source,fixture,spotlightId,checkpoint,readPage:readLittleArcPage});\n"+flow.slice(end);
+await write('qa-direct-flow.generated.mjs',flow);await write('qa-direct-runner.generated.mjs',standard);
