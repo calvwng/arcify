@@ -1,0 +1,82 @@
+name: Hosted composed Arcify paired QA
+on:
+  pull_request:
+    branches: [review/today-restore-windows-qa-20261204]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  composed-pair:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/composed-all-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CI: 'true'
+      ARCIFY_PAIRED_RUN_MODE: full
+      ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+      ARCIFY_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out exact QA head
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          path: arcify
+      - name: Check out reviewed Spotlight companion
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: 83d59b97a1862cf41176ba05ecca40147be45351
+          persist-credentials: false
+          path: arcify-spotlight
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Install locked dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+      - name: Verify isolated driver and fixture syntax
+        run: |
+          npm test --prefix arcify/scripts/paired-chrome-runtime
+          node --check arcify/scripts/paired-chrome-tab-menu.mjs
+      - name: Build exact product revisions
+        run: |
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+          echo '58d5af66a002d812503c0ff9781141271f2e5d4c5ffa9b8bfd9e961400ee1e2e  arcify/dist/background.js' | sha256sum -c -
+          echo '9e4362fff5ec0c9e6da6c3f2f3f5dd3f774985fb4de21d05f0add12c83e63501  arcify/dist/sidebar.js' | sha256sum -c -
+      - name: Select exact reviewed Spotlight candidate for this QA only
+        run: |
+          set -euo pipefail
+          test "$(git -C arcify-spotlight rev-parse HEAD)" = '83d59b97a1862cf41176ba05ecca40147be45351'
+          echo '53f08159602ca66cb31a299e37b624f311748989f06d4f1cc0b9aae6abe20b68  arcify/scripts/paired-chrome-smoke.mjs' | sha256sum -c -
+          python - <<'PYCODE'
+          from pathlib import Path
+          p = Path('arcify/scripts/paired-chrome-smoke.mjs')
+          s=p.read_text()
+          old="const PINNED_SPOTLIGHT = 'c3e4e4d374136e608d447716c0321b32b2aa8cfb';"
+          new="const PINNED_SPOTLIGHT = '83d59b97a1862cf41176ba05ecca40147be45351';"
+          assert s.count(old)==1
+          p.write_text(s.replace(old,new))
+          PYCODE
+          test "$(git -C arcify diff --name-only)" = 'scripts/paired-chrome-smoke.mjs'
+          git -C arcify diff --check
+      - name: Exercise installed Chrome with its existing namespace sandbox
+        working-directory: arcify
+        # Preserve every existing sandbox and browser identity check.
+        run: |
+          set -o pipefail
+          mkdir -p test-results/paired-chrome
+          xvfb-run --auto-servernum npm run test:paired-chrome -- ../arcify-spotlight 2>&1 | tee test-results/paired-chrome/runner.log
+      - name: Retain synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: composed-arcify-pair-${{ github.run_id }}-${{ github.run_attempt }}
+          path: arcify/test-results/paired-chrome/
+          if-no-files-found: warn
+          retention-days: 7

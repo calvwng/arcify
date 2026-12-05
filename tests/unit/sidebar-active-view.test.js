@@ -464,11 +464,12 @@ function assertNewTabRow(spaceId) {
     assert.equal(newTabButton.hidden, false);
 }
 
-test('actual sidebar moves one New Tab identity across empty/nonempty Spaces and metadata replacement', async () => {
+test('actual sidebar moves one New Tab identity across Spaces and preserves its parent on metadata edits', async () => {
     for (const id of ['empty', 'alpha', 'beta']) { await selectSession(id); await settled(id); assertNewTabRow(id); }
     const before = newTabButton.closest('.space');
     storedSpaces.find(space => space.id === 'beta').name = 'Beta renamed'; await publishSpaces(); await wait(240);
-    assertNewTabRow('beta'); assert.notEqual(newTabButton.closest('.space'), before);
+    assertNewTabRow('beta'); assert.equal(newTabButton.closest('.space'), before);
+    assert.equal(before.querySelector('.space-name').value, 'Beta renamed');
     for (const id of ['bookmarkSelectionStatus', 'todaySelectionStatus', 'spotlightStatus', 'urlCopyToast']) {
         assert(document.querySelector('.new-tab-btn-container').contains(document.getElementById(id)), `${id} retains its stable notice host`);
     }

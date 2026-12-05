@@ -28,7 +28,7 @@ import { createTodayFolderAction } from './today-folder-ui.js';
 import { createTodaySpaceMoveAction } from './today-space-move-ui.js';
 import { createSavedSpaceMoveAction, captureSavedSelectionMove, captureSavedFolderMove, openSavedFolderContextMenu } from './saved-space-move-ui.js';
 import { createTodaySplitUI } from './today-split-ui.js';
-import { assertNotNativeSplit } from './native-split-safety.js';
+import { assertNotNativeSplit, hasNativeSplit } from './native-split-safety.js';
 import { createSavedFavoritesUI } from './saved-favorites-ui.js';
 import { resolveFavoritesDrop } from './favorites-drop-target.js';
 import { createFavoritesDropFeedback } from './favorites-drop-feedback.js';
@@ -259,7 +259,7 @@ const tabMenuActions = createTabMenuActions({ document,
     refresh: async () => { await pendingSpaceSaves; await adoptStoredSpaces(await spaceRequest('get')); await refreshActiveSpaceUI(); }
 });
 
-function actionsForTabRow(tabElement, { selectionCount = 1, muted = false, validate = () => true } = {}) {
+function actionsForTabRow(tabElement, { selectionCount = 1, muted = false, native = null, validate = () => true } = {}) {
     const space = spaces.find(item => item.id === tabElement.closest('.space')?.dataset.spaceId);
     if (!space || !tabElement.isConnected) throw new Error('This row changed. Reopen its menu.');
     const target = { windowId: currentWindow.id, spaceId: space.id, bookmarkFolderId: space.bookmarkFolderId };
@@ -268,7 +268,13 @@ function actionsForTabRow(tabElement, { selectionCount = 1, muted = false, valid
         target.bookmarkId = tabElement.dataset.bookmarkId;
         target.parentId = tabElement.parentElement?.closest('.folder')?.dataset.bookmarkId || space.bookmarkFolderId;
     }
-    const actions = tabMenuActions(target, { selectionCount, muted, validate: () => tabElement.isConnected
+    const savedAddress = target.bookmarkId && target.tabId && !tabElement.classList.contains('split-pin') &&
+        native?.id === target.tabId && native.windowId === target.windowId && !native.pinned && !native.incognito &&
+        native.status === 'complete' && native.discarded !== true && native.pendingUrl === undefined && !hasNativeSplit(native) &&
+        native.url === tabElement.dataset.url ? {
+        currentUrl: tabElement.dataset.url, savedUrl: tabElement.dataset.pinnedUrl
+    } : null;
+    const actions = tabMenuActions(target, { selectionCount, muted, savedAddress, validate: () => tabElement.isConnected
         && (tabElement.dataset.tabId ? Number(tabElement.dataset.tabId) : undefined) === target.tabId
         && tabElement.closest('.space')?.dataset.spaceId === target.spaceId
         && (tabElement.dataset.bookmarkId || undefined) === target.bookmarkId && validate() });
@@ -740,7 +746,7 @@ async function adoptStoredSpaces(next, { render = true } = {}) {
         ({ id, name, icon, bookmarkFolderId, spaceBookmarks, temporaryTabs })));
     let needsRender = projection(spaces) !== projection(next);
     const old = spaces;
-    const oldMetadata = new Map(old.map(s => [s.id, { name: s.name, icon: s.icon }]));
+    const oldMetadata = new Map(old.map(({ id, name, icon, bookmarkFolderId }) => [id, { name, icon, bookmarkFolderId }]));
     spaces = next.map(space => {
         const existing = old.find(s => s.id === space.id);
         return existing ? Object.assign(existing, structuredClone(space)) : structuredClone(space);
@@ -781,9 +787,16 @@ async function adoptStoredSpaces(next, { render = true } = {}) {
         if (!previous || previous.name !== space.name || previous.icon !== space.icon) {
             const element = getSpaceElement(space.id);
             if (space.id === activeSpaceId) invalidateArchiveDisplay();
-            disposeEditorsInElement(element);
-            element?.remove();
-            createSpaceElement(space);
+            if (element && previous?.bookmarkFolderId === space.bookmarkFolderId) {
+                // Same Space and bookmark root: keep the live scroll container
+                // so the normal row repaint can retain its visible anchor.
+                updateSpaceHeader(element, space);
+                if (element.querySelector('.archived-tabs-popup.visible')) setArchivePopupOpen(element, false);
+            } else {
+                disposeEditorsInElement(element);
+                element?.remove();
+                createSpaceElement(space);
+            }
         }
     }
     restoreViewport();
@@ -935,6 +948,15 @@ async function getOwnedTabs(spaceId) {
     return selectWindowSpaceTabs(space, await chrome.tabs.query({ windowId: currentWindow.id }), currentWindow.id, globalIds);
 }
 
+function updateSpaceHeader(element, space) {
+    const glyph = getSpaceIcon(space.icon)?.glyph;
+    const icon = element.querySelector('.space-icon');
+    icon.textContent = glyph || '';
+    icon.hidden = !glyph;
+    const input = element.querySelector('.space-name');
+    if (input.value !== space.name) input.value = space.name;
+}
+
 function createSpaceElement(space) {
     Logger.log('Creating space element for:', space.id);
     const spaceElement = spaceTemplate.content.cloneNode(true);
@@ -942,9 +964,7 @@ function createSpaceElement(space) {
     spaceContainer.dataset.spaceId = space.id;
     spaceContainer.style.display = space.id === activeSpaceId ? 'flex' : 'none';
     spaceContainer.dataset.spaceUuid = space.id;
-    const spaceIcon = spaceContainer.querySelector('.space-icon');
-    spaceIcon.textContent = getSpaceIcon(space.icon)?.glyph || '';
-    spaceIcon.hidden = !getSpaceIcon(space.icon);
+    updateSpaceHeader(spaceContainer, space);
     spaceContainer.querySelector('.space-name').setAttribute('aria-keyshortcuts', 'Shift+F10');
 
     if (space.id === activeSpaceId) applySpaceTheme(document, space);
@@ -981,7 +1001,6 @@ function createSpaceElement(space) {
 
     // Set up space name input
     const nameInput = spaceElement.querySelector('.space-name');
-    nameInput.value = space.name;
     let spaceEditSession = null;
     nameInput.addEventListener('focus', () => {
         if (!spaceEditSession) spaceEditSession = editorSessions.begin('space', space.id);
@@ -1610,6 +1629,33 @@ function projectFolderTab(tab, target) {
     target.appendChild(tab);
 }
 
+// Re-appending even the same focused element blurs it in Chrome. Leave an
+// already-correct projection attached after an unrelated sidebar refresh.
+function hasCurrentCollapsedProjection(folder, content, projection) {
+    const current = [...projection.children];
+    const positions = projectedTabAnchors.get(content);
+    const isLiveRow = row => row.matches?.('.tab:not(.bookmark-only)') && row.dataset.tabId;
+    const projectedByAnchor = new Map();
+    for (const row of current) {
+        if (!isLiveRow(row)) return false;
+        const key = row.dataset.bookmarkId || row.dataset.tabId;
+        const anchor = positions?.get(key);
+        if (anchor?.parentNode !== content || anchor.bookmarkKey !== key || projectedByAnchor.has(anchor)) return false;
+        projectedByAnchor.set(anchor, row);
+    }
+    const live = [...content.childNodes].map(node => projectedByAnchor.get(node) || node).filter(isLiveRow);
+    const byTabId = new Map(live.map(row => [row.dataset.tabId, row]));
+    if (byTabId.size !== live.length) return false;
+    let expected = live;
+    if (!showAllOpenTabsInCollapsedFolders) {
+        const shown = collapsedFolderShownTabs.get(folder);
+        // The slow path must still seed newly active tabs and their order.
+        if (byTabId.has(String(activeChromeTabId)) && !shown?.has(activeChromeTabId)) return false;
+        expected = [...(shown || [])].map(id => byTabId.get(String(id))).filter(Boolean);
+    }
+    return current.length === expected.length && current.every((row, index) => row === expected[index]);
+}
+
 function syncCollapsedFolderTabs(folderElement) {
     if (!folderElement) return;
     const collapsedContainer = folderElement.querySelector('.folder-collapsed-tabs');
@@ -1618,7 +1664,7 @@ function syncCollapsedFolderTabs(folderElement) {
 
     const isCollapsed = folderElement.classList.contains('collapsed');
 
-    if (isCollapsed) {
+    if (isCollapsed && !hasCurrentCollapsedProjection(folderElement, folderContent, collapsedContainer)) {
         // If any bookmark-only tabs ended up in the collapsed container (e.g., tab got closed while collapsed),
         // move them back into the real folder content so the collapsed view only shows open tabs.
         Array.from(collapsedContainer.querySelectorAll('.tab.bookmark-only')).forEach(el => {
@@ -1661,7 +1707,7 @@ function syncCollapsedFolderTabs(folderElement) {
                 });
             }
         }
-    } else {
+    } else if (!isCollapsed) {
         // Expanded: move everything back into the folder content.
         Array.from(collapsedContainer.querySelectorAll(':scope > .tab')).forEach(t => restoreProjectedTab(t, folderContent));
     }
@@ -3240,9 +3286,8 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, d
             }
             let actions;
             try {
-                let muted = false;
-                if (!isBookmarkOnly) muted = Boolean((await chrome.tabs.get(tab.id)).mutedInfo?.muted);
-                actions = actionsForTabRow(tabElement, { selectionCount: pinSnapshot?.entries.length || todaySnapshot?.entries.length || 1, muted, validate: () => (!todaySnapshot || todaySelection.validate(todaySnapshot)) && (!pinSnapshot || bookmarkSelection.validate(pinSnapshot)) });
+                const native = isBookmarkOnly ? null : await chrome.tabs.get(tab.id);
+                actions = actionsForTabRow(tabElement, { selectionCount: pinSnapshot?.entries.length || todaySnapshot?.entries.length || 1, muted: Boolean(native?.mutedInfo?.muted), native, validate: () => (!todaySnapshot || todaySelection.validate(todaySnapshot)) && (!pinSnapshot || bookmarkSelection.validate(pinSnapshot)) });
             } catch (error) { if (menuSession.active) showFavoritesStatus(error.message); return; }
             if (!menuSession.active || menuRequest !== tabContextMenuRequest || pendingActiveSpaceId) return;
             if (todaySnapshot && !todaySelection.validate(todaySnapshot)) {
@@ -3618,6 +3663,7 @@ async function handleTabRemove(tabId) {
 // Prevent overlapping membership changes for the same tab.
 const processingTabMoves = new Set();
 const activationSequenceByWindow = new Map();
+const observedActivationTabByWindow = new Map();
 let latestActivationWindowId = null;
 let activationEventSequence = 0;
 let latestAcceptedActivationSequence = 0;
@@ -3630,12 +3676,15 @@ function handleTabActivated(activeInfo) {
     // cancel this panel's still-current pending activation.
     const activationSequence = (activationSequenceByWindow.get(activeInfo.windowId) || 0) + 1;
     activationSequenceByWindow.set(activeInfo.windowId, activationSequence);
+    const previousObservedTabId = observedActivationTabByWindow.get(activeInfo.windowId);
+    observedActivationTabByWindow.set(activeInfo.windowId, activeInfo.tabId);
     if (isCreatingSpace) {
         Logger.log('Skipping tab creation handler - space is being created');
         return;
     }
     const completeSelectionActivation = bookmarkSelection.captureActivation();
-    const completeTodayActivation = todayActivationSelection.consume(activeInfo) || todaySelection.captureActivation();
+    const ownedTodayActivation = todayActivationSelection.consume(activeInfo);
+    const completeTodayActivation = ownedTodayActivation || todaySelection.captureActivation();
     chrome.windows.getCurrent({ populate: false }, async (currentWindow) => {
         if (activeInfo.windowId !== currentWindow.id
             || activationSequence !== activationSequenceByWindow.get(activeInfo.windowId)
@@ -3650,8 +3699,15 @@ function handleTabActivated(activeInfo) {
         latestAcceptedActivationSequence = eventSequence;
         Logger.log('Tab activated:', activeInfo);
         completeSelectionActivation();
-        completeTodayActivation();
         const activeTabChanged = activeChromeTabId !== activeInfo.tabId;
+        // A contiguous duplicate of the already accepted local active tab is
+        // not a second navigation. Do not erase a fresh Today pair before its
+        // menu opens, but keep the conservative frozen-operation invalidation.
+        const duplicateBeforeMenu = !ownedTodayActivation && !activeTabChanged
+            && latestActivationWindowId === activeInfo.windowId
+            && previousObservedTabId === activeInfo.tabId && !pendingActiveSpaceId
+            && !editorSessions.isActive() && !document.getElementById('tab-context-menu');
+        if (!duplicateBeforeMenu) completeTodayActivation();
         activeChromeTabId = activeInfo.tabId;
         latestActivationWindowId = activeInfo.windowId;
         let authoritativeSpaces, latestWindow, activeTabs;
@@ -3661,13 +3717,22 @@ function handleTabActivated(activeInfo) {
                 chrome.windows.getCurrent({ populate: false }),
                 chrome.tabs.query({ windowId: activeInfo.windowId, active: true })
             ]);
-        } catch (error) { Logger.warn('Activation refresh deferred:', error); return; }
+        } catch (error) {
+            if (duplicateBeforeMenu) completeTodayActivation();
+            Logger.warn('Activation refresh deferred:', error); return;
+        }
         // The authoritative read can complete after another activation or after
         // this panel moves. Guard every ensuing Space, DOM and reveal effect.
         if (activationSequence !== activationSequenceByWindow.get(activeInfo.windowId)
             || eventSequence !== latestAcceptedActivationSequence
             || latestActivationWindowId !== activeInfo.windowId || activeChromeTabId !== activeInfo.tabId
-            || latestWindow.id !== activeInfo.windowId || activeTabs[0]?.id !== activeInfo.tabId) return;
+            || latestWindow.id !== activeInfo.windowId || activeTabs[0]?.id !== activeInfo.tabId) {
+            // If the read contradicts the presumed duplicate, retire only the
+            // selection still current for this notification.
+            if (duplicateBeforeMenu && activationSequence === activationSequenceByWindow.get(activeInfo.windowId)
+                && eventSequence === latestAcceptedActivationSequence) completeTodayActivation();
+            return;
+        }
         paintLinkedSplitForPane(activeInfo.tabId);
         const spaceWithTab = authoritativeSpaces.find(space =>
             space.spaceBookmarks.includes(activeInfo.tabId) ||

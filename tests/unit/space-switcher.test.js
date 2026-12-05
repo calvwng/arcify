@@ -6,7 +6,7 @@ import { chooseThemeMarkerRequest } from '../../scripts/paired-chrome-space-them
 import { createSpaceSwitcher } from '../../space-switcher.js';
 import { moveSpace, projectSpaceOrder } from '../../space-order.js';
 
-function setup() {
+function setup(getActiveSpaceId = () => 'GenAI') {
     const { window, document } = parseHTML('<html><body><div id="switcher"></div><button id="outside"></button></body></html>');
     window.innerWidth = 400; window.innerHeight = 800;
     const container = document.getElementById('switcher');
@@ -16,7 +16,7 @@ function setup() {
     window.cancelAnimationFrame = id => frames.delete(id);
     let spaces = ['Personal', 'GenAI', 'Finance'].map(id => ({ id, name: id }));
     const moves = [], activations = [], states = [], reports = [];
-    const control = createSpaceSwitcher({ container, getSpaces: () => spaces, getActiveSpaceId: () => 'GenAI',
+    const control = createSpaceSwitcher({ container, getSpaces: () => spaces, getActiveSpaceId,
         activate: id => activations.push(id), onDragState: value => states.push(value), report: text => reports.push(text),
         move: async operation => { moves.push(operation); spaces = moveSpace(spaces, operation); control.render(); } });
     control.render();
@@ -61,6 +61,35 @@ test('real switcher controller renders stable IDs and saves exactly one move aft
     assert.equal(f.line.dataset.placement, undefined);
     assert.equal(f.frames.size, 0);
     assert.deepEqual(f.reports, ['Space order saved.']);
+});
+
+for (const hide of [false, true]) test(`only the active Space is current with names ${hide ? 'hidden' : 'shown'}`, () => {
+    let active = 'GenAI';
+    const f = setup(() => active);
+    f.document.documentElement.dataset.hideSpaceNames = String(hide);
+    f.setSpaces([{ id: 'Personal', name: 'Family', icon: 'home' }, { id: 'GenAI', name: 'Research' }]);
+    const check = expected => {
+        const nodes = f.buttons();
+        assert.deepEqual(nodes.filter(node => node.classList.contains('active')).map(node => node.dataset.spaceId), expected);
+        assert.deepEqual(nodes.filter(node => node.hasAttribute('aria-current')).map(node => node.dataset.spaceId), expected);
+        for (const node of nodes) {
+            assert.equal(node.getAttribute('aria-current'), expected.includes(node.dataset.spaceId) ? 'true' : null);
+            assert.equal(node.localName, 'button');
+            assert.equal(node.hasAttribute('role') || node.hasAttribute('aria-selected'), false);
+        }
+    };
+    f.control.render();
+    check(['GenAI']);
+    assert.deepEqual(f.buttons().map(node => node.getAttribute('aria-label')), ['Switch to space Family', 'Switch to space Research']);
+    f.event(f.buttons()[0], 'click', { button: 0, detail: 0 });
+    assert.deepEqual(f.activations, ['Personal']);
+    check(['GenAI']); // A request is not authoritative.
+    active = 'Personal'; f.control.render();
+    check(['Personal']);
+    f.setSpaces([{ id: 'GenAI', name: 'Research' }]); f.control.render();
+    check([]); // No fallback to the first chip when the active Space disappeared.
+    active = null; f.control.render(); check([]);
+    f.setSpaces([]); f.control.render(); check([]);
 });
 
 test('preview and gap/end drops use the same placement and self-drop does not move', async () => {
