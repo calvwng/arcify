@@ -67,6 +67,20 @@ for c in folder:
     stroke({"/":"slash","-":"minus"}.get(c,c.lower()))
     if c.isupper():key("Shift_L",0)
 x.XSync(d,0);time.sleep(.25);focus();stroke("Return");x.XSync(d,0);time.sleep(.9)
-if chooser()[0]==[(wid,title)]:focus();stroke("Return");x.XSync(d,0);time.sleep(.6)
-assert chooser()[0]==[], "Native folder chooser is still open; do not send more keys"
+# Enter may navigate into the directory rather than accepting GTK's current folder.
+# Use only the native chooser's standard button mnemonics and reverify the exact modal before each.
+def mnemonic(letter):
+    focus();key("Alt_L",1);stroke(letter);key("Alt_L",0);x.XSync(d,0);time.sleep(.65)
+if chooser()[0]==[(wid,title)]:mnemonic("o")
+if chooser()[0]==[(wid,title)]:mnemonic("s")
+if chooser()[0]==[(wid,title)]:
+    import shutil
+    # Read only the disposable picker itself; never capture any other window or real user data.
+    if shutil.which("import") and shutil.which("tesseract"):
+        try:
+            png=subprocess.run(["import","-window",str(wid),"png:-"],capture_output=True,check=True,timeout=3).stdout
+            words=subprocess.run(["tesseract","stdin","stdout"],input=png,capture_output=True,timeout=3).stdout.decode(errors="replace")
+            print("Synthetic native chooser OCR: "+words[:1300],file=sys.stderr)
+        except Exception as err:print("Synthetic chooser OCR unavailable: "+str(err),file=sys.stderr)
+assert chooser()[0]==[], "Native folder chooser did not accept the current folder; stop here"
 print("Confirmed one Chrome-owned folder chooser; selected synthetic extension directory.")
