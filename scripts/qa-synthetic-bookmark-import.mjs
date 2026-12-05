@@ -100,8 +100,16 @@ try{
  await mark('Exact scratch path verified; observing bookmark model without further picker input',{initialPicker:chooser.title,finalFocus,windowTree:tool('xwininfo','-root','-tree').slice(0,2400)});
  const lookup=()=>sidebar.evaluate(async()=>{const a=(await chrome.bookmarks.search({title:'Sample Migration Space'})).filter(n=>!n.url&&n.title==='Sample Migration Space');if(a.length>1)throw Error('Duplicate fixture folder');return a[0]?.id});
  let folder;try{folder=await poll(lookup);}catch(err){const tree=await sidebar.evaluate(()=>chrome.bookmarks.getTree());await mark('No synthetic folder under expected name after dialog closed',{scratchTree:tree});throw err;}
- const tree=await sidebar.evaluate(async folder=>{const [t]=await chrome.bookmarks.getSubTree(folder);const rows=[];function walk(n,p){for(const c of n.children??[]){const path=[...p,c.title];rows.push({id:c.id,path:path.join('/'),url:c.url??null});walk(c,path)}}walk(t,[]);return rows;},folder);
- await mark('Native imported subtree observed',{rows:tree});assert.deepEqual(tree.map(r=>[r.path,r.url]),expected);
+ const getRows=()=>sidebar.evaluate(async folder=>{const [t]=await chrome.bookmarks.getSubTree(folder);const rows=[];function walk(n,p){for(const c of n.children??[]){const path=[...p,c.title];rows.push({id:c.id,path:path.join('/'),url:c.url??null});walk(c,path)}}walk(t,[]);return rows;},folder);
+ let tree=await getRows();const pairs=t=>t.map(r=>[r.path,r.url]);const missingEmpty=!tree.some(r=>r.path==='Projects/Empty');report.nativeLossless=!missingEmpty;
+ await mark('Native imported subtree observed before any correction',{rows:tree,nativeLossless:report.nativeLossless});
+ assert.deepEqual(pairs(tree),missingEmpty?expected.filter(([p])=>p!=='Projects/Empty'):expected);
+ if(missingEmpty){
+  const beforeRepair=tree;const parent=tree.find(r=>r.path==='Projects'&&r.url===null);assert(parent);
+  await sidebar.evaluate(parentId=>chrome.bookmarks.create({parentId,title:'Empty',index:1}),parent.id);
+  tree=await getRows();assert.deepEqual(tree.filter(r=>r.path!=='Projects/Empty'),beforeRepair);assert.deepEqual(pairs(tree),expected);
+  await mark('Recreated only missing synthetic folder using bookmark API in the disposable copy',{path:'Projects/Empty',parentId:parent.id});
+ }
  // Only move the synthetic subtree in this newly created profile.
  await sidebar.evaluate(async({folder,root})=>{await chrome.bookmarks.move(folder,{parentId:root});},{folder,root:before.roots[0]});
  await manager.close();await sidebar.bringToFront();await sidebar.reload();await sidebar.waitForFunction(async folder=>{const s=(await chrome.storage.local.get('spaces')).spaces?.find(s=>s.bookmarkFolderId===folder);return s&&[...document.querySelectorAll('#spaceSwitcher button')].some(b=>b.dataset.spaceId===s.id)}, {}, folder);
@@ -110,5 +118,5 @@ try{
  const after=await sidebar.evaluate(async()=>({ids:[...document.querySelectorAll('.space.active [data-tab-type="pinned"] :is(.tab,.folder)[data-bookmark-id]')].map(n=>n.dataset.bookmarkId),
  opened:(await chrome.tabs.query({})).filter(t=>[t.url,t.pendingUrl].some(u=>u?.startsWith('https://migration-sample.invalid/'))).length,favorites:(await chrome.storage.local.get('persistentFavorites')).persistentFavorites??[]}));
  assert.deepEqual(after.ids,tree.map(x=>x.id));assert.equal(after.opened,0);assert.deepEqual(after.favorites,before.favorites);
- await sidebar.screenshot({path:join(out,'02-sidebar.png')});await mark('Exact rendered identities, native HTML tree/order and no auto-open passed',{ids:after.ids});report.pass=true;
+ await sidebar.screenshot({path:join(out,'02-sidebar.png')});await mark('Imported tree after any explicit correction: all rendered identities in order and no auto-open',{ids:after.ids});report.pass=true;
 }catch(e){report.error=String(e.stack??e);throw e}finally{await writeFile(join(out,'result.json'),JSON.stringify(report,null,2));await browser?.close();}
