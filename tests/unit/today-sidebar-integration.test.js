@@ -978,7 +978,7 @@ test('real sidebar close selected pins keeps closed pins out of live request and
     assert.equal(document.querySelectorAll('.bookmark-selected').length, 0);
 });
 
-test('real sidebar Delete closes selected Today IDs; outside focused row uses singleton semantics', async () => {
+test('real sidebar Delete closes selected Today IDs; outside focused row requires explicit selection clearance', async () => {
     clear(); await refresh();
     const rows = [...document.querySelectorAll('.space.active [data-tab-type="temporary"] .tab[data-tab-id]')];
     assert(rows.length >= 2);
@@ -989,7 +989,22 @@ test('real sidebar Delete closes selected Today IDs; outside focused row uses si
     clear(); await refresh();
     const first = live(ids[0]), second = live(ids[1]);
     event(first, 'click', { ctrlKey: true });
+    const before = closeRequests.length;
+    second.focus();
+    event(second, 'keydown', { key: 'Delete' }); await wait(50);
+    assert.equal(closeRequests.length, before);
+    assert.deepEqual(selected(), [ids[0]]);
+    assert.match(document.getElementById('favoritesDropStatus').textContent, /Focus a selected row/);
+    clear();
     event(second, 'keydown', { key: 'Delete' }); await wait(300);
+    assert.equal(closeRequests.length, before + 1);
+    assert.deepEqual(closeRequests.at(-1).entries.map(e => e.tabId), [ids[1]]);
+    // Context-menu intent still explicitly targets the row clicked, not the old selection.
+    clear(); await refresh();
+    event(live(ids[0]), 'click', {ctrlKey:true});
+    await context(ids[1]);
+    event(menuItem('closeSelectedTabs'), 'click'); await wait(300);
+    assert.equal(closeRequests.length, before + 2);
     assert.deepEqual(closeRequests.at(-1).entries.map(e => e.tabId), [ids[1]]);
 });
 

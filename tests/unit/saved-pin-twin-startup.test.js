@@ -156,3 +156,13 @@ test('a real canonical Space change during validation cannot be snapshotted as a
     };
     await assert.rejects(f.run(),/changed|ambiguous/);assert.deepEqual(f.names,[]);assert.deepEqual(f.made,[]);
 });
+
+
+test('a pending-only exact saved member with a cached name does not abort its entire Space',async()=>{
+    const f=setup({order:[11,22],bindings:{11:{bookmarkId:'a',pinnedUrl:url},22:{bookmarkId:'b',pinnedUrl:url}}});
+    const loading=f.tabs.find(t=>t.id===11);delete loading.url;loading.pendingUrl=url;
+    const get=chrome.storage.local.get;chrome.storage.local.get=async()=>({...await get(),tabNameOverridesById:{11:{name:'A',originalDomain:'synthetic.invalid'}}});
+    assert.deepEqual(new Set(await f.run()),new Set([11,22]));
+    assert.deepEqual(f.names,[[22,'B']],'do not write a title for an uncommitted native URL; process the other exact pin');
+    assert.deepEqual(f.made,[],'the exact bindings were already correct');
+});

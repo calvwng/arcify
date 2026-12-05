@@ -305,7 +305,7 @@ export const BookmarkUtils = {
                     await setPinnedTabState(tab.id,{pinnedUrl:mark.url,bookmarkId:mark.id},
                         {onlyIfUnboundOrMatching:true,beforeWrite:()=>validate(false)});
                 }
-                if(mark.title&&mark.title!==tab.title&&setTabNameOverride
+                if(tab.url&&mark.title&&mark.title!==tab.title&&setTabNameOverride
                     &&!(previousName?.name===mark.title&&previousName.originalDomain===new URL(tab.url).hostname)) {
                     await setTabNameOverride(tab.id,tab.url,mark.title,{beforeWrite:()=>validate(true)});
                 }

@@ -49,7 +49,10 @@ try{
         // have no bookmark ID. Never manufacture a result or change the backend.
         const key='pinnedTabStatesById',data=(await chrome.storage.local.get(key))[key]||{};
         if(!Object.keys(data).every(id=>!tabs.slice(0,2).some(t=>t.id===Number(id))))throw Error('Fresh ambiguous controls must be unbound');
-        await chrome.storage.local.set({[key]:{...data,[tabs[2].id]:{bookmarkId:marks[2].id,pinnedUrl:url}}});
+        const aliases=(await chrome.storage.local.get('tabNameOverridesById')).tabNameOverridesById||{};
+        await chrome.storage.local.set({[key]:{...data,[tabs[2].id]:{bookmarkId:marks[2].id,pinnedUrl:url}},
+            tabNameOverridesById:{...aliases,[tabs[0].id]:{name:'Old guessed name',originalDomain:'127.0.0.1'},
+                [tabs[3].id]:{name:'My Today alias',originalDomain:'127.0.0.1'}}});
         return {win:me.windowId,space:space.id,marks:marks.map(m=>m.id),tabs:tabs.map(t=>t.id)};
     },url);
     await controller.waitForFunction(async f=>{
@@ -67,11 +70,11 @@ try{
         },{timeout:18000},{pins,f});
         const result=await sidebar.evaluate(({pins,todays,f})=>{
             const p=document.querySelector(pins),t=document.querySelector(todays),buttons=[...p.querySelectorAll('.unresolved-saved-pin')];
-            return {neutral:buttons.length,focusOnly:buttons.every(b=>b.tagName==='BUTTON'&&!b.matches('.tab')&&!b.hasAttribute('data-tab-id')&&!b.hasAttribute('data-bookmark-id')&&!b.draggable),
+            return {neutral:buttons.length,nativeTitles:buttons.every(b=>b.textContent==='Ordinary native page · saved pin not identified'),focusOnly:buttons.every(b=>b.tagName==='BUTTON'&&!b.matches('.tab')&&!b.hasAttribute('data-tab-id')&&!b.hasAttribute('data-bookmark-id')&&!b.draggable),
                 bookmarks:f.marks.slice(0,2).map(id=>!!p.querySelector('.tab.bookmark-only[data-bookmark-id="'+id+'"]')),
                 today:!!t.querySelector('.tab[data-tab-id="'+f.tabs[3]+'"]'),noDemotion:f.tabs.slice(0,2).every(id=>!t.querySelector('.tab[data-tab-id="'+id+'"]'))};
         },{pins,todays,f});
-        assert.deepEqual(result,{neutral:2,focusOnly:true,bookmarks:[true,true],today:true,noDemotion:true});
+        assert.deepEqual(result,{neutral:2,nativeTitles:true,focusOnly:true,bookmarks:[true,true],today:true,noDemotion:true});
         return {sidebar,pins};
     };
     const first=await check();receipt.checks.push('two ambiguous nested bookmarks remained closed, two focus-only open rows remained Pinned, exact C and ordinary Today were correct');await save();
@@ -92,11 +95,15 @@ try{
     const final=await controller.evaluate(async f=>{
         const d=await chrome.storage.local.get(['spaces','pinnedTabStatesById','tabNameOverridesById']);
         const s=d.spaces.find(s=>s.id===f.space);
-        return {saved:f.tabs.slice(0,3).every(id=>s.spaceBookmarks.includes(id)&&!s.temporaryTabs.includes(id)),
-            today:s.temporaryTabs.includes(f.tabs[3]),unassigned:f.tabs.slice(0,2).every(id=>!d.pinnedTabStatesById?.[id]?.bookmarkId&&!d.tabNameOverridesById?.[id]),
+        const search=await chrome.runtime.sendMessage({action:'searchTabs',query:'127.0.0.1'});
+        const names=f.tabs.map(id=>search.tabs.find(tab=>tab.id===id)?.title);
+        return {names,saved:f.tabs.slice(0,3).every(id=>s.spaceBookmarks.includes(id)&&!s.temporaryTabs.includes(id)),
+            today:s.temporaryTabs.includes(f.tabs[3]),unassigned:f.tabs.slice(0,2).every(id=>!d.pinnedTabStatesById?.[id]?.bookmarkId),
+            aliases:[d.tabNameOverridesById?.[f.tabs[0]]??null,d.tabNameOverridesById?.[f.tabs[1]]??null,d.tabNameOverridesById?.[f.tabs[3]]??null],
             exact:d.pinnedTabStatesById?.[f.tabs[2]]?.bookmarkId===f.marks[2]};
-    },f);assert.deepEqual(final,{saved:true,today:true,unassigned:true,exact:true});
-    receipt.checks.push('second sidebar startup preserved original membership and had written neither ambiguous bookmark IDs nor aliases');receipt.status='passed';
+    },f);assert.deepEqual(final,{names:['Ordinary native page','Ordinary native page','Exact C','My Today alias'],saved:true,today:true,unassigned:true,
+        aliases:[{name:'Old guessed name',originalDomain:'127.0.0.1'},null,{name:'My Today alias',originalDomain:'127.0.0.1'}],exact:true});
+    receipt.checks.push('second sidebar startup preserved membership and stored names; native background search showed neutral titles, exact bookmark title, and ordinary Today alias');receipt.status='passed';
 }catch(error){receipt.status='failed';receipt.error=error.message;throw error;}
 finally{
     try{if(browser){const child=browser.process();await browser.close();assert.equal(child.exitCode,0);receipt.browserExit=child.exitCode;}}

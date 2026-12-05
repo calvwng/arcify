@@ -28,7 +28,7 @@ export function createPrivateTabs(chrome, windowId, isActive = () => true) {
 }
 
 export async function mountPrivateSidebar({ chrome, document, windowId }) {
-    let revision = 0, stopped = false;
+    let revision = 0, stopped = false, refreshUnavailable = false;
     const api = createPrivateTabs(chrome, windowId, () => !stopped);
     const root = document.createElement('main');
     root.className = 'private-sidebar';
@@ -64,7 +64,8 @@ export async function mountPrivateSidebar({ chrome, document, windowId }) {
                 const row = document.createElement('div');
                 row.className = 'private-tab';
                 const activate = document.createElement('button');
-                activate.textContent = tab.title || 'Untitled tab';
+                const title = tab.title || 'Untitled tab';
+                activate.textContent = title;
                 activate.dataset.tabId = String(tab.id);
                 activate.dataset.action = 'activate';
                 activate.setAttribute('aria-pressed', String(tab.active === true));
@@ -73,25 +74,35 @@ export async function mountPrivateSidebar({ chrome, document, windowId }) {
                 close.textContent = '×';
                 close.dataset.tabId = String(tab.id);
                 close.dataset.action = 'close';
-                close.setAttribute('aria-label', 'Close tab');
+                close.setAttribute('aria-label', `Close tab: ${title}`);
                 close.addEventListener('click', () => run(() => api.close(tab.id)));
                 row.append(activate, close);
                 if (focused?.tabId === String(tab.id)) restoreFocus = focused.action === 'close' ? close : activate;
                 return row;
             });
             list.replaceChildren(...rows);
+            if (refreshUnavailable) {
+                refreshUnavailable = false;
+                status.textContent = '';
+            }
             if (focused) (restoreFocus || add).focus();
         } catch {
             if (ticket !== revision || stopped) return;
             list.replaceChildren();
+            refreshUnavailable = true;
             status.textContent = 'Private tabs unavailable. Reopen the sidebar to retry.';
         }
     }
     async function run(action) {
         if (stopped) return;
+        refreshUnavailable = false;
         status.textContent = '';
         try { await action(); }
-        catch { status.textContent = 'This tab or window changed. Please try again.'; }
+        catch {
+            if (stopped) return;
+            refreshUnavailable = false;
+            status.textContent = 'This tab or window changed. Please try again.';
+        }
         await refresh();
     }
     add.addEventListener('click', () => run(() => api.create()));

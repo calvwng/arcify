@@ -24,6 +24,7 @@ on:
       - 'bookmark-utils.js'
       - 'startup-saved-pin-bindings.js'
       - 'unresolved-saved-pin-row.js'
+      - 'tab-title-projection.js'
 permissions:
   contents: read
 jobs:
