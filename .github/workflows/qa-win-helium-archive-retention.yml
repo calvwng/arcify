@@ -33,7 +33,7 @@ jobs:
           test "$(git rev-parse HEAD^{tree})" = c29ee57b1283e0dfecb7e08383ef6a6be6a70d95
           npm ci
           npm run build
-          test -s dist/background.js
+          echo "277c7ca711502f98592745de3eee2dd2c6737a7aa699d7cc1915a798d315ce21  dist/background.js" | sha256sum -c -
           echo "worker_digest=$(sha256sum dist/background.js | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           tar -czf "$RUNNER_TEMP/arcify-product.tgz" -C dist .
           echo "tar_digest=$(sha256sum "$RUNNER_TEMP/arcify-product.tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"

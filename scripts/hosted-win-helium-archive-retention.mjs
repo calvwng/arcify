@@ -14,7 +14,7 @@ const executablePath=process.env.HELIUM_BIN;
 assert(executablePath && path.isAbsolute(executablePath));
 assert.match(process.env.ARCIFY_TEST_HEAD||'',/^[0-9a-f]{40}$/);
 assert.equal(process.env.ARCIFY_PRODUCT_HEAD,'91b5e1fea20ed450d0e5a507a2b5cb8ef6c881c7');
-// The Linux exact-product build seals this SHA-256 output before packaging.
+assert.equal(process.env.ARCIFY_VERIFIED_WORKER_DIGEST,'277c7ca711502f98592745de3eee2dd2c6737a7aa699d7cc1915a798d315ce21'); // previously tested identical product
 const root = path.resolve(import.meta.dirname, '..');
 const output = path.join(root, 'test-results/archive-retention-qa');
 const scratch = await mkdtemp(path.join(os.tmpdir(), 'arcify-observed-auto-archive-'));
@@ -114,7 +114,23 @@ try {
     // First observe the one real initialized Space, then make a synthetic
     // second Space through normal bookmark discovery. No archive/storage rows
     // are seeded; only the exact ordinary owner assigns the two native tabs.
-    const created=await control.evaluate(async origin=>{
+    // Helium also creates one native bootstrap New Tab outside the fixture.
+    // Pin exactly that observed browser-owned tab before arming cleanup, rather
+    // than ignoring a third archive record or touching synthetic subject tabs.
+    const bootstrap=await poll(()=>control.evaluate(async()=>{
+        const native=(await chrome.tabs.query({})).filter(t=>t.url==='chrome://newtab/'&&!t.pendingUrl&&t.status==='complete'&&!t.incognito);
+        return native.map(t=>({id:t.id,windowId:t.windowId,url:t.url,pinned:t.pinned,active:t.active}));
+    }),r=>r.length===1,'one exact ordinary native bootstrap New Tab');
+    assert.equal(bootstrap[0].pinned,false);
+    const keptBootstrap=await control.evaluate(async before=>{
+        const tab=await chrome.tabs.get(before.id);
+        if(tab.windowId!==before.windowId||tab.url!==before.url||tab.pinned||tab.pendingUrl||tab.incognito)throw Error('Bootstrap identity changed; no pin was sent');
+        const result=await chrome.tabs.update(tab.id,{pinned:true});
+        if(result.id!==before.id||result.windowId!==before.windowId||result.url!==before.url||!result.pinned)throw Error('Exact bootstrap pin not confirmed');
+        return {id:result.id,windowId:result.windowId,url:result.url,pinned:result.pinned};
+    },bootstrap[0]);
+    receipt.bootstrap={before:bootstrap[0],protected:keptBootstrap};
+    const created=await control.evaluate(async ({origin,bootstrap})=>{
         const controller=await chrome.tabs.getCurrent();
         const call=async message=>{const r=await chrome.runtime.sendMessage(message);if(!r?.success)throw Error(r?.error||'Fixture operation failed');return r;};
         const roots=(await chrome.bookmarks.search({title:'Arcify'})).filter(n=>!n.url);
@@ -133,7 +149,7 @@ try {
             targets.push({tabId:native.id,spaceId:space.id,folderId:space.bookmarkFolderId});
         }
         const guard=await chrome.tabs.create({windowId:controller.windowId,url:origin+'/pinned-control',active:false,pinned:true});
-        const ids={root:root.id,targets,guard:guard.id,controller:controller.id,windowId:controller.windowId,origin};
+        const ids={root:root.id,targets,guard:guard.id,bootstrap,controller:controller.id,windowId:controller.windowId,origin};
         const trace=globalThis.__archiveTwinTrace={removed:[],activity:[]};
         chrome.storage.onChanged.addListener((changes,area)=>{
             const change=changes.tabLastActivitySessionV1;if(area!=='session'||!change)return;
@@ -143,21 +159,21 @@ try {
             }
         });
         chrome.tabs.onRemoved.addListener((tabId,info)=>{
-            if(tabId===guard.id||targets.some(t=>t.tabId===tabId))trace.removed.push({at:Date.now(),tabId,windowId:info.windowId,windowClosing:info.isWindowClosing});
+            if(tabId===guard.id||tabId===bootstrap.id||targets.some(t=>t.tabId===tabId))trace.removed.push({at:Date.now(),tabId,windowId:info.windowId,windowClosing:info.isWindowClosing});
         });
         return ids;
-    },origin);
+    },{origin,bootstrap:keptBootstrap});
     receipt.created=created;await save();
     const observe=()=>control.evaluate(async c=>{
-        const [l,session,live,sync,alarm]=await Promise.all([
+        const [l,session,live,sync,alarm,bootstrap]=await Promise.all([
             chrome.storage.local.get(['spaces','archivedTabs']),chrome.storage.session.get('tabLastActivitySessionV1'),
             chrome.tabs.query({windowId:c.windowId}),chrome.storage.sync.get(['autoArchiveEnabled','autoArchiveIdleMinutes']),
-            chrome.alarms.get('autoArchiveTabsAlarm')]);
+            chrome.alarms.get('autoArchiveTabsAlarm'),chrome.tabs.get(c.bootstrap.id).catch(()=>null)]);
         const info=t=>t?{id:t.id,url:t.url,pending:t.pendingUrl??null,status:t.status,active:t.active,pinned:t.pinned,split:t.splitViewId??-1,native:t.lastAccessed??null}:null;
         const rows=(l.archivedTabs||[]).map(r=>({entryId:r.entryId,spaceId:r.spaceId,url:r.url,archivedAt:r.archivedAt,name:r.name}));
         const locations=id=>(l.spaces||[]).flatMap(s=>['temporaryTabs','spaceBookmarks'].flatMap(section=>(s[section]||[]).filter(n=>n===id).map(()=>({spaceId:s.id,section}))));
         return {at:Date.now(),items:c.targets.map(({tabId,spaceId})=>({tabId,spaceId,live:info(live.find(t=>t.id===tabId)),owners:locations(tabId),stamp:session.tabLastActivitySessionV1?.[tabId]??null})),
-            guard:info(live.find(t=>t.id===c.guard)),active:live.filter(t=>t.active).map(t=>t.id),rows,
+            guard:info(live.find(t=>t.id===c.guard)),bootstrap:bootstrap?{id:bootstrap.id,windowId:bootstrap.windowId,url:bootstrap.url,pinned:bootstrap.pinned}:null,active:live.filter(t=>t.active).map(t=>t.id),rows,
             enabled:sync.autoArchiveEnabled??false,interval:sync.autoArchiveIdleMinutes??null,
             schedule:alarm?{at:alarm.scheduledTime,period:alarm.periodInMinutes}:null,trace:structuredClone(globalThis.__archiveTwinTrace)};
     },created);
@@ -174,7 +190,7 @@ try {
     assert(assigned);
     const owned=x=>x.owners.length===1&&x.owners[0].spaceId===x.spaceId&&x.owners[0].section==='temporaryTabs';
     const baseline=await poll(observe,s=>s.items.every(owned)&&s.active.length===1&&s.active[0]===created.controller,'two exact disjoint Today owners');
-    assert(!baseline.enabled);assert.deepEqual(baseline.rows,[]);
+    assert(!baseline.enabled);assert.deepEqual(baseline.rows,[]);assert.deepEqual(baseline.bootstrap,created.bootstrap);
     for(const x of baseline.items){assert.equal(x.stamp,null);assert(!x.live.active&&!x.live.pinned&&x.live.split<0);}
     assert(baseline.guard.pinned);receipt.baseline=baseline;receipt.stage='enable genuine Options; observe natural sweeps';await save();
     await control.click('label.toggle-label[for="autoArchiveEnabled"]');
@@ -188,6 +204,7 @@ try {
        assert(s.enabled&&s.interval===1&&s.schedule?.period===1);
        if(s.schedule.at!==priorDue){assert(s.schedule.at>priorDue);receipt.observedScheduleAdvances.push({due:priorDue,next:s.schedule.at,observed:s.at});priorDue=s.schedule.at;}
        assert.deepEqual(s.active,[created.controller]);assert(s.guard?.id===created.guard&&s.guard.pinned&&s.guard.url===origin+'/pinned-control');
+       assert.deepEqual(s.bootstrap,created.bootstrap);assert(!s.trace.removed.some(r=>r.tabId===created.bootstrap.id));
        assert(!s.trace.removed.some(r=>r.tabId===created.guard));assert(!s.rows.some(r=>r.url===origin+'/pinned-control'));
        for(const x of s.items)if(x.live){assert.equal(x.live.id,x.tabId);assert(!x.live.active&&!x.live.pinned&&x.live.split<0&&x.live.url===origin+'/shared');assert(owned(x));}
        assert(s.rows.length<=2&&s.rows.every(r=>r.url===origin+'/shared'&&r.entryId),'Unexpected archive data in the fresh two-tab fixture');
@@ -229,7 +246,8 @@ try {
     assert.deepEqual(restore.native,[restore.result.tabId]);assert.deepEqual(restore.owners,[created.targets[1].spaceId]);assert(restore.guard);
     assert.deepEqual(restore.remaining,[finished.rows.find(x=>x.spaceId===created.targets[0].spaceId)]);
     assert.deepEqual(restore.roots,[created.root]);assert.deepEqual(restore.dirs,[created.root,created.root]);
-    receipt.outcome.restore=restore;receipt.finalInventory=await inventory(extension);assert.deepEqual(receipt.finalInventory,receipt.inventory);
+    assert.deepEqual((await observe()).bootstrap,created.bootstrap);
+    receipt.outcome.bootstrapNewTabPreserved=true;receipt.outcome.restore=restore;receipt.finalInventory=await inventory(extension);assert.deepEqual(receipt.finalInventory,receipt.inventory);
     receipt.status='passed';await save();
 } catch(error){receipt.status='failed';receipt.error=error.message;receipt.errorStack=error.stack;process.exitCode=1;}
 finally{if(terminalRead)try{receipt.terminal=await terminalRead();}catch(e){receipt.terminalError=String(e?.message??e).slice(0,180);}try{await browser?.close();await rm(scratch,{recursive:true,force:true});}finally{server.close();await save();}}
