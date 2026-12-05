@@ -1,0 +1,100 @@
+name: QA only pin keyboard focus observation
+
+on:
+  push:
+    branches: ['qa/pin-keyboard-focus-observe-20261205']
+    paths:
+      - '.github/workflows/qa-pin-keyboard-focus-observe.yml'
+      - 'qa/pin-keyboard-focus/**'
+permissions:
+  contents: read
+jobs:
+  focus-control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        product:
+          - '0aeb4055ba1a70634444e88136f852177b8f6df9'
+          - '5efd9c81e024add1198060045e086da5963d6c06'
+    env:
+      CI: 'true'
+      ARCIFY_PAIRED_RUN_MODE: move-drag
+      ARCIFY_TEST_HEAD: ${{ matrix.product }}
+    steps:
+      - name: Check out exact product
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.product }}
+          persist-credentials: false
+          path: arcify
+      - name: Check out exact synthetic QA observer
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: harness
+      - name: Check out same existing companion
+        uses: actions/checkout@v4
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          persist-credentials: false
+          path: arcify-spotlight
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            arcify/package-lock.json
+            arcify/scripts/paired-chrome-runtime/package-lock.json
+            arcify-spotlight/package-lock.json
+      - name: Verify exact common baseline and test-only changes
+        run: |
+          set -eu
+          test "$(git -C arcify rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          test "$(git -C arcify-spotlight rev-parse HEAD)" = c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          test "$(git -C harness rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C harness diff --name-only 0aeb4055ba1a70634444e88136f852177b8f6df9 HEAD | sort > /tmp/pin-qa-paths
+          printf '%s\n' .github/workflows/qa-pin-keyboard-focus-observe.yml qa/pin-keyboard-focus/observe.mjs | sort > /tmp/expected-pin-qa-paths
+          diff -u /tmp/expected-pin-qa-paths /tmp/pin-qa-paths
+          diff -qr harness/scripts arcify/scripts | grep -v 'paired-chrome-tab-menu.mjs' > /tmp/pin-harness-diff || true
+          test ! -s /tmp/pin-harness-diff
+      - name: Install locked dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+      - name: Verify existing isolated driver and sandbox defaults
+        run: npm test --prefix arcify/scripts/paired-chrome-runtime
+      - name: Build exact products before applying passive observation
+        run: |
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+          mkdir -p arcify/test-results/paired-chrome-move-drag
+          (git -C arcify rev-parse HEAD; git -C arcify-spotlight rev-parse HEAD; git -C harness rev-parse HEAD; google-chrome --version;
+           cd arcify; find dist -type f -print0 | sort -z | xargs -0 sha256sum) >arcify/test-results/paired-chrome-move-drag/build-receipt.txt
+          cp harness/scripts/paired-chrome-tab-menu.mjs arcify/scripts/
+          node harness/qa/pin-keyboard-focus/observe.mjs --hosted arcify
+          node --check arcify/scripts/paired-chrome-tab-menu.mjs
+          test "$(git -C arcify diff --name-only)" = scripts/paired-chrome-tab-menu.mjs
+          sha256sum arcify/scripts/paired-chrome-tab-menu.mjs >>arcify/test-results/paired-chrome-move-drag/build-receipt.txt
+      - name: Observe strict original pin editor and move-drag case in one fresh profile
+        working-directory: arcify
+        # Preserve the established installed browser sandbox and every strict test.
+        # No refocus, extra input, broad suite, relaxed gate or launcher policy change.
+        run: |
+          set -o pipefail
+          xvfb-run --auto-servernum npm run test:paired-chrome -- ../arcify-spotlight 2>&1 | tee test-results/paired-chrome-move-drag/runner.log
+      - name: Upload exact evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pin-keyboard-focus-${{ matrix.product }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: arcify/test-results/paired-chrome-move-drag/
+          if-no-files-found: warn
+          retention-days: 14
