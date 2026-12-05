@@ -25,7 +25,7 @@ const fixture=createServer((q,s)=>{if(!['/a','/b','/c'].includes(q.url)){s.write
  s.writeHead(200,{'Content-Type':'text/html','Content-Security-Policy':"default-src 'none'",'Cache-Control':'no-store'}).end('<title>Close fixture '+q.url+'</title>')});
 await new Promise((ok,no)=>{fixture.once('error',no);fixture.listen(0,'127.0.0.1',ok)});
 const urls=['/a','/b','/c'].map(s=>'http://127.0.0.1:'+fixture.address().port+s);
-let browser;
+let browser, tracePage;
 const timeout=(p,ms,label)=>{let id;return Promise.race([p,new Promise((_,no)=>{id=setTimeout(()=>no(Error('Timed out at '+label)),ms)})]).finally(()=>clearTimeout(id))};
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 try{
@@ -45,7 +45,7 @@ try{
  await stage('open one normal synthetic fixture window');
  const windowId=await timeout(control.evaluate(async urls=>(await chrome.windows.create({type:'normal',focused:true,url:urls})).id,[...urls,sidebar]),18000,'create fixture window');
  const host=await browser.waitForTarget(t=>t.type()==='page'&&t.url()===sidebar,{timeout:15000});
- const page=await timeout(host.page(),10000,'obtain ordinary Sidebar tab');
+ const page=await timeout(host.page(),10000,'obtain ordinary Sidebar tab'); tracePage=page;
  assert(page);
  const native=async()=>timeout(control.evaluate(async ({windowId,urls,sidebar})=>{
     const list=await chrome.tabs.query({windowId});
@@ -72,15 +72,33 @@ try{
  receipt.fixture={before,order,hosting};await save();
  const observe=async()=>page.evaluate(()=>({focused:Number(document.activeElement?.matches('.tab')?document.activeElement.dataset.tabId:0),focus:document.hasFocus(),visible:document.visibilityState,
   selected:[...document.querySelectorAll('.space.active .today-selected')].map(r=>Number(r.dataset.tabId)),status:document.getElementById('favoritesDropStatus')?.textContent??''}));
+ await page.evaluate(()=>{
+    const trace=[];globalThis.qaSelectionTrace=trace;
+    const add=(type,e={})=>{if(trace.length>=200)return;trace.push({type,key:e.key??null,trusted:e.isTrusted??null,
+      row:Number(document.activeElement?.closest('.tab')?.dataset.tabId??0),focused:document.hasFocus(),visible:document.visibilityState,
+      selected:[...document.querySelectorAll('.space.active .today-selected')].map(r=>Number(r.dataset.tabId))})};
+    for(const type of ['focusin','keydown','keyup','mousedown','click']) document.addEventListener(type,e=>add(type,e),true);
+    window.addEventListener('blur',e=>add('blur',e));window.addEventListener('focus',e=>add('focus',e));
+    chrome.tabs.onActivated.addListener(()=>add('native activation'));
+ });
+ // Native window/tab creation and initial activation must settle before input.
+ let previous=null,since=0,stable=false;
+ for(let i=0;i<35;i++){const sample=await observe();const current=JSON.stringify({sample,rows:await native()});
+   if(!sample.focus||sample.visible!=='visible'||sample.selected.length||previous!==current){previous=current;since=Date.now()}
+   else if(Date.now()-since>=700){stable=true;break} await delay(100)}
+ assert(stable,'initial ordinary focus and empty selection never settled');
  const focusViaTab=async expected=>{
     for(let i=0;i<40;i++){const o=await observe();if(o.focused===expected&&o.focus&&o.visible==='visible')return i;await page.keyboard.press('Tab')}
     throw Error('Tab focus did not reach exact fixture row '+expected);
  };
- await stage('select two exact rows with real keyboard Space and Tab');
- const first=await page.waitForSelector(rowSel(a),{visible:true,timeout:6000});await first.focus();await first.dispose();
- assert.equal((await observe()).focused,a);await page.keyboard.press('Space');
- assert.deepEqual((await observe()).selected,[a]);assert(await focusViaTab(b)>0);
- await page.keyboard.press('Space');assert.deepEqual((await observe()).selected,[a,b]);
+ await stage('select two exact rows with real modifier clicks');
+ await page.keyboard.down('Control');try{
+   await page.click(rowSel(a));const first=await observe();receipt.first=first;await save();
+   assert.deepEqual(first.selected,[a]);
+   await page.click(rowSel(b));
+ }finally{await page.keyboard.up('Control')}
+ const selected=await observe();receipt.selected=selected;await save();
+ assert.deepEqual(selected.selected,[a,b]);assert.equal(selected.focused,b);
  await stage('move focus outside selection with real keyboard Tab');
  const steps=await focusViaTab(c);assert(steps>0);const intent=await observe();
  assert.equal(intent.focused,c);assert.deepEqual(intent.selected,[a,b]);assert(intent.focus&&intent.visible==='visible');
@@ -108,4 +126,4 @@ try{
  receipt.status='passed';await stage('expected real close behavior observed');
  console.log(JSON.stringify(receipt));
 }catch(e){receipt.error=String(e.message).slice(0,500);console.error(receipt.error);process.exitCode=1}
-finally{await save();if(browser)await timeout(browser.close(),15000,'close disposable browser').catch(()=>{});fixture.close()}
+finally{if(tracePage)try{receipt.trace=await timeout(tracePage.evaluate(()=>globalThis.qaSelectionTrace),5000,'trace receipt')}catch{};console.log('ARCIFY_DELETE_RECEIPT '+JSON.stringify(receipt));await save();if(browser)await timeout(browser.close(),15000,'close disposable browser').catch(()=>{});fixture.close()}
