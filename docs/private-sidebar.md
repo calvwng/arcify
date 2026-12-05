@@ -13,3 +13,5 @@ Tests use synthetic private markers and cover context isolation, exact targets, 
 Integration coverage imports the real HTML entry with mixed native windows, exercises rendered controls after native identity changes, and records forbidden Chrome/Web Storage and messaging access even if an error is caught. Normal sidebar fixtures traverse the context boundary both before and after DOM readiness and compare their real rows and stored state.
 
 Refresh on main (November 13): lifecycle cancellation is also checked after asynchronous native validation and immediately before each mutation. Closing/unloading the private panel while validation is pending cannot complete a queued activate, close, or create action. This does not cancel native calls already dispatched.
+
+The close button’s accessible name uses the title already displayed on its own private row (never a URL lookup). A successful automatic list refresh clears an old list-unavailable message; a failed action continues to show its generic notice. Closing the owner remains terminal even if a dispatched native call rejects later.
