@@ -86,9 +86,29 @@ describe('Migration of an existing bookmark tree into the Arcify sidebar', () =>
         const buttons = document.querySelectorAll(selector);
         const b = buttons.length === 1 ? buttons[0] : null;
         const hit = document.elementFromPoint(point.x, point.y);
-        return !!b && b.isConnected && !b.disabled && !!hit && b.contains(hit);
+        if (!b || !b.isConnected || b.disabled || !hit || !b.contains(hit)) return false;
+        const receipt = [];
+        const observe = event => {
+          const receiver = event.target?.closest?.('#spaceSwitcher button[data-space-id]');
+          receipt.push({ trusted: event.isTrusted, spaceId: receiver?.dataset.spaceId ?? null });
+        };
+        document.addEventListener('click', observe, true);
+        window.__migrationClickReceipt = { receipt, observe };
+        return true;
       }, { selector, point })).toBe(true);
-      await page.mouse.click(point.x, point.y);
+      let clicked;
+      try {
+        await page.mouse.click(point.x, point.y);
+      } finally {
+        clicked = await page.evaluate(() => {
+          const capture = window.__migrationClickReceipt;
+          if (!capture) return null;
+          document.removeEventListener('click', capture.observe, true);
+          delete window.__migrationClickReceipt;
+          return capture.receipt;
+        });
+      }
+      expect(clicked).toEqual([{ trusted: true, spaceId }]);
       const section = `.space.active[data-space-id="${spaceId}"] [data-tab-type="pinned"]`;
       await page.waitForFunction((sel, last) => document.querySelector(sel)?.querySelector(`[data-bookmark-id="${last}"]`),
         {}, section, fixture.expected.at(-1).id);
