@@ -66,13 +66,18 @@ for c in folder:
     if c.isupper():key("Shift_L",1)
     stroke({"/":"slash","-":"minus"}.get(c,c.lower()))
     if c.isupper():key("Shift_L",0)
-x.XSync(d,0);time.sleep(.25);focus();stroke("Return");x.XSync(d,0);time.sleep(.9)
-# Enter may navigate into the directory rather than accepting GTK's current folder.
-# Use only the native chooser's standard button mnemonics and reverify the exact modal before each.
-def mnemonic(letter):
-    focus();key("Alt_L",1);stroke(letter);key("Alt_L",0);x.XSync(d,0);time.sleep(.65)
-if chooser()[0]==[(wid,title)]:mnemonic("o")
-if chooser()[0]==[(wid,title)]:mnemonic("s")
+x.XSync(d,0);time.sleep(.8);focus();stroke("Return");x.XSync(d,0);time.sleep(1)
+if chooser()[0]==[(wid,title)]:
+    # Verified from this identical ephemeral GTK chooser's actual screenshot: Open, lower right.
+    # Enter on a directory navigates; click the visible Open button to select the current directory.
+    at=Attributes();assert x.XGetWindowAttributes(d,wid,ctypes.byref(at)) and (at.width,at.height)==(1124,822)
+    x.XTranslateCoordinates.argtypes=[ptr,ul,ul,ci,ci,P(ci),P(ci),P(ul)]
+    xx,yy,child=ci(),ci(),ul()
+    assert x.XTranslateCoordinates(d,wid,root,1075,799,ctypes.byref(xx),ctypes.byref(yy),ctypes.byref(child))
+    xt.XTestFakeMotionEvent.argtypes=[ptr,ci,ci,ci,ul];xt.XTestFakeButtonEvent.argtypes=[ptr,ui,ci,ul]
+    focus();assert xt.XTestFakeMotionEvent(d,0,xx.value,yy.value,0);x.XSync(d,0)
+    assert chooser()[0]==[(wid,title)]
+    assert xt.XTestFakeButtonEvent(d,1,1,0) and xt.XTestFakeButtonEvent(d,1,0,0);x.XSync(d,0);time.sleep(.8)
 if chooser()[0]==[(wid,title)]:
     # Only this verified synthetic chooser; capture its actual state rather than send more guessed input.
     import struct,zlib,base64
