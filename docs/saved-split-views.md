@@ -18,7 +18,9 @@ If a chosen action is accepted but the sidebar cannot finish updating, the
 message distinguishes this from an unconfirmed action. Check the existing tabs
 or reopen the sidebar before trying again; nothing is retried automatically.
 The chooser cannot submit another action while the accepted request's follow-up
-is still in progress.
+callback is still in progress. Attach/Unlink requests enqueue a sidebar refresh;
+the notice covers failures of that callback itself, not every later asynchronous
+repaint. The ordinary saved-pin review may await its immediate follow-up.
 Loading or unavailable evidence is not silently treated as absence. Equal URLs
 may trigger review but never establish identity or grant ownership.
 The row replaces the two Today rows only while the background verifies an exact
