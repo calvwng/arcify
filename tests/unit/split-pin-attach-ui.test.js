@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import {parseHTML} from 'linkedom';
 import {createSplitPinAttachUI} from '../../split-pin-attach-ui.js';
 const settle=()=>new Promise(r=>setImmediate(r));
-function fixture(mutate=async()=>({success:true})) {
+function fixture(mutate=async()=>({success:true}), {refresh=async()=>{}} = {}) {
  const {document,window}=parseHTML('<html><body></body></html>');const create=document.createElement.bind(document);
  document.createElement=tag=>{const e=create(tag);if(tag==='dialog'){e.showModal=()=>{};e.close=()=>{};}return e;};
- const calls=[],context={windowId:10,spaceId:'s',bookmarkFolderId:'root'};
- const ui=createSplitPinAttachUI({document,context:()=>context,refresh(){},showStatus(){},sendRequest:async r=>{calls.push(r);return r.action==='attachCandidates'?{success:true,unlinkToken:'unlink',candidates:[1,2].map(n=>({candidateToken:`token${n}`,entries:[{tabId:n*2,url:'https://same.test',index:n,title:'Same'},{tabId:n*2+1,url:'https://other.test',index:n+1}]}))}:mutate(r);}});
- return {document,window,calls,context,ui,button:text=>[...document.querySelectorAll('button')].find(b=>b.textContent===text)};
+ const calls=[],statuses=[],context={windowId:10,spaceId:'s',bookmarkFolderId:'root'};
+ const ui=createSplitPinAttachUI({document,context:()=>context,refresh,showStatus:message=>statuses.push(message),sendRequest:async r=>{calls.push(r);return r.action==='attachCandidates'?{success:true,unlinkToken:'unlink',candidates:[1,2].map(n=>({candidateToken:`token${n}`,entries:[{tabId:n*2,url:'https://same.test',index:n,title:'Same'},{tabId:n*2+1,url:'https://other.test',index:n+1}]}))}:mutate(r);}});
+ return {document,window,calls,statuses,context,ui,button:text=>[...document.querySelectorAll('button')].find(b=>b.textContent===text)};
 }
 test('no default selection; duplicate labels retain exact IDs; explicit frozen token once',async()=>{
  const f=fixture();await f.ui.open('pin');const radios=[...f.document.querySelectorAll('input')];assert.equal(radios.length,2);assert.ok(radios.every(r=>!r.checked));assert.equal(f.button('Link selected pair for focus').disabled,true);
@@ -59,4 +59,40 @@ test('stale visibility/Space generation cannot show a late ordinary review or su
  const f=fixture();let generation=5;const o=ordinary(f,1,()=>generation===5);
  generation++;await o.open();assert.equal(f.document.querySelector('dialog'),null);
  const live=ordinary(f,1,()=>generation===6);await live.open();generation+=2;f.button('Focus existing').click();await settle();assert.equal(f.calls.length,0);assert.match(f.document.querySelector('[role=status]').textContent,/changed/);
+});
+
+for(const action of ['attach','unlinkFocus','focusExisting','openNew'])test(`confirmed ${action} followed by a failed sidebar update reports outcome outside the closed dialog`,async()=>{
+ const f=fixture(async()=>({success:true}),{refresh:async()=>{throw Error('sidebar refresh failed')}});
+ const matched=action==='focusExisting'||action==='openNew';
+ if(matched){
+  const route={...f.context,bookmarkId:'pin'}, result={openReview:true,candidates:[{candidateToken:'c0',entries:[{tabId:1,index:0,url:'https://same.test'}]}],openNewToken:'new'};
+  await f.ui.open('pin',{route,result,current:()=>true,done:async()=>{throw Error('sidebar follow-up failed')}});
+ }else await f.ui.open('pin');
+ if(action==='attach')f.document.querySelector('input').dispatchEvent(new f.window.Event('change'));
+ const button=f.button({attach:'Link selected pair for focus',unlinkFocus:'Remove link; keep panes',focusExisting:'Focus existing',openNew:'Open new'}[action]);
+ button.click();button.click();await settle();
+ assert.equal(f.document.querySelector('dialog'),null);
+ assert.equal(f.calls.filter(r=>r.action===action).length,1);
+ assert.match(f.statuses.at(-1),/accepted|Pair linked|Link removed/);
+ if(action==='focusExisting')assert.match(f.statuses.at(-1),/Check which tab is focused/);
+ if(action==='openNew')assert.match(f.statuses.at(-1),/before opening another pair/);
+ assert.match(f.statuses.at(-1),/sidebar/i);
+ assert.match(f.statuses.at(-1),/Nothing was retried/);
+});
+
+test('a confirmed attach blocks reopening before its follow-up settles, but a fresh review can open after',async()=>{
+ let finish;const f=fixture(async()=>({success:true}),{refresh:()=>new Promise(resolve=>{finish=resolve})});
+ await f.ui.open('pin');f.document.querySelector('input').dispatchEvent(new f.window.Event('change'));
+ f.button('Link selected pair for focus').click();await settle();assert.equal(f.document.querySelector('dialog'),null);
+ await f.ui.open('pin');assert.equal(f.calls.length,2);assert.equal(f.document.querySelector('dialog'),null);
+ finish();await settle();
+ await f.ui.open('pin');assert.equal(f.calls.length,3);assert.ok(f.document.querySelector('dialog'));f.button('Cancel').click();
+});
+
+test('unconfirmed request stays a dialog error with no success notice or refresh',async()=>{
+ let refreshed=0;const f=fixture(async()=>({success:false,error:'Not confirmed'}),{refresh:async()=>{refreshed++}});
+ await f.ui.open('pin');f.document.querySelector('input').dispatchEvent(new f.window.Event('change'));
+ f.button('Link selected pair for focus').click();await settle();
+ assert.equal(refreshed,0);assert.deepEqual(f.statuses,[]);assert.match(f.document.querySelector('[role=status]').textContent,/Not confirmed/);
+ f.button('Cancel').click();assert.equal(f.document.querySelector('dialog'),null);
 });
