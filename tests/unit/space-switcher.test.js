@@ -144,6 +144,66 @@ test('keyboard reorders one neighbor without changing selection or wrapping and 
 });
 
 
+test('plain Space navigation moves only focus, clamps at ends, and leaves activation and order alone', () => {
+    const f = setup();
+    let active = null;
+    Object.defineProperty(f.document, 'activeElement', { get: () => active });
+    for (const button of f.buttons()) button.focus = () => { active = button; };
+    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+    for (const key of keys) assert(f.buttons()[0].getAttribute('aria-keyshortcuts').split(' ').includes(key));
+    f.buttons()[0].focus();
+    const press = (key, expected) => {
+        assert.equal(f.event(active, 'keydown', { key }).defaultPrevented, true);
+        assert.equal(active.dataset.spaceId, expected);
+    };
+    press('ArrowLeft', 'Personal');
+    press('ArrowRight', 'GenAI');
+    press('ArrowRight', 'Finance');
+    press('ArrowRight', 'Finance');
+    press('Home', 'Personal');
+    press('End', 'Finance');
+    press('ArrowLeft', 'GenAI');
+    assert.deepEqual(f.ids(), ['Personal', 'GenAI', 'Finance']);
+    assert.equal(f.container.querySelector('[aria-current=true]').dataset.spaceId, 'GenAI');
+    assert.deepEqual(f.moves, []);
+    assert.deepEqual(f.activations, []);
+    // Native button activation is still independent of focus navigation.
+    f.event(active, 'click', { button: 0, detail: 0 });
+    assert.deepEqual(f.activations, ['GenAI']);
+});
+
+test('plain navigation stays local, ignores modifiers/composition, and cannot move focus during a drag', () => {
+    const f = setup(), source = f.buttons()[0], next = f.buttons()[1];
+    let focused = source;
+    next.focus = () => { focused = next; };
+    for (const extra of [{ altKey: true }, { shiftKey: true }, { ctrlKey: true }, { metaKey: true }, { isComposing: true }]) {
+        assert.equal(f.event(source, 'keydown', { key: 'ArrowRight', ...extra }).defaultPrevented, false);
+        assert.equal(focused.dataset.spaceId, source.dataset.spaceId);
+    }
+    assert.equal(f.event(f.document.getElementById('outside'), 'keydown', { key: 'ArrowRight' }).defaultPrevented, false);
+    assert.equal(f.event(source, 'keydown', { key: 'Enter' }).defaultPrevented, false);
+    f.event(source, 'dragstart');
+    assert.equal(f.event(source, 'keydown', { key: 'ArrowRight' }).defaultPrevented, true);
+    assert.equal(focused.dataset.spaceId, source.dataset.spaceId);
+    f.event(f.document, 'keydown', { key: 'Escape' });
+    assert.equal(f.event(source, 'keydown', { key: 'ArrowRight' }).defaultPrevented, true);
+    assert.equal(focused.dataset.spaceId, next.dataset.spaceId);
+    assert.deepEqual(f.moves, []);
+    assert.deepEqual(f.activations, []);
+});
+
+test('plain keyboard navigation follows rendered chips and skips unavailable ones', () => {
+    const f = setup(), [first, middle, last] = f.buttons();
+    let focused = first;
+    middle.disabled = true;
+    last.focus = () => { focused = last; };
+    f.event(first, 'keydown', { key: 'ArrowRight' });
+    assert.equal(focused.dataset.spaceId, last.dataset.spaceId);
+    assert.deepEqual(f.moves, []);
+    assert.deepEqual(f.activations, []);
+});
+
+
 test('projected authoritative order retains current objects and local-only slots without replaying metadata', () => {
     const current = [{ id: 'a', name: 'Editing' }, { id: 'local' }, { id: 'b' }, { id: 'c' }];
     const saved = [{ id: 'c' }, { id: 'remote' }, { id: 'a', name: 'Old' }, { id: 'b' }];
