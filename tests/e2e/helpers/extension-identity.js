@@ -37,15 +37,24 @@ async function bounded(operation, ms, message) {
     finally { clearTimeout(timer); }
 }
 
+// This is cached local driver state, not a browser command or liveness proof.
+// Missing, unsupported or throwing interfaces report unknown.
+function contextSnapshot(worker) {
+    try {
+        const result = worker?.mainRealm?.()?.hasContext?.();
+        return typeof result === 'boolean' ? result : null;
+    } catch { return null; }
+}
+
 // Board a single, already launched disposable browser. Predicate is synchronous:
 // neither open a management page nor attach to an unrelated extension to guess.
 export async function connectArcifyWorker(browser, expected, {
     timeout = 15_000,
     reportFailure = receipt => console.warn('[arcify-worker-startup]', JSON.stringify(receipt))
 } = {}) {
-    // Keep only the step and number of completed observations; never log targets,
-    // manifests, window contents or extension identifiers in the diagnostic.
-    let phase = 'wait-target', completedBindingSamples = 0;
+    // Keep only the step, sample count and local context-presence snapshots.
+    // Never log targets, manifests, window contents or extension identifiers.
+    let phase = 'wait-target', completedBindingSamples = 0, selectedWorker, contextAtReadStart;
     const matches = t => t.type() === 'service_worker' && t.url() === expected.url;
     try {
         await bounded((async () => {
@@ -61,6 +70,8 @@ export async function connectArcifyWorker(browser, expected, {
             const worker = await target.worker();
             assert(worker, 'Packaged Arcify worker is unavailable.');
             phase = 'read-bindings';
+            selectedWorker = worker;
+            contextAtReadStart = contextSnapshot(worker);
             const proof = await waitForExtensionWorkerIdentity(worker, expected.id, () => { completedBindingSamples++; },
                 { timeout, evaluationTimeout: timeout });
             phase = 'verify-manifest';
@@ -70,7 +81,12 @@ export async function connectArcifyWorker(browser, expected, {
         })(), timeout, 'Timed out confirming the exact packaged Arcify extension worker.');
         return { browser, extensionId: expected.id };
     } catch (error) {
-        try { reportFailure({ phase, completedBindingSamples }); } catch { /* Diagnostics must not mask the failure or skip cleanup. */ }
+        const receipt = { phase, completedBindingSamples };
+        if (phase === 'read-bindings') {
+            receipt.contextAtReadStart = contextAtReadStart;
+            receipt.contextAtFailure = contextSnapshot(selectedWorker);
+        }
+        try { reportFailure(receipt); } catch { /* Diagnostics must not mask the failure or skip cleanup. */ }
         try { await bounded(browser.close(), 5_000, 'Timed out closing the failed disposable browser.'); }
         catch (cleanup) { throw new AggregateError([error, cleanup], 'Arcify startup and browser cleanup both failed.', { cause: error }); }
         throw error;

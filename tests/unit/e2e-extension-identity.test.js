@@ -19,7 +19,7 @@ test('unpacked path matches the actual Linux hosted Chrome Arcify registry; Wind
     assert.throws(() => expectedArcifyPackage(path, { ...manifest, name: 'Arcify Spotlight' }), /Arcify MV3/);
 });
 
-function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTargets = false, waitError, closeError, stall } = {}) {
+function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTargets = false, waitError, closeError, stall, localContext } = {}) {
     const failures = [];
     const count = { waits: 0, observed: 0, closes: 0, timeout: null, snapshots: 0 };
     const worker = { evaluate: async () => {
@@ -29,6 +29,7 @@ function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTarg
         if (r instanceof Error) throw r;
         return r;
     } };
+    if (localContext) worker.mainRealm = () => ({ hasContext: localContext });
     const own = { type: () => 'service_worker', url: () => expected.url,
         worker: async () => stall === 'attach' ? await new Promise(() => {}) : worker };
     const foreign = { type: () => 'service_worker', url: () => 'chrome-extension://' + 'a'.repeat(32) + '/background.js',
@@ -93,7 +94,8 @@ for (const [name, options, phase, completedBindingSamples] of [
 ]) test('a bounded startup failure records a distinct phase or sample count for ' + name, async () => {
     const f = fixture(options);
     await assert.rejects(f.connect(10), /Timed out confirming/);
-    assert.deepEqual(f.failures, [{ phase, completedBindingSamples }]);
+    assert.deepEqual(f.failures, [{ phase, completedBindingSamples,
+        ...(phase === 'read-bindings' ? { contextAtReadStart: null, contextAtFailure: null } : {}) }]);
     assert.equal(f.count.waits, 1); assert.equal(f.count.closes, 1);
 });
 
@@ -106,4 +108,26 @@ test('the last check rejects a replaced target and telemetry cannot mask cleanup
     await assert.rejects(g.connect(1_000, () => { throw Error('reporter failed'); }),
         error => error.cause === primary && error.errors[1] === cleanup);
     assert.equal(g.count.closes, 1);
+});
+
+for (const [start, end] of [[false, false], [false, true], [true, true], [true, false], [false, null]]) {
+    test(`zero-sample read reports its two local driver snapshots: ${start}/${end}`, async () => {
+        let reads = 0;
+        const f = fixture({ stall: 'evaluation', localContext: () => {
+            if (++reads === 1) return start;
+            if (end === null) throw Error('disconnected driver');
+            return end;
+        } });
+        await assert.rejects(f.connect(10), /Timed out confirming/);
+        assert.deepEqual(f.failures, [{ phase: 'read-bindings', completedBindingSamples: 0,
+            contextAtReadStart: start, contextAtFailure: end }]);
+        assert.equal(reads, 2); assert.equal(f.count.observed, 1); assert.equal(f.count.closes, 1);
+    });
+}
+
+test('a diagnostic getter is never used as an identity substitute or required for success', async () => {
+    let reads = 0;
+    const f = fixture({ localContext: () => { reads++; throw Error('snapshot unavailable'); } });
+    assert.deepEqual(await f.connect(), { browser: f.browser, extensionId: expected.id });
+    assert.deepEqual(f.failures, []); assert.equal(reads, 1); assert.equal(f.count.observed, 1);
 });
