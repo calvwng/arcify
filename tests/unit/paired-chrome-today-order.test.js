@@ -5,7 +5,8 @@ import { EventEmitter } from 'node:events';
 import { readSourceText } from '../source-text.js';
 import { clickTodayOrderSpace, TODAY_ORDER_CASES, visibleTodayOrder, serveTodayOrderFixture, assertTodayOrderState, assertTodayCreated,
     assertTodayOrderUnchanged, assertTodayManualOrder, installTodayOrderTrace, assertTodayOrderInput,
-    readTodayOrderProjectionInputs, observeTodayOrderCreation, observeTodayOrderGroupConsole } from '../../scripts/paired-chrome-today-order.mjs';
+    readTodayOrderProjectionInputs, observeTodayOrderCreation, observeTodayOrderGroupConsole,
+    installTodayOrderCreationEvents, finishTodayOrderCreationEvents, observeTodayOrderNativeCreation } from '../../scripts/paired-chrome-today-order.mjs';
 
 function project(state, spaceId = 'work') {
     state.snapshot = { windowId: 7, activeSpaceId: spaceId,
@@ -414,4 +415,80 @@ test('Today-order setup uses guarded Space selection without weakening post-sele
     const source = readSourceText('scripts/paired-chrome-today-order.mjs');
     assert.match(source, /await input\('Select exact disposable Today-order Space', \(\) => clickTodayOrderSpace\(native\.page, folder\.spaceId/);
     assert.match(source, /value\.snapshot\.activeSpaceId === folder\.spaceId && value\.rendered\.spaceId === folder\.spaceId/);
+});
+
+const creationEventUrl = 'http://127.0.0.1:12345/today-order/' + 'a'.repeat(32) + '/source';
+function nativeEventHarness({ fail = null } = {}) {
+    const names = ['onCreated','onUpdated','onRemoved','onReplaced','onDetached','onAttached'];
+    const events = Object.fromEntries(names.map(name => {
+        const listeners = new Set();
+        return [name,{ listeners, addListener(fn) { listeners.add(fn); if (name === fail) throw Error('registration failed'); },
+            removeListener(fn) { listeners.delete(fn); }, emit(...args) { for (const fn of [...listeners]) fn(...args); } }];
+    }));
+    let timer, cleared = false;
+    const context = { chrome: { tabs: events }, setTimeout(fn,ms) { assert.equal(ms,30000); timer = fn; return 1; },
+        clearTimeout() { cleared = true; } };
+    const install = scope => runInNewContext(`(${installTodayOrderCreationEvents.toString()})(scope)`, Object.assign(context,{scope}));
+    const finish = id => runInNewContext(`(${finishTodayOrderCreationEvents.toString()})(observerId)`, Object.assign(context,{observerId:id}));
+    const scope = { observerId:'exact-observer',deadline:Date.now()+10000,windowId:7,expectedUrl:creationEventUrl,baselineIds:[11,12] };
+    const page = { async evaluate(fn,arg) { return fn === installTodayOrderCreationEvents ? install(arg) : finish(arg); } };
+    return { events, context, scope, install, finish, page, expire:()=>timer?.(), cleared:()=>cleared,
+        listenerCount:()=>Object.values(events).reduce((n,e)=>n+e.listeners.size,0) };
+}
+const nativeEventTab = (id,windowId=7,extra={})=>({id,windowId,url:'about:blank',pendingUrl:creationEventUrl,status:'loading',pinned:false,incognito:false,splitViewId:-1,...extra});
+test('passive native creation observer retains exact target-window new-ID event lifecycle and no raw URL/title content',()=>{
+    const h=nativeEventHarness();assert.equal(h.install(h.scope).status,'listening');assert.equal(h.listenerCount(),6);
+    h.events.onCreated.emit(nativeEventTab(90,8)); // unrelated window
+    h.events.onUpdated.emit(11,{status:'complete'},nativeEventTab(11,7,{url:'https://private.invalid/'})); // baseline churn
+    h.events.onCreated.emit(nativeEventTab(100,7,{title:'PRIVATE TITLE'}));
+    h.events.onUpdated.emit(100,{groupId:9},nativeEventTab(100)); // unrelated grouping event
+    h.events.onUpdated.emit(100,{url:creationEventUrl,status:'complete'},nativeEventTab(100,7,{url:creationEventUrl,pendingUrl:undefined,status:'complete'}));
+    h.events.onUpdated.emit(100,{url:'https://private.invalid/secret'},nativeEventTab(100,7,{url:'https://private.invalid/secret',pendingUrl:undefined,status:'complete'}));
+    h.events.onDetached.emit(100,{oldWindowId:7});h.events.onAttached.emit(100,{newWindowId:8});
+    h.events.onReplaced.emit(101,100);h.events.onRemoved.emit(101,{windowId:8,isWindowClosing:false});
+    const wrong=h.finish('other-observer');assert.equal(wrong.status,'unavailable');assert.equal(h.listenerCount(),6);
+    const r=h.finish(h.scope.observerId);assert.equal(r.status,'finished');assert.equal(r.listenerClosed,true);assert(h.cleared());
+    assert.equal(h.listenerCount(),0);assert.equal(r.productReceiptNotObserved,true);assert.equal(r.absenceIsNotProof,true);
+    assert.deepEqual(JSON.parse(JSON.stringify(r.events.map(e=>[e.sequence,e.event,e.id??e.added]))),
+        [[1,'created',100],[2,'updated',100],[3,'updated',100],[4,'detached',100],[5,'attached',100],[6,'replaced',101],[7,'removed',101]]);
+    assert.equal(r.events[0].committed,'blank-or-newtab');assert.equal(r.events[0].pending,'expected');
+    assert.equal(r.events[1].committed,'expected');assert.equal(r.events[1].pending,'absent');assert.equal(r.events[1].status,'complete');
+    assert.equal(r.events[2].committed,'other');assert(!JSON.stringify(r).includes('PRIVATE TITLE'));assert(!JSON.stringify(r).includes('private.invalid'));
+    h.events.onCreated.emit(nativeEventTab(102));assert.equal(r.events.length,7);
+});
+test('scope rejects wrong fixture, expired deadline, duplicate baseline and partial registration; no listener leak',()=>{
+    for(const patch of [{expectedUrl:'https://private.invalid/'},{deadline:0},{baselineIds:[11,11]},{windowId:-1}]){
+        const h=nativeEventHarness();assert.equal(h.install({...h.scope,...patch}).status,'unavailable');assert.equal(h.listenerCount(),0);
+    }
+    const h=nativeEventHarness({fail:'onRemoved'});assert.equal(h.install(h.scope).status,'unavailable');assert.equal(h.listenerCount(),0);
+});
+test('bounded native trace reports overflow and self-cleanup; omitted events cannot imply no mutation',()=>{
+    const h=nativeEventHarness();h.install(h.scope);
+    h.events.onCreated.emit(nativeEventTab(100));
+    for(let i=0;i<70;i++)h.events.onUpdated.emit(100,{status:'loading'},nativeEventTab(100));
+    for(let i=101;i<120;i++)h.events.onCreated.emit(nativeEventTab(i));
+    h.expire();assert.equal(h.listenerCount(),0);
+    const r=h.finish(h.scope.observerId);assert.equal(r.status,'diagnostic-expired');assert.equal(r.events.length,64);assert(r.overflow);assert(r.dropped>0);assert(r.listenerClosed);assert(r.absenceIsNotProof);
+});
+test('native creation observer wrapper uses only existing page evaluation and explicitly confirms setup',async()=>{
+    const h=nativeEventHarness(),calls=[];
+    const page={evaluate:async(fn,arg)=>{calls.push(fn);return h.page.evaluate(fn,arg);}};
+    const observer=await observeTodayOrderNativeCreation(page,h.scope);
+    h.events.onCreated.emit(nativeEventTab(100));
+    const r=await observer.finish();assert.equal(r.setupConfirmed,true);assert.equal(r.setupStatus,'confirmed');assert.equal(r.events.length,1);assert.equal(h.listenerCount(),0);
+    assert.deepEqual(calls,[installTodayOrderCreationEvents,finishTodayOrderCreationEvents]);
+});
+for(const mode of ['success','failure','setup-error','finish-error'])test(`native event diagnostic ${mode} cannot change original creation oracle, action or read counts`,async()=>{
+    const f=creationDiagnosticFixture({failure:mode!=='success'});let starts=0,finishes=0;
+    f.args.observeNativeEvents=async()=>{starts++;if(mode==='setup-error')throw Error('unavailable');return {finish:async()=>{finishes++;if(mode==='finish-error')throw Error('unavailable');return {source:'synthetic-native-events',status:'finished'};}};};
+    if(mode==='success')await observeTodayOrderCreation(f.args);else await assert.rejects(observeTodayOrderCreation(f.args),e=>e===f.original);
+    assert.equal(starts,1);assert.equal(finishes,mode==='setup-error'?0:1);
+    assert.equal(f.counts.actions,1);assert.equal(f.counts.reads,mode==='success'?1:2);
+    assert.equal(f.records.at(-1).attempt.nativeCreationEvents.status,mode.endsWith('error')?'unavailable':'finished');
+});
+test('native event diagnostic wiring is restricted to first grouped standalone creation; no native queries, worker calls or write commands',()=>{
+    const source=readSourceText(new URL('../../scripts/paired-chrome-today-order.mjs',import.meta.url));
+    assert.match(source,/observeNativeEvents: groupSync && phase === 'browser-api-standalone-top'/);
+    assert.match(source,/observeTodayOrderNativeCreation\(peerPage, \{ windowId, expectedUrl, baselineIds: before\.tabs\.filter/);
+    assert.doesNotMatch(installTodayOrderCreationEvents.toString(),/chrome\.tabs\.(?:query|create|update|remove|group|move)\(|sendMessage|chrome\.storage|createCDPSession/);
 });
