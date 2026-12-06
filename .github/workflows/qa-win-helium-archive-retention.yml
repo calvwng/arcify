@@ -1,0 +1,104 @@
+name: Windows Helium unreopenable tab and ordinary archive
+on:
+  pull_request:
+    branches: [fix/archive-reopenable-automatic-only]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+env:
+  PUPPETEER_SKIP_DOWNLOAD: 'true'
+  ARCIFY_PRODUCT_HEAD: c64eeef471db72b005702a7a5cca0d4faebb99ef
+  ARCIFY_TEST_HEAD: ${{ github.event.pull_request.head.sha }}
+jobs:
+  product:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/win-helium-archive-reopenable-dec06'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    outputs:
+      tar_digest: ${{ steps.package.outputs.tar_digest }}
+      worker_digest: ${{ steps.package.outputs.worker_digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: c64eeef471db72b005702a7a5cca0d4faebb99ef
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - id: package
+        name: Build unmodified product and seal complete runtime
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ARCIFY_PRODUCT_HEAD"
+          test "$(git rev-parse HEAD^{tree})" = b2e6c17edd772f1a1ba55963980a87fd1f34bc5d
+          npm ci
+          npm run build
+          echo "bc16715aab23d9fadcfc11b959e0a6a9c2ec6521b370b6312bfe302f1d8eefff  dist/background.js" | sha256sum -c -
+          echo "worker_digest=$(sha256sum dist/background.js | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          tar -czf "$RUNNER_TEMP/arcify-product.tgz" -C dist .
+          echo "tar_digest=$(sha256sum "$RUNNER_TEMP/arcify-product.tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sealed-product
+          path: ${{ runner.temp }}/arcify-product.tgz
+          retention-days: 3
+          if-no-files-found: error
+  helium:
+    needs: product
+    env:
+      ARCIFY_VERIFIED_WORKER_DIGEST: ${{ needs.product.outputs.worker_digest }}
+    runs-on: windows-2025
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Verify QA-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          git merge-base --is-ancestor "$ARCIFY_PRODUCT_HEAD" HEAD
+          printf '%s\n' '.github/workflows/qa-win-helium-archive-retention.yml' 'scripts/hosted-win-helium-archive-retention.mjs' | diff - <(git diff --name-only "$ARCIFY_PRODUCT_HEAD" HEAD)
+          node --check 'scripts/hosted-win-helium-archive-retention.mjs'
+          npm ci
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: sealed-product
+          path: ${{ runner.temp }}/sealed
+      - name: Verify immutable browser and product archives
+        shell: pwsh
+        env:
+          EXPECTED_PRODUCT_ARCHIVE: ${{ needs.product.outputs.tar_digest }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tar = Join-Path $env:RUNNER_TEMP 'sealed/arcify-product.tgz'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $tar).Hash.ToLowerInvariant() -ne $env:EXPECTED_PRODUCT_ARCHIVE) { throw 'Unexpected product archive digest' }
+          if (Test-Path dist) { throw 'Unexpected preexisting build' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          tar -xzf $tar -C dist
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot unpack verified product' }
+          $zip = Join-Path $env:RUNNER_TEMP 'helium_0.22.7.1_x64-windows.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'verified-helium'
+          Invoke-WebRequest 'https://github.com/imputnet/helium-windows/releases/download/0.22.7.1/helium_0.22.7.1_x64-windows.zip' -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() -ne '3e78fd83315fd12c8e65ff6860eaf0af6e6e470ad045de15e79037f19145b449') { throw 'Unexpected official Helium ZIP digest' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $bins = @(Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object { $_.Name -in @('chrome.exe', 'helium.exe') })
+          if ($bins.Count -ne 1) { throw 'Cannot identify exactly one Helium executable' }
+          if ($bins[0].VersionInfo.FileVersion -notmatch '^0\.22\.7\.1(\D|$)') { throw 'Unexpected Helium executable version' }
+          "HELIUM_BIN=$($bins[0].FullName)" >> $env:GITHUB_ENV
+          Write-Host "Official Helium $($bins[0].VersionInfo.FileVersion); sealed product $env:EXPECTED_PRODUCT_ARCHIVE; worker $env:ARCIFY_VERIFIED_WORKER_DIGEST"
+      - name: Exercise two same-URL Spaces through natural cleanup and exact reopen on fresh Windows Helium
+        run: node scripts/hosted-win-helium-archive-retention.mjs
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-helium-cross-space-archive-receipt
+          path: test-results/archive-retention-qa/receipt.json
+          retention-days: 7
+          if-no-files-found: warn
