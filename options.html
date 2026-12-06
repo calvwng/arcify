@@ -38,6 +38,42 @@
             <a href="installation-onboarding.html?replay=1" target="_blank" rel="noopener" class="options-label">Replay the interactive guide</a>
         </section>
 
+        <section class="options-section" aria-labelledby="shortcutReferenceHeading">
+            <h2 id="shortcutReferenceHeading" class="options-section-title">Keyboard shortcuts</h2>
+            <details id="shortcutReference">
+                <summary>View keyboard reference</summary>
+                <h3>Browser-assigned Arcify shortcuts</h3>
+                <p class="options-description">These are the assignments reported by this browser, not suggested defaults. Edit them in your browser's extension keyboard shortcut settings (for Chromium, usually <code>chrome://extensions/shortcuts</code>). Browser or operating-system shortcuts may take priority.</p>
+                <button type="button" id="shortcutReferenceRefresh" class="appearance-reset">Refresh assignments</button>
+                <p id="shortcutReferenceStatus" class="options-description" role="status" aria-live="polite">Open the reference to read current assignments.</p>
+                <dl id="shortcutAssignments">
+                    <dt>Open or toggle the sidebar (browser action)</dt>
+                    <dd><span data-arcify-command="_execute_action">Not read</span></dd>
+                    <dt>Quick pin or unpin tab (requires the sidebar open in this window)</dt>
+                    <dd><span data-arcify-command="quickPinToggle">Not read</span></dd>
+                    <dt>Next tab in Space</dt>
+                    <dd><span data-arcify-command="NextTabInSpace">Not read</span></dd>
+                    <dt>Previous tab in Space</dt>
+                    <dd><span data-arcify-command="PrevTabInSpace">Not read</span></dd>
+                    <dt>Copy current tab URL</dt>
+                    <dd><span data-arcify-command="copyCurrentUrl">Not read</span></dd>
+                </dl>
+                <h3>Inside the Arcify sidebar</h3>
+                <p class="options-description">These keys require sidebar focus and are not browser-global shortcuts.</p>
+                <dl>
+                    <dt>Focus a Space chip with Tab; Enter or Space</dt><dd>Switch to that Space.</dd>
+                    <dt>Alt+Shift+Left/Right on a Space chip</dt><dd>Reorder by one position.</dd>
+                    <dt>Shift+F10 on a tab row, saved folder header, or Space chip</dt><dd>Open its context menu.</dd>
+                    <dt>Space or Shift+Space on a focused bookmark or Today row</dt><dd>Toggle selection or add a visible range.</dd>
+                    <dt>Ctrl/Cmd-click, Shift-click, Ctrl/Cmd+Shift-click</dt><dd>Toggle, select a range, or add a range of visible rows in one section.</dd>
+                    <dt>Enter on a focused bookmark or Today row</dt><dd>Open or activate that row.</dd>
+                    <dt>Delete on a selected, focused tab row</dt><dd>Close selected live tabs and keep saved pins. Off-selection Delete refuses; Escape clears the selection.</dd>
+                    <dt>Ctrl/Cmd+W</dt><dd>Browser-owned close behavior; does not close an Arcify selection.</dd>
+                </dl>
+                <p class="options-description">Spotlight has its own shortcut and command reference in Spotlight settings. This list does not report the companion extension's assignments.</p>
+            </details>
+        </section>
+
         <section class="options-section" aria-labelledby="startupHeading">
             <h2 id="startupHeading" class="options-section-title">Browser startup</h2>
             <div class="options-setting-item options-setting-toggle">
@@ -329,5 +365,6 @@
         <span class="toast-message">Settings saved</span>
     </div>
     <script type="module" src="options.js"></script>
+    <script type="module" src="arcify-shortcut-reference.js"></script>
 </body>
 </html>
