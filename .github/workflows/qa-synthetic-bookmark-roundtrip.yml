@@ -1,0 +1,49 @@
+name: Scratch bookmark import and native re-export through Chrome
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/qa-synthetic-bookmark-roundtrip.yml', 'scripts/qa-synthetic-bookmark-roundtrip.mjs']
+permissions:
+  contents: read
+jobs:
+  bookmark-import:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.ref == 'qa/migration-native-export-20261206'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build reviewed code in a disposable runner
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci
+          npm ci --prefix scripts/paired-chrome-runtime
+          npm run build
+      - name: Prepare unprivileged X11 file-picker input
+        run: |
+          set -eu
+          if ! command -v xdotool >/dev/null || ! command -v xprop >/dev/null || ! command -v xwininfo >/dev/null || ! command -v xclip >/dev/null; then
+            D="$RUNNER_TEMP/migration-ui-tools"; mkdir -p "$D"; cd "$D"
+            apt-get download xclip xdotool libxdo3 x11-utils libxcb-shape0 libxcb-render0 libxcb-util1 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 libxcb-xkb1 libxcb-xinerama0
+            for pkg in ./*.deb; do dpkg-deb -x "$pkg" prefix; done
+            echo "$D/prefix/usr/bin" >> "$GITHUB_PATH"
+            echo "LD_LIBRARY_PATH=$D/prefix/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
+          fi
+      - name: Check file picker tools
+        run: |
+          for exe in xdotool xprop xwininfo xclip; do command -v "$exe"; if ldd "$(command -v "$exe")" | grep 'not found'; then exit 1; fi; done
+      - name: Import synthetic HTML and compare actual native re-export
+        run: xvfb-run -a --server-args="-screen 0 1440x1000x24" node scripts/qa-synthetic-bookmark-roundtrip.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scratch-bookmark-roundtrip
+          path: test-results/migration-html/
+          retention-days: 7
+          if-no-files-found: error
