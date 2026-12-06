@@ -1,6 +1,7 @@
 /** Real paired Move-to-Space evidence. Importing this module never launches Chrome. */
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { readDurableLayout } from '../durable-today-layout.js';
 import { clickBookmarkFixtureRow, finishBookmarkFixture } from './paired-chrome-bookmark-selection.mjs';
 import { readTodaySelection, assertTodaySelection, watchTodayInvalidation } from './paired-chrome-today-selection.mjs';
 import { assertReloadWindowSelection } from './paired-chrome-ordinary-favorites.mjs';
@@ -26,7 +27,7 @@ export function assertTodayMoveUnchanged(before, after) {
     assert.deepEqual(comparable(after), comparable(before), 'Cancelled/rejected Move must preserve native pages and every captured durable/session identity.');
 }
 
-export function assertTodayMoved(before, after, { tabIds, sourceId, destinationId, windowId, inverted, groupSync }) {
+function assertTodayMoveIdentityAndOwnership(before, after, { tabIds, sourceId, destinationId, windowId, inverted }) {
     assert.notEqual(sourceId, destinationId);
     assert(tabIds.length && new Set(tabIds).size === tabIds.length, 'Move requires distinct exact native IDs.');
     assert.equal(before.activeSpaceId, sourceId);
@@ -59,6 +60,11 @@ export function assertTodayMoved(before, after, { tabIds, sourceId, destinationI
         assert(!after.snapshot.spaces.find(space => space.id === sourceId).temporaryTabIds.includes(id));
         assert(after.snapshot.spaces.find(space => space.id === destinationId).temporaryTabIds.includes(id));
     }
+}
+
+export function assertTodayMoved(before, after, request) {
+    assertTodayMoveIdentityAndOwnership(before, after, request);
+    const { tabIds, sourceId, destinationId, windowId, inverted, groupSync } = request;
     if (!groupSync) {
         assert.deepEqual(after.tabs, before.tabs, 'Disabled group sync cannot reorder, regroup or otherwise mutate native tabs.');
         assert.deepEqual(after.groups, before.groups); assert.deepEqual(after.projection, before.projection);
@@ -72,6 +78,97 @@ export function assertTodayMoved(before, after, { tabIds, sourceId, destinationI
         if (active?.groupId === groupId) assert.equal(after.groups.find(group => group.id === groupId)?.collapsed, false, 'A moved active tab must not be hidden by collapsing its destination group.');
     }
     return { tabIds, sourceId, destinationId, windowId, inverted, groupSync, activeTabId: after.tabs.find(tab => tab.windowId === windowId && tab.active)?.id };
+}
+
+// This diagnostic runs only after the original acceptance poll fails. Its two
+// observations are not atomic and do not expose the worker's ownership or
+// layoutPending maps. A stored edge is not evidence it blocked projection.
+const projectionLabel = 'exact identity/order move and settled native projection';
+function isIsolatedMoveFixture(before, after, request, base) {
+    if (typeof base !== 'string' || !/^http:\/\/127\.0\.0\.1:\d{1,5}\/today-move\/[a-f0-9]{32}$/.test(base)
+        || ![1, 2].includes(request.tabIds.length)) return false;
+    const { windowId, tabIds } = request;
+    const here = after.windows.filter(w => w.id === windowId);
+    if (here.length !== 1 || here[0].type !== 'normal' || here[0].incognito !== false
+        || after.snapshot?.windowId !== windowId) return false;
+    const expected = tabIds.length === 1 ? 'active' : 'twin';
+    return tabIds.every(id => Number.isSafeInteger(id) && id > 0 && [before, after].every(state => {
+        const tabs = state.tabs.filter(t => t.id === id);
+        return tabs.length === 1 && tabs[0].windowId === windowId && tabs[0].incognito === false
+            && tabs[0].url === `${base}/${expected}` && (!tabs[0].pendingUrl || tabs[0].pendingUrl === tabs[0].url);
+    }));
+}
+
+// Output is fixed-schema counts only. Binding/URL agreement across two reads
+// is a description of stored history, never proof of a live incarnation.
+async function summarizeStoredMoveLayout(input, state, { tabIds, windowId, sourceId, destinationId }) {
+    if (input?.source !== 'persisted-inputs-only' || input.schemaVersion !== 1 || input.atomic !== false
+        || input.complete !== true || input.truncated !== 0 || input.unknownFields !== 0) return { status: 'incomplete-input' };
+    const entry = input.data?.local?.spaceDurableTodayLayout;
+    if (entry?.present === false) return { status: 'absent' };
+    if (entry?.present !== true) return { status: 'incomplete-input' };
+    const layout = await readDurableLayout(entry.value);
+    if (!layout) return { status: 'invalid-layout' };
+    const retired = new Set((layout.retirements || []).map(r => r.cohortId));
+    const target = layout.cohorts.filter(c => c.binding?.windowId === windowId);
+    const matchedSlots = { source: 0, destination: 0, other: 0, unplaced: 0 };
+    const targetHistory = { ordinary: 0, contextSubset: 0, explicitChoice: 0, retired: 0 };
+    const edgesFromTarget = { toUnretired: 0, toRetired: 0 };
+    const urls = new Map(state.tabs.filter(t => tabIds.includes(t.id)).map(t => [t.id, t.url]));
+    const source = exactSpace(state, sourceId), destination = exactSpace(state, destinationId);
+    for (const c of target) {
+        if (retired.has(c.id)) { targetHistory.retired++; continue; }
+        targetHistory[c.explicitOnly ? 'explicitChoice' : c.contextSubset ? 'contextSubset' : 'ordinary']++;
+        for (const next of c.blockedBy || []) edgesFromTarget[retired.has(next) ? 'toRetired' : 'toUnretired']++;
+        for (const [i, id] of c.binding.tabIds.entries()) {
+            if (!urls.has(id) || urls.get(id) !== c.signature[i].url) continue;
+            const placement = c.placements.find(p => p.index === c.signature[i].index);
+            if (!placement) matchedSlots.unplaced++;
+            else if (placement.spaceId === source.id && placement.bookmarkFolderId === source.bookmarkFolderId) matchedSlots.source++;
+            else if (placement.spaceId === destination.id && placement.bookmarkFolderId === destination.bookmarkFolderId) matchedSlots.destination++;
+            else matchedSlots.other++;
+        }
+    }
+    return { status: 'validated', version: layout.version, targetHistory, edgesFromTarget, matchedSlots };
+}
+
+export async function waitForConfirmedTodayMove({ read, poll, before, request, base, readInputs, retain, deadlineMs = 1500 }) {
+    let last;
+    try {
+        return await poll(read, state => { last = state; try { assertTodayMoved(before, state, request); return true; } catch { return false; } }, projectionLabel);
+    } catch (error) {
+        let timer;
+        try {
+            if (request.groupSync === true && error?.message?.startsWith(`Timed out waiting for ${projectionLabel}; last observation: `)
+                && last && isIsolatedMoveFixture(before, last, request, base)) {
+                // A changed page, wrong owner, stale paired snapshot, etc. is a
+                // different failure, not the native-projection-only case.
+                assertTodayMoveIdentityAndOwnership(before, last, request);
+                const { tabIds, windowId, destinationId } = request;
+                const groupId = last.projection[`${destinationId}:${windowId}`];
+                const mapped = Number.isInteger(groupId) && groupId >= 0;
+                const moved = last.tabs.filter(t => tabIds.includes(t.id)), destination = exactSpace(last, destinationId);
+                const expected = [...destination.spaceBookmarks, ...destination.temporaryTabs].filter(id => last.tabs.some(t => t.id === id && t.windowId === windowId));
+                const actual = mapped ? last.tabs.filter(t => t.groupId === groupId).sort((a, b) => a.index - b.index).map(t => t.id) : [];
+                const active = last.tabs.find(t => t.active && t.windowId === windowId);
+                const group = mapped && last.groups.find(g => g.id === groupId && g.windowId === windowId);
+                const storedLayout = await Promise.race([
+                    Promise.resolve().then(readInputs).then(inputs => summarizeStoredMoveLayout(inputs, last, request)).catch(() => ({ status: 'read-failed' })),
+                    new Promise(resolve => { timer = setTimeout(() => resolve({ status: 'read-timeout' }), deadlineMs); })
+                ]);
+                // Synchronous, in-memory only. The existing failure checkpoint
+                // writes the report, even when the passive read is unavailable.
+                retain({ schemaVersion: 1, scope: 'confirmed-move-projection-timeout', atomic: false,
+                    runtimeProjectionDecision: 'not-observed', identityAndOwnershipMatched: true,
+                    requested: moved.length, requestedGrouped: moved.filter(t => Number.isInteger(t.groupId) && t.groupId >= 0).length,
+                    mappedDestination: mapped, requestedInMappedDestination: moved.filter(t => mapped && t.groupId === groupId).length,
+                    mappedOrderMatched: mapped ? actual.length === expected.length && expected.every((id, i) => actual[i] === id) : null,
+                    activeDestinationCollapsed: mapped && active?.groupId === groupId && typeof group?.collapsed === 'boolean' ? group.collapsed : null, storedLayout });
+            }
+        } catch { /* Diagnostic failure must not mask the original gate. */ }
+        finally { clearTimeout(timer); }
+        throw error;
+    }
 }
 
 export function assertTodayMoveRejected(reply, request) {
@@ -259,7 +356,12 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
         await input('Choose the existing destination Space', () => native.page.click(todayMoveDestination(destination.id)));
         const request = { tabIds: ids, sourceId: source.id, destinationId: destination.id, windowId, inverted, groupSync };
         await native.page.waitForFunction(count => { const status = document.getElementById('favoritesDropStatus'); return !document.getElementById('favoritesDropNotice')?.hidden && new RegExp(`^Moved ${count} tabs? to Today`).test(status?.textContent || ''); }, { polling: 50 }, ids.length);
-        const after = await poll(read, state => { try { assertTodayMoved(before, state, request); return true; } catch { return false; } }, 'exact identity/order move and settled native projection');
+        const after = await waitForConfirmedTodayMove({ read, poll, before, request, base,
+            readInputs: async () => {
+                // Imported lazily: Today Order itself uses the Move cleanup helper.
+                const { readTodayOrderProjectionInputs } = await import('./paired-chrome-today-order.mjs');
+                return apiPage.evaluate(readTodayOrderProjectionInputs, 'sealed-layout-only');
+            }, retain: summary => { evidence.moveProjectionTimeout = summary; } });
         const proof = assertTodayMoved(before, after, request), trace = await native.page.evaluate(start => globalThis.__todayMoveTrace.slice(start), traceStart);
         assertTodayMoveTrace(trace, { tabIds: ids, contextTabId: ids[0], destinationId: destination.id, multi });
         const nativeEvents = await apiPage.evaluate(() => globalThis.__todayMoveNativeTrace.events); assertTodayMoveNativeQuiet(nativeEvents);

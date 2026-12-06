@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { sealDurableLayout } from '../../durable-today-layout.js';
+import { encodeFavoriteContinuityState } from '../../favorite-continuity.js';
+import { readTodayOrderProjectionInputs } from '../../scripts/paired-chrome-today-order.mjs';
 import { parseHTML } from 'linkedom';
 import { readSourceText } from '../source-text.js';
-import { assertTodayMoved, assertTodayMoveUnchanged, assertTodayMoveRejected, assertTodayMoveTrace, assertTodayMoveReload, assertTodayMoveHelperClosed, waitForTodayMoveHelperCleanup, todayMoveReloadVerdict, readTodayMoveSpaceTarget, waitForTodayMoveSpaceSelection,
+import { waitForConfirmedTodayMove, assertTodayMoved, assertTodayMoveUnchanged, assertTodayMoveRejected, assertTodayMoveTrace, assertTodayMoveReload, assertTodayMoveHelperClosed, waitForTodayMoveHelperCleanup, todayMoveReloadVerdict, readTodayMoveSpaceTarget, waitForTodayMoveSpaceSelection,
     installTodayMoveTrace, installTodayMoveNativeTrace, assertTodayMoveNativeQuiet, readTodayMovePage, serveTodayMoveFixture, todayMoveDestination } from '../../scripts/paired-chrome-today-move.mjs';
 
 function sample({ groupSync = false, inverted = false } = {}) {
@@ -28,6 +32,131 @@ function sample({ groupSync = false, inverted = false } = {}) {
     after.snapshot = project(after);
     return { before, after, request: { tabIds, sourceId: 'source', destinationId: 'destination', windowId: 7, inverted, groupSync } };
 }
+
+const fixtureBase = `http://127.0.0.1:12345/today-move/${'a'.repeat(32)}`;
+function diagnosticSample() {
+    const s = sample({ groupSync: true });
+    for (const state of [s.before, s.after]) for (const tab of [...state.tabs, ...state.snapshot.tabs]) {
+        if (s.request.tabIds.includes(tab.id)) tab.url = `${fixtureBase}/twin`;
+    }
+    return s;
+}
+function unsetProjection(state) {
+    state.projection = {}; state.groups = [];
+    for (const t of state.tabs) t.groupId = -1;
+    return state;
+}
+async function observeTimeout(s, { reads = [s.after], base = fixtureBase, readInputs = () => undefined,
+    deadlineMs, message, beforeThrow, onRetain } = {}) {
+    let polls = 0, nativeReads = 0, storedReads = 0;
+    const retained = [], original = Error(message || 'Timed out waiting for exact identity/order move and settled native projection; last observation: SECRET');
+    const args = { before: s.before, request: s.request, base, deadlineMs,
+        read: () => reads[nativeReads++], readInputs: () => { storedReads++; return readInputs(); },
+        retain: summary => { retained.push(summary); onRetain?.(); },
+        poll: async (read, accepts) => {
+            polls++;
+            for (const _ of reads) { const state = await read(); if (accepts(state)) return state; }
+            beforeThrow?.(); throw original;
+        } };
+    let value, failure;
+    try { value = await waitForConfirmedTodayMove(args); } catch (error) { failure = error; }
+    return { polls, nativeReads, storedReads, retained, original, value, failure };
+}
+
+async function sealedSample(s) {
+    const epoch = { kind: 'session', epoch: 'SECRET epoch' };
+    const cohort = (id, tabId, url, root) => ({ id, signature: [{ index: 0, url, pinned: false }],
+        placements: [{ index: 0, spaceId: root === 'root' ? 'source' : 'destination', bookmarkFolderId: root, order: 0 }],
+        binding: { epoch, windowId: 7, tabIds: [tabId] }, overrides: [] });
+    const url = s.after.tabs[0].url, first = cohort('SECRET original', 11, url, 'root');
+    const next = { ...cohort('SECRET newer', 11, url, 'dest-root'), contextSubset: true, explicitOnly: true, choiceRevision: 2 };
+    const retired = { ...cohort('SECRET closed', 11, url, 'dest-root'), contextSubset: true, explicitOnly: true, choiceRevision: 3 };
+    first.blockedBy = [next.id, retired.id];
+    const differentURL = { ...cohort('SECRET stale URL', 11, 'https://private.invalid/never-copy', 'dest-root'), contextSubset: true };
+    const otherWindow = cohort('SECRET other window', 11, url, 'root'); otherWindow.binding.windowId = 9;
+    const unbound = cohort('SECRET no binding', 11, url, 'root'); unbound.binding = null;
+    const fingerprint = createHash('sha256').update(encodeFavoriteContinuityState(retired)).digest('hex');
+    return sealDurableLayout(4, [first, next, retired, differentURL, otherWindow, unbound], null, [{ cohortId: retired.id, cohortFingerprint: fingerprint,
+        reason: 'observed-individual-close', revision: 4, closed: [{ index: 0, tabId: 11, witness: { version: 1, epoch, incarnation: 'SECRET inc',
+            transaction: 'SECRET txn', windowId: 7, spaceId: 'destination', bookmarkFolderId: 'dest-root' } }] }]);
+}
+const entry = value => ({ source: 'persisted-inputs-only', schemaVersion: 1, atomic: false, complete: true, unknownFields: 0, truncated: 0,
+    data: { local: { spaceDurableTodayLayout: { present: true, value } } } });
+
+test('confirmed group-only timeout retains counts once, on the original failed gate, not IDs/URLs/epochs or a worker verdict', async () => {
+    const s = diagnosticSample(); unsetProjection(s.after);
+    const ledger = await sealedSample(s), pristine = structuredClone({ s, ledger }); let stopped = false;
+    const result = await observeTimeout(s, { reads: [s.after, s.after], beforeThrow: () => { stopped = true; },
+        readInputs: () => { assert(stopped); return entry(ledger); } });
+    assert.equal(result.failure, result.original); assert.equal(result.polls, 1); assert.equal(result.nativeReads, 2); assert.equal(result.storedReads, 1);
+    assert.deepEqual(result.retained, [{ schemaVersion: 1, scope: 'confirmed-move-projection-timeout', atomic: false,
+        runtimeProjectionDecision: 'not-observed', identityAndOwnershipMatched: true, requested: 2, requestedGrouped: 0, mappedDestination: false,
+        requestedInMappedDestination: 0, mappedOrderMatched: null, activeDestinationCollapsed: null, storedLayout: { status: 'validated', version: 4,
+            targetHistory: { ordinary: 1, contextSubset: 1, explicitChoice: 1, retired: 1 }, edgesFromTarget: { toUnretired: 1, toRetired: 1 },
+            matchedSlots: { source: 1, destination: 1, other: 0, unplaced: 0 } } }]);
+    assert.doesNotMatch(JSON.stringify(result.retained), /SECRET|127\.0\.0\.1|private\.invalid|dest-root/);
+    assert.deepEqual({ s, ledger }, pristine);
+});
+
+test('no extra storage or native read when projection settles; one successful gate even after an unsettled sample', async () => {
+    const s = diagnosticSample(), wrong = unsetProjection(structuredClone(s.after));
+    const result = await observeTimeout(s, { reads: [wrong, s.after] });
+    assert.equal(result.value, s.after); assert.equal(result.failure, undefined); assert.equal(result.polls, 1); assert.equal(result.nativeReads, 2);
+    assert.equal(result.storedReads, 0); assert.deepEqual(result.retained, []);
+});
+
+for (const [name, edit, options] of [
+    ['sync off', s => { s.request.groupSync = false; s.after.tabs[0].index = 99; }],
+    ['non-projection timeout', () => {}, { message: 'Timed out waiting for different gate; last observation: SECRET' }],
+    ['unrelated tab', s => { s.before.tabs[0].url = s.after.tabs[0].url = 'https://private.invalid'; }],
+    ['out-of-profile base', () => {}, { base: 'http://elsewhere.invalid/today-move/' + 'a'.repeat(32) }],
+    ['wrong nonce', () => {}, { base: fixtureBase.replace(/a{32}$/, 'b'.repeat(32)) }],
+    ['wrong snapshot window', s => { s.after.snapshot.windowId = 9; }],
+    ['private window', s => { for (const v of [s.before, s.after]) v.windows[0].incognito = true; }],
+    ['local ownership mismatch', s => { s.after.spaces[1].temporaryTabs.pop(); }],
+    ['stale Spotlight owner', s => { s.after.snapshot.tabs[0].spaceId = 'source'; }],
+    ['different document', s => { s.after.pageStates[11].documentId = 'changed'; }],
+    ['no completed native observation', () => {}, { reads: [] }]
+]) test(`Move timeout never reads a ledger for ${name}`, async () => {
+    const s = diagnosticSample(); unsetProjection(s.after); edit(s);
+    const result = await observeTimeout(s, options);
+    assert.equal(result.failure, result.original); assert.equal(result.storedReads, 0); assert.deepEqual(result.retained, []);
+});
+
+test('counts distinguish an existing-but-misordered group from an active collapsed group', async () => {
+    const sorted = diagnosticSample(); sorted.after.groups[0].collapsed = true;
+    const collapsed = (await observeTimeout(sorted)).retained[0];
+    assert.equal(collapsed.requestedInMappedDestination, 2); assert.equal(collapsed.mappedOrderMatched, true); assert.equal(collapsed.activeDestinationCollapsed, true);
+    const unordered = diagnosticSample(); unordered.after.tabs[0].index = -3;
+    const wrongOrder = (await observeTimeout(unordered)).retained[0];
+    assert.equal(wrongOrder.requestedInMappedDestination, 2); assert.equal(wrongOrder.mappedOrderMatched, false); assert.equal(wrongOrder.activeDestinationCollapsed, false);
+});
+
+test('missing, invalid, truncated, failed and slow inputs never become zero history or mask the original failure', async () => {
+    const s = diagnosticSample(); unsetProjection(s.after);
+    const ledger = await sealedSample(s), absent = entry(null); absent.data.local.spaceDurableTodayLayout = { present: false };
+    const truncated = entry(ledger); truncated.complete = false; truncated.truncated = 1;
+    for (const [status, readInputs] of [['absent', () => absent], ['invalid-layout', () => entry({ ...ledger, fingerprint: 'SECRET tampered' })],
+        ['incomplete-input', () => truncated], ['incomplete-input', () => ({})], ['read-failed', () => { throw Error('SECRET error'); }],
+        ['read-timeout', () => new Promise(() => {})]]) {
+        const result = await observeTimeout(s, { readInputs, deadlineMs: 50 });
+        assert.equal(result.failure, result.original); assert.deepEqual(result.retained[0].storedLayout, { status });
+    }
+    const result = await observeTimeout(s, { readInputs: () => absent, onRetain: () => { throw Error('Retention failed'); } });
+    assert.equal(result.failure, result.original);
+});
+
+test('failure-only reader touches only the single local layout key and scrubs unexpected keys before transfer', async () => {
+    const prior = globalThis.chrome, calls = [];
+    globalThis.chrome = { storage: { local: { get: async keys => { calls.push(keys); return { spaceDurableTodayLayout: { secretExtra: 'SECRET nested' },
+        pairingToken: 'SECRET token' }; } } } };
+    try {
+        const result = await readTodayOrderProjectionInputs('sealed-layout-only');
+        assert.deepEqual(calls, [['spaceDurableTodayLayout']]); assert.equal(result.complete, false);
+        assert.deepEqual(Object.keys(result.data.local), ['spaceDurableTodayLayout']);
+        assert.deepEqual(result.data.session, {}); assert.deepEqual(result.data.sync, {}); assert.doesNotMatch(JSON.stringify(result), /SECRET|secretExtra|pairingToken/);
+    } finally { if (prior === undefined) delete globalThis.chrome; else globalThis.chrome = prior; }
+});
 
 for (const groupSync of [false, true]) for (const inverted of [false, true]) test(`Move validator requires exact IDs/order with groupSync=${groupSync}, inverted=${inverted}`, () => {
     const { before, after, request } = sample({ groupSync, inverted });
@@ -230,6 +359,15 @@ const helper = readSourceText(new URL('../../scripts/paired-chrome-today-move.mj
 const runner = readSourceText(new URL('../../scripts/paired-chrome-smoke.mjs', import.meta.url));
 const native = readSourceText(new URL('../../scripts/paired-chrome-native-split.mjs', import.meta.url));
 const workflow = readSourceText(new URL('../../.github/workflows/paired-extension-smoke.yml', import.meta.url));
+test('passive Move capture is wired after the real success toast, before the native gate proof, using only the already-open Options page', () => {
+    const from = helper.indexOf("const request = { tabIds: ids, sourceId:");
+    const text = helper.slice(from, helper.indexOf('const proof = assertTodayMoved(before, after, request)', from));
+    assert.match(text, /native\.page\.waitForFunction[\s\S]*Moved [\s\S]*await waitForConfirmedTodayMove/);
+    assert.match(text, /apiPage\.evaluate\(readTodayOrderProjectionInputs, 'sealed-layout-only'\)/);
+    assert.match(text, /retain: summary => \{ evidence\.moveProjectionTimeout = summary; \}/);
+    assert.doesNotMatch(text, /sendMessage|newPage|nativeSidebar\(|screenshot|checkpoint\(|storage\.|retry/);
+});
+
 test('new full cases retain existing stable IDs and real native host, paired refresh, reload and safety gates', () => {
     assert.match(runner, /await step\(stepNames\[40\][\s\S]*?groupSync:false/); assert.match(runner, /await step\(stepNames\[41\][\s\S]*?groupSync:true/);
     assert.match(runner, /nativeSidebar:nativeTodayMoveSidebar/); assert.match(runner, /reloadArcify:\(\)=>reloadPairedExtension\('arcify'\)/);
