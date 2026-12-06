@@ -1,7 +1,7 @@
 // Native scroll evidence validation only; no browser or profile is launched.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assertManagementScrollPreserved, removeBookmarkRecord, exerciseManagementScroll } from '../../scripts/paired-chrome-management-scroll.mjs';
+import { assertPinnedFolderPreview, assertManagementScrollPreserved, removeBookmarkRecord, exerciseManagementScroll } from '../../scripts/paired-chrome-management-scroll.mjs';
 
 const before = () => ({ panel: { width: 350, height: 900, visibility: 'visible' }, viewport: { x: 8, y: 160, width: 334, height: 680 },
     scrollTop: 680, maxScroll: 1000, anchorId: 'anchor', anchorOffset: 120, anchorVisible: true,
@@ -125,4 +125,17 @@ for (const [label, options, message] of [
     await assert.rejects(harness.run, message);
     assert.deepEqual(harness.created, []); assert.deepEqual(harness.removed, []);
     assert.equal(harness.nativeClosed(), 1); assert.equal(harness.restoredOrdering(), true);
+});
+
+test('native folder receipt requires the actual collapsed disclosure, direct title, hover and keyboard target', () => {
+    const expected = {folderId:'7',title:'Papers',child:'A note',collapsed:true,focused:true,hovered:true};
+    const state = {count:1,folderId:'7',tag:'BUTTON',collapsed:true,expanded:'false',name:'Expand folder: Papers',
+        description:'1 saved item: A note',buttonTitle:'1 saved item: A note',labelTitle:'1 saved item: A note',focused:true,hovered:true};
+    assert.equal(assertPinnedFolderPreview(state, expected),state);
+    for (const wrong of [{count:2},{folderId:'8'},{collapsed:false},{expanded:'true'},{tag:'DIV'},{name:'Toggle folder'},
+        {description:'2 saved items: A note; A note'},{buttonTitle:'https://leak.test/'},{labelTitle:null},{focused:false},{hovered:false}])
+        assert.throws(()=>assertPinnedFolderPreview({...state,...wrong},expected));
+    const expanded={...state,collapsed:false,expanded:'true',name:'Collapse folder: Papers',description:null,buttonTitle:'Collapse folder: Papers',labelTitle:null};
+    assert.equal(assertPinnedFolderPreview(expanded,{...expected,collapsed:false}),expanded);
+    assert.throws(()=>assertPinnedFolderPreview({...expanded,description:state.description},{...expected,collapsed:false}));
 });

@@ -2,7 +2,7 @@
 
 ## Prioritized sidebar feature considerations
 
-**Status: backlog only; no implementation authorized by this list.** The user
+**Planning list; completed slices are marked below.** The list itself does not authorize new work. The user
 selected the following priority order. Existing unrelated entries remain below.
 Each feature needs its own design, acceptance criteria and decision to proceed.
 
@@ -20,7 +20,8 @@ Each feature needs its own design, acceptance criteria and decision to proceed.
 
 ### 2. Folder hover previews
 
-- Explore a preview that lets users search and select a folder's contents without
+- The read-only first step shows immediate saved items on a collapsed folder’s title and toggle. It does not expand the folder, open pages, or search descendants.
+- Remaining: explore a preview that lets users search and select a folder's contents without
   expanding the sidebar tree. Define keyboard/focus access and dismissal as well
   as pointer hover behavior.
 - Keep the existing collapsed-folder active-child projection and its ordering,
