@@ -27,10 +27,13 @@ test('both new theme cases execute exactly once in mandatory full scope before u
 });
 test('native enum proof requires real setup and restoration rather than a vacuous empty projection', () => {
     assert.match(theme, /space\.id === fixture\.spaces\.work/);
-    assert.match(theme, /ui\(settings.page, 'Enable native group sync for exact theme fixture Space', \(\) => setSync\(settings.page, true\)\)/);
+    assert.match(theme, /ui\(settings.page, 'Enable native group sync for exact theme fixture Space', \(\) => setSync\(settings.page, true,\{requireMirror:true\}\)\)/);
     assert.match(theme, /const receipt = await setThemeGroupSync\(page, enabled\)/);
+    assert.match(theme, /beforeMirror=await poll\(\(\)=>mirror.evaluate\(readThemeGroupSyncMirror\)/);
+    assert.match(theme, /assert.deepEqual\(value.identity,beforeMirror.identity/);
+    assert.match(theme, /mirrorObservation=assertThemeGroupSyncMirror\(beforeMirror,after,receipt\)/);
     assert.match(theme, /if \(receipt.wrote\) lastSyncSave = receipt/);
-    assert.match(theme, /restoreThemeLegacySync\(apiPage, beforeFixture.sync, lastSyncSave\)/);
+    assert.match(theme, /restoreThemeGroupSync\(apiPage, beforeFixture.sync, lastSyncSave\)/);
     assert.match(theme, /assertThemeNativeProjection\(value, \{ spaceId: target.id, windowId \}\)/);
     assert.match(theme, /native = await nativeSidebar\(\); await selectTarget\(\);/);
     assert.match(theme, /assertThemeNativeProjection\(before, \{ spaceId, windowId \}\)/);

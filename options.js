@@ -1,6 +1,7 @@
 import { mountStartupPromptDiagnostic } from './startup-prompt-diagnostic-ui.js';
 import { normalizeColorOverrides, DEFAULT_SPACE_COLORS } from './space-colors.js';
 import { mountGroupProjectionStatus } from './group-projection-status-ui.js';
+import { mountGroupSyncPreference } from './group-sync-options.js';
 import { mountRecoveryVisibility } from './recovery-visibility-ui.js';
 import { mountFavoriteRestartDiagnostics } from './favorite-restart-diagnostics-ui.js';
 import { setSpaceColorOverrides } from './sidebar-theme.js';
@@ -93,7 +94,6 @@ async function saveOptions() {
     autoArchiveEnabled: getCheckboxValue(document.getElementById('autoArchiveEnabled'), false),
     autoArchiveIdleMinutes: parseInt(autoArchiveIdleMinutesInput?.value, 10) || 360,
     ordinaryFavoriteTabs: getCheckboxValue(document.getElementById('ordinaryFavoriteTabs'), false),
-    syncTabGroups: getCheckboxValue(document.getElementById('syncTabGroups'), false),
     invertTabOrder: getCheckboxValue(document.getElementById('invertTabOrder'), true),
     todayNewTabsAtTop: getCheckboxValue(document.getElementById('todayNewTabsAtTop'), true),
     showAllOpenTabsInCollapsedFolders: getCheckboxValue(document.getElementById('showAllOpenTabsInCollapsedFolders'), false),
@@ -144,7 +144,6 @@ async function restoreOptions() {
   setCheckboxValue(document.getElementById('startupPromptEnabled'), settings.startupPromptEnabled, false);
   setCheckboxValue(document.getElementById('autoArchiveEnabled'), settings.autoArchiveEnabled, false);
   setCheckboxValue(document.getElementById('ordinaryFavoriteTabs'), settings.ordinaryFavoriteTabs, false);
-  setCheckboxValue(document.getElementById('syncTabGroups'), settings.syncTabGroups, false);
   setCheckboxValue(document.getElementById('invertTabOrder'), settings.invertTabOrder, true);
   setCheckboxValue(document.getElementById('todayNewTabsAtTop'), settings.todayNewTabsAtTop, true);
   setCheckboxValue(document.getElementById('showAllOpenTabsInCollapsedFolders'), settings.showAllOpenTabsInCollapsedFolders, false);
@@ -249,7 +248,7 @@ function setupAutoSave() {
   addListenerIfExists('defaultSpaceName', 'change', saveOptions);
 
   // Auto-save for checkboxes (most just save immediately)
-  const checkboxIds = ['startupLauncherEnabled', 'startupPromptEnabled', 'ordinaryFavoriteTabs', 'syncTabGroups', 'invertTabOrder', 'todayNewTabsAtTop', 'showAllOpenTabsInCollapsedFolders', 'debugLoggingEnabled'];
+  const checkboxIds = ['startupLauncherEnabled', 'startupPromptEnabled', 'ordinaryFavoriteTabs', 'invertTabOrder', 'todayNewTabsAtTop', 'showAllOpenTabsInCollapsedFolders', 'debugLoggingEnabled'];
   checkboxIds.forEach(id => addListenerIfExists(id, 'change', saveOptions));
 
   // Auto-archive checkbox needs special handling to update visibility
@@ -274,6 +273,17 @@ document.addEventListener('DOMContentLoaded', async () => {
   mountFavoriteRestartDiagnostics(document, chrome);
   setupAdvancedOptions();
   try {
+    // Group sync owns only its explicit change and observes shared settings
+    // independently of the potentially stale legacy form below.
+    mountGroupSyncPreference(document, chrome, { notify(kind, error) {
+      if (kind === 'saved') showToast();
+      else if (kind === 'changed-elsewhere') showToast('Tab group sync changed elsewhere. The current setting is shown.');
+      else {
+        Logger.error('Could not confirm tab group sync:', error);
+        showToast(kind === 'load-error' ? 'Tab group sync could not load. Reload Settings.' :
+          'Could not confirm tab group sync. Reload Settings to check.');
+      }
+    } });
     await restoreOptions();
     setupAutoSave();
   } catch (error) {

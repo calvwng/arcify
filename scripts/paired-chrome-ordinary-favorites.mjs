@@ -521,7 +521,7 @@ export async function exerciseOrdinaryFavorites({ browser, apiPage, spotlightApi
     };
     const toggle = async (id, checked) => {
         await ui(apiPage, `Set ${id} to ${checked} with real options input`, async () => {
-            await apiPage.waitForSelector(`#${id}`);
+            await apiPage.waitForSelector(id === 'syncTabGroups' ? '#syncTabGroups:not([disabled])' : `#${id}`);
             if (await apiPage.$eval(`#${id}`, element => element.checked) !== checked) {
                 await apiPage.click(`label.toggle-label[for="${id}"]`);
             }

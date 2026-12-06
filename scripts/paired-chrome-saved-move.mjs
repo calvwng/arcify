@@ -293,7 +293,7 @@ export async function exerciseSavedMove({ apiPage, nativeSidebar, newTabPage, op
     let native, spotlight, spotlightB, globalFavorite, primaryError;
     const checkpoint = async (phase, data = {}) => { evidence.checkpoints.push({ phase, ...data }); await record(structuredClone(evidence)); };
     const option = async (key, value) => {
-        await ui(apiPage, `Set ${key} for saved Move`, async () => { if (await apiPage.$eval(`#${key}`, node => node.checked) !== value) await apiPage.click(`label.toggle-label[for="${key}"]`); });
+        await ui(apiPage, `Set ${key} for saved Move`, async () => { if (key === 'syncTabGroups') await apiPage.waitForSelector('#syncTabGroups:not([disabled])'); if (await apiPage.$eval(`#${key}`, node => node.checked) !== value) await apiPage.click(`label.toggle-label[for="${key}"]`); });
         await poll(() => apiPage.evaluate(key => chrome.storage.sync.get(key), key), valueNow => (key === 'syncTabGroups' ? Boolean(valueNow[key]) : valueNow[key] !== false) === value, `${key} persisted`);
     };
     const read = async () => {

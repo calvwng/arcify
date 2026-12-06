@@ -66,6 +66,7 @@ export async function checkPackagedGroupingStatus({ browser, control, extensionI
         if (phase==='syncOff') {
             // A single real Tab from the native switch must reach the check;
             // Enter must request the result, not toggle the setting or navigate.
+            await page.waitForSelector('#syncTabGroups:not([disabled])');
             await page.focus('#syncTabGroups');
             assert.equal(await page.evaluate(()=>document.activeElement?.id),'syncTabGroups');
             await page.keyboard.press('Tab');

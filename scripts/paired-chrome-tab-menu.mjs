@@ -261,7 +261,7 @@ export async function exerciseTabMenuActions({ apiPage, nativeSidebar, newTabPag
     };
     const setOption = async (key, value) => {
         await ui(apiPage, `Set ${key} through visible options`, async () => {
-            await apiPage.waitForSelector(`#${key}`);
+            await apiPage.waitForSelector(key === 'syncTabGroups' ? '#syncTabGroups:not([disabled])' : `#${key}`);
             if (await apiPage.$eval(`#${key}`, node => node.checked) !== value) await apiPage.click(`label.toggle-label[for="${key}"]`);
         });
         await poll(() => apiPage.evaluate(key => chrome.storage.sync.get(key), key), values => Boolean(values[key]) === value, `${key} persisted`);

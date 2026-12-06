@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { createHash } from 'node:crypto';
 import { readSourceText } from '../source-text.js';
 import { originalSavedSplitWatchBytes, savedSplitWatchPaths } from './helpers/saved-split-workflow-watch.js';
+import { originalGroupSyncWatchBytes, groupSyncWatchPaths } from './helpers/group-sync-workflow-watch.js';
 import { createPairedChromeRunReport, beginPairedChromeCase, assertPairedChromeRunPassed } from '../../scripts/paired-chrome-run-plan.mjs';
 
 const smoke = readSourceText(new URL('../../scripts/paired-chrome-smoke.mjs', import.meta.url));
@@ -406,6 +407,17 @@ function originalTodayOrderDiagnosticCallback(definition) {
     return definition.callback.replace(current, previous);
 }
 
+const groupReadyWait="await arcifyOptions.waitForSelector('#syncTabGroups:not([disabled])');";
+const groupLegacyWait="await arcifyOptions.waitForSelector('#syncTabGroups');";
+function originalGroupSyncReadinessCallback(definition){
+    if(definition.caseIndex!==9)return definition.callback;
+    const current="await arcifyOptions.reload({ waitUntil: 'domcontentloaded' });\n        "+groupReadyWait+
+        "\n        assert.equal(await arcifyOptions.$eval('#syncTabGroups', element => element.checked), false);";
+    assert.equal(definition.callback.split(groupReadyWait).length-1,1,'Exactly one reviewed Group Sync enabled-readiness wait in case 9.');
+    assert.equal(definition.callback.split(current).length-1,1,'Group Sync readiness must remain between the real reload and original off assertion.');
+    return definition.callback.replace(current,current.replace(groupReadyWait,groupLegacyWait));
+}
+
 const freshHelperSetup = "        if (report.runMode === 'full') spotlightOptions = await recreateFixtureHelpers({browser,apiPage:arcifyOptions,spotlightId,oldOptions:spotlightOptions,pageForUrl,observePage,poll,\n            record:async evidence=>{report.helperIsolation=structuredClone(evidence);await saveReport();}});\n";
 function originalCallbackBytes(item) {
     if(item.caseIndex===36){
@@ -415,6 +427,7 @@ function originalCallbackBytes(item) {
     // Exact inverse of the two reviewed passive diagnostic properties only.
     // Every original callback byte and all existing digest literals stay guarded.
     item = { ...item, callback: originalTodayOrderDiagnosticCallback(item) };
+    item = { ...item, callback: originalGroupSyncReadinessCallback(item) };
     return (item.caseIndex === 38 ? originalNativeMenuCallback(item).replace(/^async \(\) => \{\n        await (exerciseTabMenuActions\([\s\S]*?\}\));\n        return exerciseMoveToNewWindow\([\s\S]*?\);\n    \}$/, (_, original) => '() => ' + original.replaceAll('\n            ', '\n        ')) : originalFavoriteLookupBytes(item)).replace('            if (serveSpotlightNavigationFixture(request, response)) return;\n', '')
             .replace('            if (serveSpotlightTabFixture(request, response)) return;\n', '')
             .replace('            if (serveSpotlightSplitFixture(request, response)) return;\n', '')
@@ -452,6 +465,20 @@ for (const caseIndex of [42, 43]) test(`case ${caseIndex} diagnostic inverse doe
     assert(originalCallbackBytes(foreign).includes('observeGroupConsole:observeTodayOrderConsole,'));
     const baseline = definitions.find(item => item.callback.includes('assert.'));
     assert(baseline); assert.notEqual(receipt({ ...baseline, callback: baseline.callback.replace('assert.', 'ignoredAssertion.') }), receipt(baseline));
+});
+
+test('case 9 Group Sync readiness inverse preserves every original native assertion and rejects incorrect readiness wiring',async()=>{
+    const definitions=[];await runOrchestration('full',null,definitions);
+    const original=definitions.find(item=>item.caseIndex===9),receipt=item=>digest({...item,callback:originalCallbackBytes(item)});
+    for(const callback of [
+        original.callback.replace(groupReadyWait,groupLegacyWait),
+        original.callback.replace(groupReadyWait,groupReadyWait+groupReadyWait),
+        original.callback.replace(groupReadyWait,"await arcifyOptions.waitForSelector('#syncTabGroups:disabled');"),
+        original.callback.replace(groupReadyWait,'').replace("assert.notEqual(a.groupId, b.groupId);",groupReadyWait+"\n        assert.notEqual(a.groupId, b.groupId);")
+    ])assert.throws(()=>originalCallbackBytes({...original,callback}),/Group Sync/);
+    assert.notEqual(receipt({...original,callback:original.callback.replace('assert.notEqual(a.groupId, b.groupId);','assert.equal(a.groupId, b.groupId);')}),receipt(original));
+    const foreign={...original,caseIndex:10};
+    assert(originalCallbackBytes(foreign).includes(groupReadyWait));
 });
 
 test('existing callbacks retain their reviewed bytes except exact additive routes and peer helper compatibility', async () => {
@@ -525,7 +552,7 @@ function assertOriginalWorkflowReceipts(workflow) {
         'scripts/paired-chrome-spotlight-split.mjs', 'spotlight-split-actions.js',
         'tests/unit/spotlight-split-actions.test.js', 'tests/unit/paired-chrome-spotlight-split.test.js',
         'tests/unit/paired-chrome-split-wiring.test.js', 'scripts/lib/spotlight-pair-split-*.mjs', 'docs/spotlight-split-actions.md'];
-    const legacyWorkflow = originalNativeMenuWatchBytes(originalSavedSplitWatchBytes(workflow));
+    const legacyWorkflow = originalGroupSyncWatchBytes(originalNativeMenuWatchBytes(originalSavedSplitWatchBytes(workflow)));
     const originalEvents = addedWatchPaths.reduce((source, path) => source.replace(`      - '${path}'\n`, ''), legacyWorkflow.slice(0, legacyWorkflow.indexOf('jobs:')))
         .replace(/  workflow_dispatch:\n    inputs:[\s\S]*?(?=  pull_request:)/, '  workflow_dispatch:\n');
     assert.equal(digest(originalEvents), '1bc18e330dfd97cfdca18fa5cb05a035dd3061ed1a61e182c82019aee5d1e1d1');
@@ -705,6 +732,18 @@ test('fresh helper wiring inverse rejects missing, duplicated and wrong-mode set
  for(const callback of [original.callback.replace(freshHelperSetup,''),original.callback.replace(freshHelperSetup,freshHelperSetup+freshHelperSetup),original.callback.replace("report.runMode === 'full'","report.runMode === 'favorite-lifecycle'")])assert.throws(()=>originalCallbackBytes({...original,callback}),/Exact full-only/);
 });
 
+test('reviewed Group Sync module and unit watch paths cannot be omitted, duplicated, reordered or moved',()=>{
+    const lines=groupSyncWatchPaths.map(path=>"      - '"+path+"'\n"),block=lines.join('');
+    assert(workflow.includes(block));
+    for(const changed of [
+        workflow.replace(lines[0],''),
+        workflow.replace(lines[1],lines[1]+lines[1]),
+        workflow.replace(block,lines.slice().reverse().join('')),
+        workflow.replace(block,'').replace('jobs:\n','jobs:\n'+block),
+        workflow.replace(block,'').replace("      - 'new-tab-window-drop.js'\n","      - 'new-tab-window-drop.js'\n"+block)
+    ])assert.throws(()=>originalGroupSyncWatchBytes(changed),/Group Sync/);
+    assert.throws(()=>assertOriginalWorkflowReceipts(workflow.replace(block,block+"      - 'unreviewed.js'\n")));
+});
 test('the reviewed saved-Split watch block is required exactly once and in its original trigger position', () => {
     const lines = savedSplitWatchPaths.map(path => "      - '" + path + "'\n");
     const block = lines.join('');
