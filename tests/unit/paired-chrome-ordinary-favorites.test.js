@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { serveOrdinaryFavoriteFixture, assertOrdinaryFavoriteState, assertOnlyNativeFavoriteClosed,
     assertOrdinaryFavoriteReopened, assertCommittedFavoriteWitness, assertSameBrowserFavoriteContinuity, assertReloadGroupContinuity, assertPostReloadGroupObservation,
     readOrdinaryFavoriteRender, observedOwnershipFingerprint, summarizeFavoriteOwnership,
-    seedFocusedReloadSpacePins, assertFocusedReloadSpacePins } from '../../scripts/paired-chrome-ordinary-favorites.mjs';
+    seedFocusedReloadSpacePins, assertFocusedReloadSpacePins, captureOrdinaryFavoriteSpaceHandoff, assertOrdinaryFavoriteSpaceHandoff } from '../../scripts/paired-chrome-ordinary-favorites.mjs';
 
 const arcifyId = 'a'.repeat(32), spotlightId = 'b'.repeat(32), nonce = 'c'.repeat(32);
 const source = { id: 'source-1', parentId: 'folder-1', index: 0, title: 'Ordinary Favorite', url: `http://127.0.0.1/favorite-ordinary/${nonce}` };
@@ -664,4 +664,115 @@ test('post-reload poll derives provenance from original before and leaves contin
     assert(polling.includes('assertPostReloadGroupObservation(before, value, { ids, fixtureReload })'));
     assert.doesNotMatch(polling, /assertReloadGroupContinuity|assertSameBrowserFavoriteContinuity/);
     assert(loop.indexOf('assertSameBrowserFavoriteContinuity(before, after', afterEnd) > afterEnd);
+});
+
+const handoffRoute = { windowId: 10, sidebarTabId: 91, sidebarUrl: `chrome-extension://${arcifyId}/sidebar.html`, fixtureBase: 'http://localhost', spaceId: 'work' };
+function handoffState() {
+    const native = (id, windowId, url) => ({ id, windowId, url, pinned: false, incognito: false, active: id === 91, status: 'complete' });
+    const state = {
+        tabs: [native(91, 10, handoffRoute.sidebarUrl), native(50, 10, 'http://localhost/work'), native(51, 10, 'http://localhost/work-two'),
+            native(52, 10, 'http://localhost/personal'), native(53, 10, source.url), native(54, 20, 'http://localhost/other-window')],
+        sidebar: { id: 91, windowId: 10, url: handoffRoute.sidebarUrl, visibility: 'visible', focused: true },
+        spaces: [{ id: 'work', bookmarkFolderId: 'a', spaceBookmarks: [51], temporaryTabs: [50, 54] },
+            { id: 'personal', bookmarkFolderId: 'b', spaceBookmarks: [], temporaryTabs: [52] }],
+        activeSpaces: { 10: 'work' },
+        snapshot: { windowId: 10, activeSpaceId: 'work', favorites: [{ id: 'f', tabId: 53 }],
+            spaces: [{ id: 'work', bookmarkFolderId: 'a', tabIds: [50, 51] },
+                { id: 'personal', bookmarkFolderId: 'b', tabIds: [52] }], tabs: [] }
+    };
+    state.snapshot.tabs = state.tabs.filter(tab => tab.windowId === 10).map(tab => ({ ...tab,
+        spaceId: [50,51].includes(tab.id) ? 'work' : tab.id === 52 ? 'personal' : null }));
+    return state;
+}
+function handoffAfter(id = 50) {
+    const value = handoffState();
+    for (const tab of [...value.tabs, ...value.snapshot.tabs]) tab.active = tab.id === id;
+    value.sidebar.visibility = 'hidden';
+    value.sidebar.focused = false;
+    return value;
+}
+
+test('already-selected Space is not a completed native handoff; exact before/after content activation is required', () => {
+    const pre = handoffState();
+    const before = captureOrdinaryFavoriteSpaceHandoff(pre, handoffRoute);
+    assert.equal(before.activeSpaceId, 'work');
+    assert.deepEqual(before.eligibleIds, [50, 51]);
+    assert.throws(() => assertOrdinaryFavoriteSpaceHandoff(pre, handoffRoute, before));
+    assert.equal(assertOrdinaryFavoriteSpaceHandoff(handoffAfter(), handoffRoute, before).nativeActiveId, 50);
+    assert.equal(assertOrdinaryFavoriteSpaceHandoff(handoffAfter(51), handoffRoute, before).nativeActiveId, 51);
+    pre.snapshot.activeSpaceId = 'personal'; pre.activeSpaces[10] = 'personal';
+    assert.equal(assertOrdinaryFavoriteSpaceHandoff(handoffAfter(), handoffRoute, captureOrdinaryFavoriteSpaceHandoff(pre, handoffRoute)).nativeActiveId, 50);
+});
+
+for (const [description, mutate] of [
+    ['inactive helper before Space input', s => { s.tabs[0].active = false; s.tabs[1].active = true; }],
+    ['hidden helper before Space input', s => { s.sidebar.visibility = 'hidden'; }],
+    ['unfocused helper before Space input', s => { s.sidebar.focused = false; }],
+    ['wrong current helper identity', s => { s.sidebar.id = 999; }],
+    ['wrong current helper window', s => { s.sidebar.windowId = 20; }],
+    ['wrong helper URL', s => { s.sidebar.url = 'http://localhost/other'; }],
+    ['missing canonical and authenticated folder identities', s => { delete s.spaces[0].bookmarkFolderId; delete s.snapshot.spaces[0].bookmarkFolderId; }],
+    ['blank matching folder identities', s => { s.spaces[0].bookmarkFolderId = s.snapshot.spaces[0].bookmarkFolderId = ' '; }],
+    ['duplicate native content ID', s => { s.tabs.push({ ...s.tabs[1] }); }],
+    ['duplicate projected ID with different ownership', s => { s.snapshot.tabs.push({ ...s.snapshot.tabs[1], spaceId: 'personal' }); }]
+]) test('native handoff refuses '+description, () => {
+    const value = handoffState(); mutate(value);
+    assert.throws(() => captureOrdinaryFavoriteSpaceHandoff(value, handoffRoute));
+});
+
+for (const [description, create] of [
+    ['logical selection only (helper still native-active)', () => handoffAfter(91)],
+    ['other Space content', () => handoffAfter(52)],
+    ['global Favorite', () => handoffAfter(53)],
+    ['global Favorite also listed as same-origin Space content', () => { const s = handoffAfter(); s.snapshot.favorites.push({ id: 'conflicting-global', tabId: 50 }); return s; }],
+    ['other-window content', () => handoffAfter(54)],
+    ['hidden state not reached', () => { const s = handoffAfter(); s.sidebar.visibility = 'visible'; return s; }],
+    ['hidden helper still focused', () => { const s = handoffAfter(); s.sidebar.focused = true; return s; }],
+    ['stale logical Space', () => { const s = handoffAfter(); s.snapshot.activeSpaceId = 'personal'; return s; }],
+    ['stale session Space', () => { const s = handoffAfter(); s.activeSpaces[10] = 'personal'; return s; }],
+    ['stale authenticated active ID', () => { const s = handoffAfter(); s.snapshot.tabs.find(t => t.id === 50).active = false; return s; }],
+    ['native pinned destination', () => { const s = handoffAfter(); s.tabs.find(t => t.id === 50).pinned = true; return s; }],
+    ['ambiguous canonical owner', () => { const s = handoffAfter(); s.spaces[1].temporaryTabs.push(50); return s; }],
+    ['ambiguous authenticated owner', () => { const s = handoffAfter(); s.snapshot.spaces[1].tabIds.push(50); return s; }],
+    ['native destination with no canonical membership', () => { const s = handoffAfter(); s.spaces[0].temporaryTabs = [54]; return s; }],
+    ['native destination with no authenticated membership', () => { const s = handoffAfter(); s.snapshot.spaces[0].tabIds = [51]; return s; }],
+    ['same Space folder id reassociation', () => { const s = handoffAfter(); s.spaces[0].bookmarkFolderId = s.snapshot.spaces[0].bookmarkFolderId = 'different'; return s; }],
+    ['duplicate occurrence in stored same Space', () => { const s = handoffAfter(); s.spaces[0].spaceBookmarks.push(50); return s; }],
+    ['duplicate occurrence in projected same Space', () => { const s = handoffAfter(); s.snapshot.spaces[0].tabIds.push(50); return s; }],
+    ['destination navigating to non-content helper', () => { const s = handoffAfter(); s.tabs.find(t => t.id === 50).pendingUrl = `chrome-extension://${arcifyId}/startup-launcher.html`; return s; }],
+    ['destination with a new loaded fixture URL under same ID', () => { const s = handoffAfter(); [s.tabs,s.snapshot.tabs].forEach(tabs => { tabs.find(t => t.id === 50).url = 'http://localhost/changed'; }); return s; }],
+    ['fresh replacement not observed before input', () => {
+        const s = handoffAfter(); [s.tabs, s.snapshot.tabs].forEach(tabs => { tabs.find(t => t.id === 50).id = 100; });
+        s.spaces[0].temporaryTabs = [100,54]; s.snapshot.spaces[0].tabIds = [100,51]; return s;
+    }]
+]) test('native handoff refuses '+description, () => {
+    const before = captureOrdinaryFavoriteSpaceHandoff(handoffState(), handoffRoute);
+    assert.throws(() => assertOrdinaryFavoriteSpaceHandoff(create(), handoffRoute, before));
+});
+
+test('real Favorite fixture waits for native handoff before a single normal Favorite click', () => {
+    const text = readFileSync(new URL('../../scripts/paired-chrome-ordinary-favorites.mjs', import.meta.url), 'utf8');
+    const start = text.indexOf('for (const spaceId of [fixture.spaces.work, fixture.spaces.personal])');
+    const end = text.indexOf('evidence.crossSpace.push(proof)', start);
+    const loop = text.slice(start,end);
+    assert(loop.includes('beforeHandoff = captureOrdinaryFavoriteSpaceHandoff(await readHandoff(), route)'));
+    assert.match(loop, /beforeHandoff = captureOrdinaryFavoriteSpaceHandoff[\s\S]+await clickExactSpaceChip[\s\S]+await poll\(readHandoff,[\s\S]+assertOrdinaryFavoriteSpaceHandoff\(value, route, beforeHandoff\)[\s\S]+await clickFavorite\(favorite.id\)/);
+    assert.equal(loop.match(/await clickExactSpaceChip/g).length, 1);
+    assert.equal(loop.match(/await clickFavorite/g).length, 1);
+    assert.match(loop, /assertOrdinaryFavoriteState\(value,/);
+    assert.match(loop, /assert.deepEqual\(identities\(after.tabs\), identities\(before.tabs\)\)/);
+    assert.doesNotMatch(loop,/bringToFront|setTimeout|chrome\.tabs\.update/);
+});
+
+test('fixture-origin eligibility rejects helper impersonation even in both membership stores', () => {
+    for (const url of [`chrome-extension://${arcifyId}/startup-launcher.html`, handoffRoute.sidebarUrl,
+        'about:blank', 'https://example.com/not-fixture', 'http://localhost.example.com/work']) {
+        const pre = handoffState();
+        [pre.tabs,pre.snapshot.tabs].forEach(tabs => { tabs.find(t => t.id === 50).url = url; });
+        const before = captureOrdinaryFavoriteSpaceHandoff(pre, handoffRoute);
+        assert.deepEqual(before.eligibleIds, [51]);
+        const after = handoffAfter();
+        [after.tabs,after.snapshot.tabs].forEach(tabs => { tabs.find(t => t.id === 50).url = url; });
+        assert.throws(() => assertOrdinaryFavoriteSpaceHandoff(after, handoffRoute, before));
+    }
 });
