@@ -57,15 +57,16 @@ test('theme Favorite setup selects the exact source Space through native UI befo
     assert.match(theme, /assert.equal\(targetSpace\(observation.state, spaceId\).lastTab, tabId/);
     assert.doesNotMatch(theme.slice(open, create), /revealSpaceId|\.catch\(|retry/);
 });
-test('workflow watches new evidence/runtime/paint/docs with all nine legacy exact peer pins and unchanged security gates', () => {
+test('workflow watches new evidence/runtime/paint/docs with ten standard exact peer pins and the isolated Little Arc pin and unchanged security gates', () => {
     for (const path of ['scripts/paired-chrome-space-theme.mjs', 'scripts/paired-chrome-spotlight-appearance.mjs',
         'tests/unit/paired-chrome-space-theme.test.js', 'tests/unit/paired-chrome-spotlight-appearance.test.js', 'tests/unit/paired-chrome-theme-wiring.test.js',
         'tests/unit/sidebar-theme.test.js', 'tests/unit/appearance-bootstrap.test.js', 'assets/appearance-bootstrap.js', 'docs/space-themes.md', 'docs/theme-paired-ci.md']) {
         assert(workflow.includes(`- '${path}'`), `Missing required workflow watch path: ${path}`);
     }
     const pin = runner.match(/const PINNED_SPOTLIGHT = '([0-9a-f]{40})'/)[1];
-    assert.equal(pin, 'c3e4e4d374136e608d447716c0321b32b2aa8cfb');
-    assert.equal((workflow.match(new RegExp(`ref: ${pin}`, 'g')) || []).length, 11);
+    assert.equal(pin, 'c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f');
+    assert.equal((workflow.match(new RegExp(`ref: ${pin}`, 'g')) || []).length, 10);
+    assert.equal((workflow.match(/ref: c3e4e4d374136e608d447716c0321b32b2aa8cfb/g) || []).length, 1);
     assert.match(runner, /assert\.deepEqual\(await windowBState\(\), fixture.windowBBaseline/);
     assert.match(runner, /assertNoPageErrors\(report.diagnostics\)/);
     assert.match(runner, /assertNoTargetCrashes\(report.targetLifecycle\)/);

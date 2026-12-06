@@ -87,7 +87,7 @@ if (process.getuid?.() === 0) throw new Error('Run as the ordinary runner user; 
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const COMPANION = resolve(process.argv[2] || resolve(ROOT, '../arcify-spotlight'));
-const PINNED_SPOTLIGHT = 'c3e4e4d374136e608d447716c0321b32b2aa8cfb';
+const PINNED_SPOTLIGHT = 'c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f';
 // Every scope qualifies the same reconciled companion; retain scope-specific provenance checks.
 const PINNED_LITTLE_ARC_SPOTLIGHT = 'c3e4e4d374136e608d447716c0321b32b2aa8cfb';
 const stepNames = [
