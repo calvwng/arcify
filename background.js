@@ -3,6 +3,7 @@ import { registerGeneralUndoMessages } from './general-undo.js';
 import { registerSavedSplitMessages } from './saved-splits.js';
 import { registerSelectedTabClose } from './selected-tab-close.js';
 import { registerPeek } from './peek.js';
+import { registerGroupObservation } from './group-projection-observation.js';
 import { registerRecoveryObservation } from './recovery-observation.js';
 import { registerSelectedRecoveryDiagnostics } from './selected-recovery-diagnostics.js';
 import { selectedRecoveryDiagnosticsEnabled } from './recovery-diagnostics-config.js';
@@ -89,6 +90,7 @@ registerFavoriteMessages(favoriteStore);
 registerMoveTabWindowMessages(spaceStore, favoriteStore);
 const spotlightInvalidation = registerSpotlightBridge(spaceStore);
 registerRecoveryObservation(spaceStore, chrome, summarizeRecoveryObservation);
+registerGroupObservation(spaceStore, chrome);
 if (selectedRecoveryDiagnosticsEnabled) registerSelectedRecoveryDiagnostics(spaceStore, chrome);
 registerBookmarkListeners(() => spotlightInvalidation.invalidateAll());
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
