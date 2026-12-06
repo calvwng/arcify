@@ -286,6 +286,19 @@ for (const boundary of ['focus-tab', 'focus-window', 'display-persist']) test(`k
     assert.equal(result.status, 'partial'); assert.equal(result.consumed, true); assert.equal(result.tabId, 100); assert.equal(f.local.archivedTabs.length, 0);
     assert.equal((await f.archive.reopen({ ...request, requestId: 'new' })).consumed, true); assert.equal(f.creates().length, 1);
 });
+test('explicit manual archive of a New Tab retains its original semantics; reopen still refuses', async () => {
+    const f = fixture([]), tab = f.tabs[0];
+    Object.assign(tab, { url: 'chrome://newtab/', active: false });
+    const result = await f.archive.archive({ tabId: tab.id, windowId: tab.windowId, spaceId: 'source', bookmarkFolderId: 'source-folder', url: tab.url });
+    assert.equal(result.archived, true);
+    assert.deepEqual(f.effects.filter(([kind]) => kind === 'remove'), [['remove', tab.id]]);
+    // Keep a real active source for the separate reopen request.
+    const source = f.tabs.find(item => item.id === 2);
+    const request = await f.prepare(0, source.windowId);
+    await assert.rejects(f.archive.reopen(request), { code: 'UNSUPPORTED_URL' });
+    assert.equal(f.local.archivedTabs[0].entryId, result.entryId); assert.deepEqual(f.creates(), []);
+});
+
 test('manual and queued automatic writers use same authoritative core without nesting or losing additions', async () => {
     const f = fixture([]); f.tabs[0].active = false;
     const request = { tabId: 1, windowId: 10, spaceId: 'source', bookmarkFolderId: 'source-folder', url: f.tabs[0].url };
