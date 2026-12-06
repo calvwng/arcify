@@ -4,6 +4,8 @@
  */
 import puppeteer from 'puppeteer';
 import path from 'path';
+import { readFile, realpath } from 'node:fs/promises';
+import { expectedArcifyPackage, connectArcifyWorker } from './extension-identity.js';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -15,7 +17,8 @@ const __dirname = path.dirname(__filename);
  * @returns {Promise<{browser: Browser, extensionId: string}>}
  */
 export async function launchBrowserWithExtension(options = {}) {
-  const extensionPath = options.extensionPath || process.env.ARCIFY_TEST_EXTENSION_PATH || path.resolve(__dirname, '../../../dist');
+  const extensionPath = await realpath(options.extensionPath || process.env.ARCIFY_TEST_EXTENSION_PATH || path.resolve(__dirname, '../../../dist'));
+  const expected = expectedArcifyPackage(extensionPath, JSON.parse(await readFile(path.join(extensionPath, 'manifest.json'), 'utf8')));
   // Default: headless (uses Chrome's new headless mode which supports extensions)
   // Set DEBUG=true or HEADED=true to see the browser window
   const isDebug = process.env.DEBUG === 'true' || process.env.HEADED === 'true';
@@ -36,60 +39,7 @@ export async function launchBrowserWithExtension(options = {}) {
     devtools: false,
   });
 
-  // Wait a bit for the extension to initialize
-  await new Promise(resolve => setTimeout(resolve, 2000));
-
-  // Get extension ID - try multiple methods
-  let extensionId = null;
-
-  // Method 1: Look for service worker
-  let targets = await browser.targets();
-  let extensionTarget = targets.find(
-    target => target.type() === 'service_worker' && target.url().startsWith('chrome-extension://')
-  );
-
-  if (extensionTarget) {
-    const extensionUrl = extensionTarget.url();
-    extensionId = extensionUrl.split('/')[2];
-  }
-
-  // Method 2: If no service worker found, try background_page or any extension target
-  if (!extensionId) {
-    extensionTarget = targets.find(
-      target => target.url().startsWith('chrome-extension://')
-    );
-
-    if (extensionTarget) {
-      const extensionUrl = extensionTarget.url();
-      extensionId = extensionUrl.split('/')[2];
-    }
-  }
-
-  // Method 3: Try to get ID from chrome://extensions page
-  if (!extensionId) {
-    const page = await browser.newPage();
-    await page.goto('chrome://extensions/');
-    await page.waitForTimeout(1000);
-
-    extensionId = await page.evaluate(() => {
-      const cards = document.querySelectorAll('extensions-item');
-      for (const card of cards) {
-        const nameEl = card.shadowRoot.querySelector('#name');
-        if (nameEl && nameEl.textContent.includes('Arcify')) {
-          return card.id;
-        }
-      }
-      return null;
-    });
-
-    await page.close();
-  }
-
-  if (!extensionId) {
-    throw new Error('Extension not loaded properly. Make sure the extension is built in dist/ directory.');
-  }
-
-  return { browser, extensionId };
+  return connectArcifyWorker(browser, expected);
 }
 
 /**
