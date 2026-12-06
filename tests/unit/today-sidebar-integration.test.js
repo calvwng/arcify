@@ -738,9 +738,19 @@ test('visible Today, saved/live pin and folder menus dismiss across external foc
 });
 
 test('saved pin menu holds exact row through delayed bookmark preparation and releases queued refresh on dismissal', async () => {
+    // The deadline only reports a missing event. It never stands in for success,
+    // and rejects inside the test so a broken dismissal still releases test hooks.
+    const milestone = async (work, label) => {
+        let timer;
+        try {
+            return await Promise.race([work, new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('Dismissal did not ' + label)), 1500);
+            })]);
+        } finally { clearTimeout(timer); }
+    };
     clear(); const before = structuredClone(mutations);
     for (const id of ['b10', 'b0']) {
-        let release, entered = false;
+        let release, entered = false, releaseTree, observer;
         const waiting = new Promise(resolve => { release = resolve; });
         const original = row(id);
         beforeGetBookmarks = ids => { if (Array.isArray(ids)) { entered = true; return waiting; } };
@@ -752,10 +762,32 @@ test('saved pin menu holds exact row through delayed bookmark preparation and re
             assert(row(id) === original, 'Pending menu must hold its exact trusted input row before asynchronous validation finishes');
             beforeGetBookmarks = null; release(); await wait(60);
             assert(document.getElementById('tab-context-menu')); assert(row(id) === original);
-            clear(); await wait(180);
-            assert(row(id) !== original, 'Dismissal must release the queued refresh');
+            // A real refresh debounces, reads the bookmark tree, then replaces the
+            // row. A 180 ms sleep conflates slow reads with a missed restart.
+            let observedRead;
+            const readStarted = new Promise(resolve => { observedRead = resolve; });
+            const heldTree = new Promise(resolve => { releaseTree = resolve; });
+            beforeTree = () => { observedRead(); return heldTree; };
+            const rowReplaced = new Promise(resolve => {
+                observer = new window.MutationObserver(() => {
+                    const replacement = row(id);
+                    if (replacement && replacement !== original) resolve(replacement);
+                });
+                observer.observe(content(), { childList: true, subtree: true });
+            });
+            clear();
             assert.equal(document.getElementById('tab-context-menu'), null);
-        } finally { beforeGetBookmarks = null; release(); clear(); await refresh(); }
+            await milestone(readStarted, 'restart the queued bookmark-tree read');
+            assert.equal(row(id), original, 'Dismissal restarted the queued read but cannot paint its unfinished result');
+            beforeTree = null; releaseTree();
+            const replacement = await milestone(rowReplaced, 'replace the exact saved row after the read completed');
+            assert.equal(row(id), replacement);
+            assert.equal(replacement.dataset.bookmarkId, id);
+            assert.equal(document.getElementById('tab-context-menu'), null);
+        } finally {
+            beforeGetBookmarks = null; beforeTree = null; release(); releaseTree?.();
+            observer?.disconnect(); clear(); await refresh();
+        }
     }
     assert.deepEqual(mutations, before);
 });

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { registerGroupObservation } from '../../group-projection-observation.js';
 
 const source = readFileSync(new URL('../../background.js', import.meta.url), 'utf8')
     .replace(/^import .*;\s*$/gm, '');
@@ -13,6 +14,7 @@ function background(completed = false, onboardingVersion = undefined, version = 
             onInstalled: { addListener: listener => installed.push(listener) },
             onMessage: { addListener: listener => messages.push(listener) },
             onStartup: event,
+            getURL: path => `chrome-extension://arcify/${path}`,
             getManifest: () => ({ version })
         },
         sidePanel: { setPanelBehavior: async () => {} },
@@ -30,7 +32,7 @@ function background(completed = false, onboardingVersion = undefined, version = 
         createLittleArcWindowGeometry: () => ({}), createTransientWindowStore: () => ({ initialize: async () => {}, observe() {}, observeRemoved() {}, observeWindowRemoved() {},
             observeReplacement() {}, observeDetached() {}, flushObservedUnlocked: async () => {}, isExcluded: () => false, isTransientWindow: () => false }),
         registerTransientControlMessages() {}, registerDimmingPreferences() {},
-        registerPeek() {}, registerRecoveryObservation() {}, selectedRecoveryDiagnosticsEnabled: true, registerSelectedRecoveryDiagnostics() {}, summarizeRecoveryObservation() {},
+        registerPeek() {}, registerGroupObservation, registerRecoveryObservation() {}, selectedRecoveryDiagnosticsEnabled: true, registerSelectedRecoveryDiagnostics() {}, summarizeRecoveryObservation() {},
         createFavoriteContinuity: () => ({}), FavoriteStore: class { install() {} }, registerFavoriteMessages() {}, registerTodayFolderMessages() {}, registerTodayMoveMessages() {}, registerGeneralUndoMessages() {}, registerTodayRecoveryMessages() {}, registerSharedToday() {}, registerLittleArcHeader() {}, registerLittleArcLinkMenu() {}, registerSavedMoveMessages() {}, registerSelectedTabClose() {}, registerTabMenuMessages() {}, registerTodaySplitMessages() {}, registerSavedSplitMessages() {}, registerSplitPinMessages() {}, registerMoveTabWindowMessages() {}, registerArchiveMessages() {},
         SpaceStore: class { isTransientTab() { return false; } isTransientWindow() { return false; } install() {} async dispatch() { return [{ id: 'home' }]; } },
         Utils: { getSettings: async () => ({ autoArchiveEnabled: false }) },

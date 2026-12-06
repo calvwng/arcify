@@ -421,11 +421,18 @@ export function showTabContextMenu(x, y, tab, isPinned, isBookmarkOnly, tabEleme
     activeTabContextMenuCleanup = closeMenu;
 }
 
+// Each Space owns a separate physical popup. A close/reopen can start a new
+// read while the previous settings, archive view, or post-restore read is pending.
+const archivePopupRenders = new WeakMap();
+
 export async function showArchivedTabsPopup(activeSpaceId) {
     const spaceElement = document.querySelector(`[data-space-id="${activeSpaceId}"]`);
     const popup = spaceElement.querySelector('.archived-tabs-popup');
     const list = popup.querySelector('.archived-tabs-list');
     const message = popup.querySelector('.no-archived-tabs-message');
+    const render = {};
+    archivePopupRenders.set(popup, render);
+    const current = () => popup.isConnected && archivePopupRenders.get(popup) === render;
     list.innerHTML = '';
 
     // --- Archiving Controls ---
@@ -440,6 +447,7 @@ export async function showArchivedTabsPopup(activeSpaceId) {
 
     // Fetch current settings
     const settings = await Utils.getSettings();
+    if (!current()) return;
     const archivingEnabled = settings.autoArchiveEnabled;
     const archiveTime = settings.autoArchiveIdleMinutes;
 
@@ -478,11 +486,13 @@ export async function showArchivedTabsPopup(activeSpaceId) {
 
     // Event listeners
     toggle.addEventListener('change', async (e) => {
+        if (!current()) return;
         const enabled = toggle.checked;
         timeInput.disabled = !enabled;
         await Utils.setArchivingEnabled(enabled);
     });
     timeInput.addEventListener('change', async (e) => {
+        if (!current()) return;
         let val = parseFloat(timeInput.value);
         if (isNaN(val) || val < 0.25) val = 0.25; // Minimum 15 minutes
         timeInput.value = val.toFixed(2);
@@ -495,7 +505,9 @@ export async function showArchivedTabsPopup(activeSpaceId) {
     // Manual archives remain restorable even when automatic cleanup is off.
     message.style.display = 'block';
     const currentWindow = await chrome.windows.getCurrent();
+    if (!current()) return;
     let archiveView = await Utils.getArchiveView(currentWindow.id);
+    if (!current()) return;
     const allArchived = archiveView.entries;
     if (allArchived.length === 0) {
         message.textContent = 'No archived tabs.';
@@ -531,20 +543,21 @@ export async function showArchivedTabsPopup(activeSpaceId) {
             item.dataset.archiveEntryId = archivedTab.entryId;
             item.addEventListener('click', async (e) => {
                 e.stopPropagation();
-                if (restoring || !item.isConnected || !list.contains(item)) return;
+                if (restoring || !current() || !item.isConnected || !list.contains(item)) return;
                 restoring = true; restoreButton.disabled = true;
                 try {
                     const result = await Utils.restoreArchivedTab(archivedTab, { windowId: currentWindow.id,
                         context: archiveView.context, bookmarkFolderId, requestId });
                     if (!result?.consumed) throw new Error('Reopening could not be confirmed. The entry is retained.');
-                    if (!list.contains(item)) return;
+                    if (!current() || !list.contains(item)) return;
                     item.remove();
                     try { archiveView = await Utils.getArchiveView(currentWindow.id); } catch { /* A later click fails safely until refreshed. */ }
+                    if (!current()) return;
                     message.textContent = result.warning || (list.children.length === 0 ? 'No archived tabs.' : '');
                     message.style.display = 'block';
                     if (list.children.length === 0) list.style.display = 'none';
                 } catch (error) {
-                    if (!list.contains(item)) return;
+                    if (!current() || !list.contains(item)) return;
                     message.textContent = error.message;
                     message.style.display = 'block';
                 } finally { restoring = false; restoreButton.disabled = false; }

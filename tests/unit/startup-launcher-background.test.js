@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { registerGroupObservation } from '../../group-projection-observation.js';
 import { isStartupLauncherTab } from '../../startup-launcher-tab.js';
 import { ArchiveStore } from '../../archive-store.js';
 import { ownerOf } from '../../space-store.js';
@@ -43,7 +44,7 @@ function fixture({ alarmIntegration = false } = {}) {
     }
     globalThis.chrome = chrome;
     let launcherRegistered = 0;
-    const context = { chrome, console, Date: class extends Date { static now() { return clock.now; } }, createNativeSplitWriteGuard, hasNativeSplit, enqueueBookmarkOperation, registerRecoveryObservation() {}, selectedRecoveryDiagnosticsEnabled: true, registerSelectedRecoveryDiagnostics() {}, summarizeRecoveryObservation() {}, registerTourMessages() {}, registerBookmarkListeners() {}, registerSpotlightBridge() {},
+    const context = { chrome, console, Date: class extends Date { static now() { return clock.now; } }, createNativeSplitWriteGuard, hasNativeSplit, enqueueBookmarkOperation, registerGroupObservation, registerRecoveryObservation() {}, selectedRecoveryDiagnosticsEnabled: true, registerSelectedRecoveryDiagnostics() {}, summarizeRecoveryObservation() {}, registerTourMessages() {}, registerBookmarkListeners() {}, registerSpotlightBridge() {},
         registerStartupLauncher() { launcherRegistered++; }, registerStartupPrompt() {},
         isStartupLauncherTab: tab => isStartupLauncherTab(tab, chrome), ownerOf, projectLiveTabTitles, isProtectedFavorite: () => false,
         createLittleArcWindowGeometry: () => ({}), createTransientWindowStore: () => ({ initialize: async () => {}, observe() {}, observeRemoved() {}, observeWindowRemoved() {},
