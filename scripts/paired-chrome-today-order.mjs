@@ -31,13 +31,15 @@ export async function clickTodayOrderSpace(page, spaceId, record = async () => {
 // Evaluated only in the disposable paired-run profile. These are persisted
 // inputs, NOT the worker's actual layoutPending/projection decision. No broad
 // storage read, pairing credentials, native mutation or recovery request.
-export async function readTodayOrderProjectionInputs() {
+export async function readTodayOrderProjectionInputs(scope) {
     const startedAt = Date.now();
-    const localKeys = ['spaceDurableTodayLayout', 'spaceTabSnapshot', 'spaceRankCheckpoint', 'spaceExplicitTodayCheckpoint'];
-    const sessionKeys = ['spaceExplicitTodayEpoch', 'spaceRecoveryCandidates', 'spaceGroupSplitDeferrals'];
-    const syncKeys = ['syncTabGroups', 'invertTabOrder', 'todayNewTabsAtTop'];
+    // A confirmed Move timeout needs only the sealed layout, not other snapshot/session fields.
+    const layoutOnly = scope === 'sealed-layout-only';
+    const localKeys = layoutOnly ? ['spaceDurableTodayLayout'] : ['spaceDurableTodayLayout', 'spaceTabSnapshot', 'spaceRankCheckpoint', 'spaceExplicitTodayCheckpoint'];
+    const sessionKeys = layoutOnly ? [] : ['spaceExplicitTodayEpoch', 'spaceRecoveryCandidates', 'spaceGroupSplitDeferrals'];
+    const syncKeys = layoutOnly ? [] : ['syncTabGroups', 'invertTabOrder', 'todayNewTabsAtTop'];
     const [local, session, sync] = await Promise.all([
-        chrome.storage.local.get(localKeys), chrome.storage.session.get(sessionKeys), chrome.storage.sync.get(syncKeys)
+        chrome.storage.local.get(localKeys), layoutOnly ? {} : chrome.storage.session.get(sessionKeys), layoutOnly ? {} : chrome.storage.sync.get(syncKeys)
     ]);
     const epoch = { kind: true, epoch: true, generation: true };
     const witness = { version: true, epoch, incarnation: true, transaction: true, windowId: true, spaceId: true, bookmarkFolderId: true };
