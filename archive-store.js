@@ -428,6 +428,9 @@ export class ArchiveStore {
             if (!tab || tab.id !== tabId || tab.windowId !== windowId || tab.url !== url
                 || tab.incognito || tab.pinned
                 || this.store.isGlobalTab(tab) || isStartupLauncherTab(tab) || owners.length !== 1 || owners[0].space.id !== spaceId) stale();
+            // The alarm must not close a page that Archive itself cannot reopen.
+            // This is an ineligible tab, not a failed sweep: later idle tabs still run.
+            if (automatic && !isReopenableArchiveUrl(tab.url)) throw autoRevoked;
             const pendingNavigation = tab.pendingUrl && tab.pendingUrl !== url;
             if (pendingNavigation && !(automatic && isStillIdle && owners[0].section === 'temporaryTabs')) stale();
             // Only the alarm supplies this cancellation guard. Joining a native
