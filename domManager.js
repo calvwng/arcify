@@ -5,6 +5,7 @@ import { appendSavedMovePicker } from './saved-space-move-ui.js';
 import { createContextMenuSession } from './context-menu-session.js';
 import { firstUnusedColor } from './space-colors.js';
 import { assertNotNativeSplit } from './native-split-safety.js';
+import { createArchivedLinkCopy, isCopyableArchivedLink } from './archive-copy-link.js';
 /**
  * DOMManager - Sidebar DOM manipulation and UI component management
  * 
@@ -424,7 +425,7 @@ export function showTabContextMenu(x, y, tab, isPinned, isBookmarkOnly, tabEleme
 
 // Each Space owns a separate physical popup. A close/reopen can start a new
 // read while the previous settings, archive view, or post-restore read is pending.
-const archivePopupRenders = new WeakMap();
+const archivePopupRenders = new WeakMap(), archiveCopyByDocument = new WeakMap();
 
 export async function showArchivedTabsPopup(activeSpaceId) {
     const spaceElement = document.querySelector(`[data-space-id="${activeSpaceId}"]`);
@@ -436,6 +437,15 @@ export async function showArchivedTabsPopup(activeSpaceId) {
     const current = () => popup.isConnected && archivePopupRenders.get(popup) === render;
     list.innerHTML = '';
     popup.querySelector('.archive-search-controls')?.remove();
+    popup.querySelector('.archive-copy-status')?.remove();
+    const copyStatus = document.createElement('p');
+    copyStatus.className = 'archive-copy-status';
+    copyStatus.setAttribute('role', 'status');
+    copyStatus.setAttribute('aria-live', 'polite');
+    popup.insertBefore(copyStatus, list);
+    // A document shares one clipboard operation across all physical popups.
+    if (!archiveCopyByDocument.has(document)) archiveCopyByDocument.set(document, createArchivedLinkCopy({ api: chrome, document }));
+    const copyArchivedLink = archiveCopyByDocument.get(document);
 
     // --- Archiving Controls ---
     let controls = popup.querySelector('.archiving-controls');
@@ -614,6 +624,26 @@ export async function showArchivedTabsPopup(activeSpaceId) {
             item.appendChild(favicon);
             item.appendChild(details);
             item.appendChild(restoreButton);
+            if (isCopyableArchivedLink(archivedTab.url)) {
+                const copyButton = document.createElement('button');
+                copyButton.type = 'button';
+                copyButton.className = 'tab-archive-copy';
+                copyButton.textContent = 'Copy';
+                copyButton.setAttribute('aria-label', 'Copy archived link');
+                copyButton.title = 'Copy archived link without reopening';
+                const expected = structuredClone(archivedTab);
+                const rowCurrent = () => current() && popup.classList.contains('visible') && spaceElement.classList.contains('active')
+                    && item.isConnected && list.contains(item) && !item.hidden && !restoring && copyButton.isConnected;
+                copyButton.addEventListener('click', e => {
+                    // This is not a restore gesture, even on keyboard activation.
+                    e.preventDefault(); e.stopPropagation();
+                    if (!e.isTrusted || !rowCurrent()) return;
+                    copyStatus.textContent = '';
+                    void copyArchivedLink({ expected, windowId: currentWindow.id, current: rowCurrent, trusted: true,
+                        status: text => { if (rowCurrent()) copyStatus.textContent = text; } });
+                });
+                item.appendChild(copyButton);
+            }
             list.appendChild(item);
             searchableRows.set(item, [archivedTab.name, archivedTab.url].map(value => typeof value === 'string' ? value.toLowerCase() : ''));
         });

@@ -1445,6 +1445,24 @@ h3 {
 .archive-search-input:disabled { opacity: 0.6; }
 .archive-search-status { margin: 0; min-height: 1em; font-size: 11px; color: var(--theme-panel-text, #444); }
 
+.tab-archive-copy {
+    flex-shrink: 0;
+    margin-left: 2px;
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    padding: 2px 5px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 0.75em;
+    cursor: pointer;
+}
+.tab-archive-copy:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+.archived-tabs-popup:not(.visible) .tab-archive-copy,
+.archived-tabs-popup:not(.visible) .archive-copy-status { display: none; }
+.archive-copy-status { margin: 0 8px 4px; font-size: 0.8em; color: inherit; }
+.archive-copy-status:empty { margin: 0; }
+
 .archived-tabs-list {
     overflow-y: scroll;
     scrollbar-width: none;

@@ -82,3 +82,26 @@ A continuous per-invocation event fence starts at native opening and lasts throu
 `tests/unit/spotlight-archive-actions.test.js` and `tests/unit/archive-intent-ui.test.js` exercise the actual worker and renderer modules together through DOM and paired mock Ports using the captured null-documentId sender shape. They cover eligibility refusals, exact session/window ownership, ambiguity, stale reads and away/back changes, native close/Port loss/reconnect, interrupted ACK, popup ownership and no mutation/focus effects. These tests are not native browser evidence: the hosted paired fixture must still prove the real Chrome native panel, source invariants and visibly open shared popup independently. Its mandatory Open Archive acceptance case remains required.
 
 Archive display timeout, rejected gesture, document loss, stale selection and uncertain native results are never replayed. Only confirmed archive consumption removes the selected entry. Full browser-restart native-ID reuse and saved pins/Favorites retain the original foundation protections.
+
+## Copy an archived link without reopening
+
+An archived HTTP(S) row has a separate **Copy** button (keyboard: focus **Copy
+archived link**, then Enter or Space). It copies the exact stored address,
+including query and fragment, to your local clipboard. It neither opens nor
+consumes the record, adds a bookmark, restores the old Space, or creates an
+archive claim. This is useful when saving a few important links without reopening
+pages. Credentialed URLs, internal browser pages and other unsupported addresses
+have no Copy button. Review copied content locally before sharing it.
+
+The current active Archive view and normal, focused window are checked at the
+explicit gesture. Raw local archive storage is read without ID migration or a
+write. Exactly one matching entry ID and an unchanged full record are required;
+a same-URL or same-title sibling never stands in. An archived row remains
+copyable even if its original Space no longer exists, since copying is not a
+restore. Observed archive changes, focus loss, detached/hidden rows and newer
+user input cancel a delayed pre-clipboard copy. One clipboard write is attempted;
+clipboard rejection is reported as unconfirmed and never replayed. If a different
+Copy gesture arrives while the first write is pending, it is explicitly refused;
+the older completion cannot imply the newer link was copied. No new
+permission, network request, worker mutation or restore authority is added. A
+change after the clipboard call begins cannot cancel that native call.

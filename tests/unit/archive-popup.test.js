@@ -122,3 +122,27 @@ test('empty archive is distinct from no matching rows; search is disabled and CS
     assert.match(css,/\.archived-tabs-list \.archived-item\[hidden\] \{ display: none !important; \}/);
     assert.match(css,/\.archived-tabs-popup:not\(\.visible\) \.archive-search-controls \{ display: none; \}/);
 });
+
+test('copy button is separate from restore, hidden/unsupported rows cannot copy, and successful exact clipboard copy is only local',async()=>{
+    const f=fixture();f.hooks.entries=[...searchRows(),{entry:{...entry('unsupported'),url:'chrome://settings/'},bookmarkFolderId:'folder'}];
+    const copies=[],listeners=()=>({addListener(){},removeListener(){}});
+    f.document.querySelector('[data-space-id="s"]').classList.add('space','active');
+    const popup=f.document.querySelector('.archived-tabs-popup');popup.classList.add('visible');
+    Object.defineProperties(f.document,{visibilityState:{value:'visible'},hidden:{value:false},hasFocus:{value:()=>true}});
+    chrome.extension={inIncognitoContext:false};chrome.windows={getCurrent:async()=>({id:10,type:'normal',focused:true,incognito:false}),onFocusChanged:listeners(),onRemoved:listeners()};
+    chrome.storage={onChanged:listeners(),local:{get:async key=>{assert.equal(key,'archivedTabs');return {archivedTabs:f.hooks.entries.map(record=>record.entry)};}}};
+    // Node 20 lacks the global Navigator that newer Node versions expose.
+    const previous=Object.getOwnPropertyDescriptor(globalThis,'navigator');
+    Object.defineProperty(globalThis,'navigator',{configurable:true,value:{clipboard:{writeText:async text=>copies.push(text)}}});
+    const mockTrustedClick=node=>{const e=new f.window.Event('click',{bubbles:true,cancelable:true});Object.defineProperty(e,'isTrusted',{value:true});node.dispatchEvent(e);};
+    try{
+        await showArchivedTabsPopup('s');const [one,two,other,unsupported]=f.list().children;
+        assert.equal(unsupported.querySelector('.tab-archive-copy'),null);assert.equal(two.querySelector('.tab-archive-copy').getAttribute('aria-label'),'Copy archived link');
+        f.click(two.querySelector('.tab-archive-copy'));await tick();assert.deepEqual(copies,[]);assert.deepEqual(f.requests,[]);
+        search(f,'twin');mockTrustedClick(one.querySelector('.tab-archive-copy'));await tick();assert.deepEqual(copies,[]);assert.deepEqual(f.requests,[]);
+        mockTrustedClick(two.querySelector('.tab-archive-copy'));await tick();assert.deepEqual(copies,[entry('two').url]);assert.deepEqual(f.requests,[]);assert.equal(f.views(),1);
+        assert.equal(f.document.querySelector('.archive-copy-status').textContent,'Copied archived link.');assert.equal(f.message().textContent,'');assert.deepEqual([...f.list().children],[one,two,other,unsupported]);
+        popup.classList.remove('visible');mockTrustedClick(two.querySelector('.tab-archive-copy'));await tick();assert.equal(copies.length,1);assert.deepEqual(f.requests,[]);
+        popup.classList.add('visible');await showArchivedTabsPopup('s');mockTrustedClick(two.querySelector('.tab-archive-copy'));await tick();assert.equal(copies.length,1);assert.deepEqual(f.requests,[]);
+    }finally{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;}
+});
