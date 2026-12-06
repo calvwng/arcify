@@ -6,7 +6,7 @@ The foundation described here serves the existing Arcify archive controls. The o
 
 `archivedTabs` remains an array readable by previous versions. Migration only adds random `entryId` values (or repairs invalid/duplicate IDs). Every existing row, timestamp, Space ID, unknown field, and array position survives; equal URLs are never merged by migration. Every copy of a duplicate ID is replaced so old references cannot choose an arbitrary survivor. Legacy Space-ID migration runs through the same writer and retains entry IDs.
 
-New additions preserve existing behavior: exact-URL deduplication across all Spaces, newest-first order, and a maximum of 100 entries. The popup remains global across Spaces. A restore creates an ordinary Today tab in the entry's original Space; the archive cannot reconstruct saved pin identity.
+New additions deduplicate only an exact URL in the same stable Space ID. Two Spaces can retain independent entries for the same URL and reopen either one by its own entry ID. This does not reconstruct rows skipped by older versions or rewrite existing duplicates. The 100-entry cap is still shared across Spaces, newest first (new insertion first on equal timestamps). If future-dated history fills all 100 slots, a new row that would fall outside the cap is not reported as archived and its native tab stays open. The popup remains global across Spaces. A restore creates an ordinary Today tab in the entry's original Space; the archive cannot reconstruct saved pin identity.
 
 ## Authoritative writer and entry points
 
@@ -55,7 +55,7 @@ The popup awaits `consumed: true` before removing the exact rendered row. Ambigu
 
 ## Verification
 
-`tests/unit/archive-store.test.js` exercises migration/older readers, global deduplication/cap, concurrent writers, exact same-URL identities, stale source/window/folder/Space, unsupported URLs, claim/create/receipt/assignment/consume/focus boundaries, lost responses, worker/full-browser restart, transient native-event fencing, receipt bounds and authenticated routing.
+`tests/unit/archive-store.test.js` exercises migration/older readers, per-Space exact-URL deduplication and the shared history cap, concurrent writers, exact same-URL identities, stale source/window/folder/Space, unsupported URLs, claim/create/receipt/assignment/consume/focus boundaries, lost responses, worker/full-browser restart, transient native-event fencing, receipt bounds and authenticated routing.
 
 `tests/unit/archive-popup.test.js` checks global rendering, same-URL rows, pending and repeated clicks, refusal/unknown outcomes, partial success, subsequent-row context refresh and detached responses. Existing SpaceStore, auto-archive/background and onboarding fixtures use the authoritative route. No local browser or publication is part of this foundation slice.
 

@@ -661,3 +661,26 @@ test('runtime pin opening waits for a never-rendered hidden Space and rejects su
         assert.equal(calls[0].spaceId, 'hidden-pin'); assert.equal(calls[0].bookmark.bookmarkId, 'pin-hidden-pin'); assert(calls[0].connected);
     } finally { BookmarkUtils.openBookmarkAsTab = open; beforeTree = null; }
 });
+
+test('unresolved saved twins remain under Pinned, separate from both exact closed bookmark rows and Today operations',async()=>{
+    await selectSession('alpha');await settled('alpha');
+    const id='saved-twin-membership', s=addStoredSpace(id);
+    s.spaceBookmarks=[9691,9692];s.temporaryTabs=[9693];
+    const url='https://same.invalid/read';
+    for(const [tabId,title] of [[9691,'One native document'],[9692,'Two native document'],[9693,'Ordinary Today']])
+        tabs.push({id:tabId,windowId:10,active:false,pinned:false,incognito:false,title,url});
+    folders.push({id:'saved-twin-a',parentId:s.bookmarkFolderId,title:'First bookmark',url},
+        {id:'saved-twin-b',parentId:s.bookmarkFolderId,title:'Second bookmark',url});
+    await publishSpaces();await selectSession(id);await settled(id);await wait(220);
+    const home=document.querySelector(`.space[data-space-id="${id}"]`);
+    const pinned=home.querySelector('[data-tab-type=pinned]'),today=home.querySelector('[data-tab-type=temporary]');
+    const rows=[...pinned.querySelectorAll('button.unresolved-saved-pin')];
+    assert.equal(rows.length,2);assert(rows.some(r=>r.textContent.includes('One native document')));
+    assert(rows.every(r=>!r.matches('.tab')&&!r.hasAttribute('data-tab-id')&&!r.hasAttribute('data-bookmark-id')));
+    assert.equal(pinned.querySelectorAll('.tab.bookmark-only').length,2);
+    assert.equal(today.querySelectorAll('.unresolved-saved-pin').length,0);
+    assert.deepEqual([...today.querySelectorAll('.tab[data-tab-id]')].map(n=>n.dataset.tabId),['9693']);
+    await onChanged.emit({ tabNameOverridesById: {newValue:{}} },'local');await wait(220);
+    assert.equal(pinned.querySelectorAll('button.unresolved-saved-pin').length,2);
+    await selectSession('alpha');await settled('alpha');
+});
