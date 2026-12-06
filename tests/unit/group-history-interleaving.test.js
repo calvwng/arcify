@@ -146,3 +146,10 @@ for (const timing of ['stable','extra-during-warm-reload']) test('one warm layou
 
     assert.deepEqual(await readDurableLayout(stored(f)),stored(f));
 });
+
+test('historical replay accepts four known artifacts only and does not treat arbitrary local JSON as browser evidence', async () => {
+    const { compareRecordedHistory } = await import('../../scripts/replay-group-history-checkpoints.mjs');
+    await assert.rejects(compareRecordedHistory([]), /all four original ZIPs/);
+    const fixture = new URL('../../package.json', import.meta.url);
+    await assert.rejects(compareRecordedHistory([fixture, fixture, fixture, fixture]), /Unknown artifact SHA-256/);
+});

@@ -28,6 +28,31 @@ Run `node --test tests/unit/group-history-interleaving.test.js`. Both arms use c
 
 In this model a unique extra native slot during a same-epoch warm initialization is **sufficient** for the first transition: `restoreDurableLayout` maps the old signature inside the larger live window and marks it as a subset. A later creation then takes the explicit-extra path. No pairing rotation or user Move is needed to demote the original record. After a synthetic rotation with no subsequent creation chain, the modeled window is **not** withheld in either arm. The initial mixed history alone is insufficient. This does not prove that a particular hosted run had exactly this timing.
 
+## What happens if just the historical ledger changes?
+
+We compared the sealed ledgers on either side of the seven sync-off creations without editing any recorded choice, override or retirement. Within each original run, the early and late target window had the same seven native IDs, committed URLs, indices, two saved-pin bindings, and five Today memberships/order. The browser identity epoch and generation changed between the observations.
+
+The offline replay calls the production explicit-witness restoration, layout initialization, layout restoration and native-group deferral predicate against disposable in-memory API responses. “Identity” means the **whole** witnessed prefix/rank checkpoint and the receipt-matched epoch, not the epoch token alone. Each cell was tested twice, with the early and late native/canonical readback; exchanging those readbacks made no difference.
+
+| Recorded sequence | Early identity + early ledger | Early identity + late ledger | Late identity + early ledger | Late identity + late ledger |
+| --- | --- | --- | --- | --- |
+| #101 failed; #142 failed | Allow | Allow | Allow | **Defer** |
+| #142 passed; #148 passed | Allow | Allow | Allow | Allow |
+
+All 32 endpoint runs retained canonical membership, all restored explicit witnesses and availability of both other windows. “Allow” means **not reserved by the layout guard**, not that Chrome executed a grouping call. The original artifacts separately record the actual browser outcomes.
+
+The intermediate controls matter. Holding the final, shortened window and late identity fixed, the pre-creation ledger allowed in all four runs; a ledger captured immediately after the **first** creation deferred in all four, as did the other intervening distinct ledgers. At the intermediate point the extra fixture tab was still legitimately part of the recorded history, so replaying it against the already-shortened window is **not** itself evidence of a defect. The divergence comes after cleanup/identity turnover: the green runs regain an ordinary, current seven-slot record while the red runs keep the mixed lineage. In the red first-creation comparison, the previously usable five-placement record has acquired a direct edge to a six-member creation record; its override list is still empty at that point. The final red endpoint also has the separate 13-override obstacle described above.
+
+**Limit of the comparison:** Early identity with late ledger (and vice versa) intentionally combines individually valid inputs whose rank fingerprints do **not** match. These are counterfactual predicate tests **after** canonical membership has been supplied, not complete recovery snapshots or safe state migrations. Even matched-time captures are not atomic or a dump of the running worker. The model assumes the matching receipt identity is accepted, has no worker-only pending creations/close observations or extra peer replay, and never applies a historical bundle to a real profile. Nothing here warrants reusing an old epoch or deleting history.
+
+For reproduction, download the four original artifacts linked above and run:
+
+```sh
+node scripts/replay-group-history-checkpoints.mjs red-101.zip green-142.zip red-142.zip green-148.zip
+```
+
+The script accepts them in any order, checks each ZIP against its registered SHA-256, refuses other inputs, and never downloads, starts Chrome or writes storage. It checks 32 endpoint combinations and nine distinct interim/initial ledgers per run. The earlier 38/49 failure still lacks this evidence; [the separate diagnostic](https://github.com/calvwng/arcify/pull/170) captures counts only if that particular failure recurs.
+
 ## Repair boundary
 
 - Do not retire the entire mixed cohort because one member closed, disregard newer user choices, globally remove override witnesses, infer ownership from an old epoch, or upgrade an equal-geometry subset to ordinary. The mixed history still covers live members; a later cold startup is a different ownership decision.
