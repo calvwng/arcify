@@ -118,7 +118,7 @@ and container restrictions were not treated as extension APIs or Arc parity.
 
 ## Dismiss a result message
 
-Use **Dismiss Favorites message** (the × button beside the result) to reclaim the
+Use **Dismiss sidebar message** (the × button beside the result) to reclaim the
 space below Favorites. It is a normal keyboard-focusable button: Tab to it and
 press Enter or Space. Dismissing affects only this sidebar's message; it does not
 remove Favorites, change your selected bookmarks, or retry an operation. A new

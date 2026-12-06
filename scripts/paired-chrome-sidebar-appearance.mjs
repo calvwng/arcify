@@ -44,7 +44,7 @@ export function readFavoritesNotice() {
     const visible = node => Boolean(node && !node.hidden && node.getClientRects().length && getComputedStyle(node).display !== 'none' && getComputedStyle(node).visibility === 'visible');
     return { exists: Boolean(wrapper && status && dismiss), wrapperVisible: visible(wrapper), wrapperHidden: wrapper?.hidden,
         text: status?.textContent, role: status?.getAttribute('role'), live: status?.getAttribute('aria-live'), atomic: status?.getAttribute('aria-atomic'),
-        dismissVisible: visible(dismiss), dismissTag: dismiss?.tagName, dismissName: dismiss?.getAttribute('aria-label'), dismissDisabled: dismiss?.disabled,
+        dismissVisible: visible(dismiss), dismissTag: dismiss?.tagName, dismissName: dismiss?.getAttribute('aria-label'), dismissTitle: dismiss?.getAttribute('title'), dismissDisabled: dismiss?.disabled,
         operation: Number(strip?.dataset.dropOperation || 0), busy: strip?.getAttribute('aria-busy'),
         selected: [...document.querySelectorAll('.space.active .tab.bookmark-selected')].map(node => node.dataset.bookmarkId),
         wrapperHeight: wrapper?.getBoundingClientRect().height, contentY: document.getElementById('spacesList')?.getBoundingClientRect().y,
@@ -54,7 +54,7 @@ export function readFavoritesNotice() {
 export function assertFavoritesResultVisible(state) {
     assert.equal(state.exists, true); assert.equal(state.wrapperVisible, true); assert.equal(state.wrapperHidden, false);
     assert.equal(state.dismissVisible, true); assert.equal(state.dismissTag, 'BUTTON'); assert.equal(state.dismissDisabled, false);
-    assert.equal(state.dismissName, 'Dismiss Favorites message'); assert(state.text?.trim());
+    assert.equal(state.dismissName, 'Dismiss sidebar message'); assert.equal(state.dismissTitle, 'Dismiss sidebar message'); assert(state.text?.trim());
     assert.equal(state.role, 'status'); assert.equal(state.live, 'polite'); assert.equal(state.atomic, 'true');
     assert.notEqual(state.busy, 'true'); assert(state.wrapperHeight > 0); return state;
 }
