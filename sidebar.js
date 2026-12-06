@@ -61,6 +61,7 @@ import { EditSessionRegistry } from './edit-sessions.js';
 import { isProtectedFavorite } from './favorite-safety.js';
 import { getTabRowAction } from './tab-row-action.js';
 import { createTabMenuActions } from './tab-menu-ui.js';
+import { createUnresolvedSavedPinRow } from './unresolved-saved-pin-row.js';
 import { selectWindowSpaceTabs, reconcileWindowPinOrder, mergeVisibleOrder, mergeCapturedTemporaryOrder, canonicalOrderFromDisplay, saveBookmarkOperation } from './sidebar-tabs.js';
 import { ownerOf } from './space-store.js';
 import { canCreateFolder, createFolder } from './folder-policy.js';
@@ -221,7 +222,9 @@ window.addEventListener('pagehide',()=>splitFocusConfirmationUI.begin());
 const splitPinRecoveryUI = createSplitPinRecoveryUI({ document, sendRequest: message => chrome.runtime.sendMessage(message),
     context: () => ({ windowId: currentWindow?.id, spaceId: activeSpaceId, bookmarkFolderId: spaces.find(s => s.id === activeSpaceId)?.bookmarkFolderId }),
     refresh: () => refreshCoordinator.invalidateBookmarks(), showStatus: showFavoritesStatus });
+const splitFeedbackScope = () => `${splitFocusNoticeFence()}:${spaces.find(s=>s.id===activeSpaceId)?.bookmarkFolderId}:${favoritesStatus.resultRevision}`;
 const splitPinAttachUI = createSplitPinAttachUI({ document, sendRequest: message => chrome.runtime.sendMessage(message),
+    getFeedbackScope: splitFeedbackScope,
     context: () => ({ windowId: currentWindow?.id, spaceId: activeSpaceId, bookmarkFolderId: spaces.find(s => s.id === activeSpaceId)?.bookmarkFolderId }),
     refresh: () => refreshCoordinator.invalidateBookmarks(), showStatus: showFavoritesStatus });
 function clearFavoritesPreview() {
@@ -842,10 +845,15 @@ async function initSidebar() {
             try {
                 const previousMembership = JSON.stringify([space.spaceBookmarks, space.temporaryTabs]);
                 const folder = await getSpaceBookmarkFolder(space);
-                const bound = await BookmarkUtils.matchTabsWithBookmarks(folder, space.id,
+                const verifiedOrUnresolvedPins = await BookmarkUtils.matchTabsWithBookmarks(folder, space.id,
                     Utils.setTabNameOverride.bind(Utils), Utils.setPinnedTabState.bind(Utils), null, Utils.getPinnedUrlKey.bind(Utils), currentWindow.id);
                 const previousPins = space.spaceBookmarks;
-                space.spaceBookmarks = reconcileWindowPinOrder(previousPins, bound, windowTabIds);
+                const liveHere=new Set((await chrome.tabs.query({windowId:currentWindow.id})).filter(t=>t.windowId===currentWindow.id).map(t=>t.id));
+                // A removed/attached tab must not lose saved membership or its
+                // exact binding because this panel started in a different strip.
+                if(previousPins.some(id=>windowTabIds.has(id)!==liveHere.has(id)))
+                    throw Error('Saved tabs moved to another window during recovery.');
+                space.spaceBookmarks = reconcileWindowPinOrder(previousPins, verifiedOrUnresolvedPins, liveHere);
                 space.temporaryTabs = [...new Set([...space.temporaryTabs, ...previousPins])].filter(id => !space.spaceBookmarks.includes(id));
                 membershipChanged ||= previousMembership !== JSON.stringify([space.spaceBookmarks, space.temporaryTabs]);
                 for (const id of previousPins) if (!space.spaceBookmarks.includes(id)) await Utils.removePinnedTabState(id, { preserveNativePinned: true });
@@ -2692,6 +2700,17 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
             continue;
         }
         if (representedPinnedTabIds.has(tabId)) continue;
+        if (space.spaceBookmarks.includes(tabId) && !pinnedStatesById[tabId]?.bookmarkId) {
+            // Never turn an unresolved saved member into a Today row with
+            // ordinary move/close commands or attach it to the first URL twin.
+            if (!retainedSaved) {
+                pinnedFragment.appendChild(createUnresolvedSavedPinRow(document,tab,{spaceId:space.id,
+                    folderId:space.bookmarkFolderId,windowId:currentWindow.id,
+                    isCurrent:()=>activeSpaceId===space.id&&currentWindow?.id===tab.windowId,onError:showFavoritesStatus}));
+                representedPinnedTabIds.add(tabId);
+            }
+            continue;
+        }
         const isFavoriteFallback = !treeAvailable && space.spaceBookmarks.includes(tabId);
         if (isFavoriteFallback) {
             tab.bookmarkId = pinnedStatesById[tabId]?.bookmarkId;
@@ -2739,7 +2758,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
         return false;
     }
     const restoreViewport = captureSidebarViewport(pinnedContainer.closest('.space-content'));
-    if (!retainedSaved) pinnedContainer.querySelectorAll('.tab, .folder, .bookmark-association-error').forEach(el => {
+    if (!retainedSaved) pinnedContainer.querySelectorAll('.tab, .folder, .bookmark-association-error, .unresolved-saved-pin').forEach(el => {
         disposeEditorsInElement(el);
         el.remove();
     });
@@ -3089,24 +3108,28 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, d
             if (splitPin) {
                 if (tabElement.dataset.splitBusy === 'true') return;
                 tabElement.dataset.splitBusy = 'true';
-                const attempt=splitFocusConfirmationUI.begin(),noticeFence=splitFocusNoticeFence();
+                const attempt=splitFocusConfirmationUI.begin(),noticeFence=splitFocusNoticeFence(),feedbackScope=splitFeedbackScope();
+                const current=()=>splitFocusConfirmationUI.isCurrent(attempt)&&document.visibilityState!=='hidden'&&noticeFence===splitFocusNoticeFence();
+                const ownsFeedback=()=>current()&&feedbackScope===splitFeedbackScope();
                 const space=spaces.find(s=>s.id===activeSpaceId);
                 const route={type:'splitPinAction',windowId:currentWindow.id,spaceId:space?.id,bookmarkFolderId:space?.bookmarkFolderId,bookmarkId:tabElement.dataset.bookmarkId};
                 try {
                     const result=await chrome.runtime.sendMessage({...route,action:'activate',deferFocusConfirmation:true});
                     if(!result?.success)throw new Error(result?.error||'Split View action was not confirmed. Check the sidebar before retrying.');
                     if(result.openReview){
-                        const current=()=>splitFocusConfirmationUI.isCurrent(attempt)&&document.visibilityState!=='hidden'&&noticeFence===splitFocusNoticeFence();
-                        if(current()) await splitPinAttachUI.open(route.bookmarkId,{route,result,current,done:async reply=>{
+                        if(current()) await splitPinAttachUI.open(route.bookmarkId,{route,result,current,done:async (reply,ownsSubmissionFeedback)=>{
                             if(!current())return;
-                            if(reply.confirmationToken&&reply.pendingMessage)splitFocusConfirmationUI.accept(attempt,route,noticeFence,reply);
-                            else await refreshActiveSpaceUI();
+                            if(reply.confirmationToken&&reply.pendingMessage){
+                                // A superseded read-only proof expires on its original deadline.
+                                // Its late pending notice must not remove a newer action's Undo.
+                                if(ownsSubmissionFeedback())splitFocusConfirmationUI.accept(attempt,route,noticeFence,reply);
+                            } else await refreshActiveSpaceUI();
                         }});
                     }else if(result.confirmationToken&&result.pendingMessage){
-                        if(document.visibilityState!=='hidden')splitFocusConfirmationUI.accept(attempt,route,noticeFence,result);
+                        if(ownsFeedback())splitFocusConfirmationUI.accept(attempt,route,noticeFence,result);
                     }else await refreshActiveSpaceUI();
                 }
-                catch (error) { showFavoritesStatus(error.message); }
+                catch (error) { if(ownsFeedback())showFavoritesStatus(error.message); }
                 finally { delete tabElement.dataset.splitBusy; }
                 return;
             }

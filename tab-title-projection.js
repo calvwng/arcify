@@ -7,6 +7,10 @@ export function projectTabTitle(tab, { overrides = {}, binding, bookmark, isSpac
     const pageTitle = tab.title || '';
     const alias = overrides[tab.id]?.name;
     if (isSpacePin) {
+        // A saved member with no identified bookmark must use its native title,
+        // including in Spotlight. A cached tab alias may have come from a
+        // historical URL guess. Do not delete it or change ordinary Today names.
+        if (!bookmark && !binding?.bookmarkId) return pageTitle;
         const pinnedUrl = bookmark?.url || binding?.pinnedUrl;
         const currentUrl = tab.url || tab.pendingUrl;
         if (pinnedUrl && currentUrl && Utils.getPinnedUrlKey(currentUrl) !== Utils.getPinnedUrlKey(pinnedUrl)) return pageTitle;

@@ -14,14 +14,14 @@ describe('Archive original-Space labels in the packaged sidebar', () => {
     afterEach(async () => { await browser?.close(); browser = null; });
     afterAll(async () => { if (server) await new Promise(resolve => server.close(resolve)); });
 
-    test.each(['Enter', 'Space'])('%s restores only the identically titled entry in the named Space', async key => {
+    test.each([['Enter', false], ['Space', false], ['Enter', true]])('%s restores the exact entry (same visible Space name: %s)', async (key, sharedName) => {
         const launch = await launchBrowserWithExtension();
         browser = launch.browser;
         const page = await createSpace(browser, launch.extensionId, 'Archive Work');
         // createSpace returns when its data is saved; the async sidebar switch can
         // still be in flight. Wait for the visible form to close before focusing
         // this extension tab, then require DOM and durable active Space to agree.
-        await page.waitForFunction(() => !document.querySelector('#addSpaceInputContainer')?.classList.contains('visible'));
+        await page.waitForFunction(() => !document.querySelector('#addSpaceInputContainer')?.classList.contains('visible'), { polling: 50 });
         await page.bringToFront();
         await page.waitForFunction(async () => {
             const shell = document.querySelector('.space.active');
@@ -43,8 +43,32 @@ describe('Archive original-Space labels in the packaged sidebar', () => {
                 spaceId: space.id, name: 'Same archived page', url, archivedAt: 1000 + index,
             }));
             await chrome.storage.local.set({ archivedTabs: entries });
-            return { sourceId: source.id, sourceName: source.name, destinationId: destination.id, destinationName: destination.name };
+            return { sourceId: source.id, sourceName: source.name, destinationId: destination.id, destinationName: destination.name,
+                destinationFolderId: destination.bookmarkFolderId };
         }, url);
+        let sourceLabel = `Original Space: ${fixture.sourceName}`, destinationLabel = `Original Space: ${fixture.destinationName}`;
+        let restoreTo = fixture.destinationName;
+        if (sharedName) {
+            // Native bookmark imports can create distinct folders with the same
+            // name despite the sidebar's duplicate-name guard. Don't edit Space
+            // records. Let ordinary discovery acquire the real folder rename.
+            await page.evaluate(async ({ destinationFolderId, sourceName }) => {
+                await chrome.bookmarks.update(destinationFolderId, { title: sourceName });
+                const result = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' });
+                if (!result.success) throw Error('Space rediscovery failed.');
+            }, fixture);
+            const positions = await page.waitForFunction(({ sourceId, destinationId, sourceName }) => {
+                const chips = [...document.querySelectorAll('#spaceSwitcher button[data-space-id]')];
+                const find = id => chips.findIndex(chip => chip.dataset.spaceId === id &&
+                    chip.querySelector('.space-switcher-name')?.textContent.trim() === sourceName);
+                const source = find(sourceId), destination = find(destinationId);
+                return source !== -1 && destination !== -1 && source !== destination ? [source + 1, destination + 1] : false;
+            }, { polling: 50 }, fixture);
+            const [sourceIndex, destIndex] = await positions.jsonValue(); await positions.dispose();
+            sourceLabel = `Original Space #${sourceIndex}: ${fixture.sourceName}`;
+            destinationLabel = `Original Space #${destIndex}: ${fixture.sourceName}`;
+            restoreTo = `sidebar Space ${destIndex}: ${fixture.sourceName}`;
+        }
         const shell = `.space[data-space-id="${fixture.sourceId}"]`;
         await page.waitForSelector(`${shell} .sidebar-button`, { visible: true });
         await page.focus(`${shell} .sidebar-button`);
@@ -54,8 +78,8 @@ describe('Archive original-Space labels in the packaged sidebar', () => {
         const chosen = `${list} [data-archive-entry-id="archive-chosen"] button`;
         await page.waitForSelector(chosen, { visible: true });
         expect(await page.$$eval(`${list} .archive-space-label`, nodes => nodes.map(node => node.textContent)))
-            .toEqual([`Original Space: ${fixture.sourceName}`, `Original Space: ${fixture.destinationName}`]);
-        const expectedName = `Restore Same archived page to ${fixture.destinationName}`;
+            .toEqual([sourceLabel, destinationLabel]);
+        const expectedName = `Restore Same archived page to ${restoreTo}`;
         expect(await page.$eval(chosen, button => button.getAttribute('aria-label'))).toBe(expectedName);
         await page.focus(chosen);
         expect(await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))).toBe(expectedName);

@@ -35,3 +35,5 @@ with Spotlight `019b527` passed all 39 full-suite cases, including these actions
 on Chrome 155.0.8059.39. Native sidebar-panel layout and Helium-specific manual
 acceptance remain outstanding; the menu module exercises ordinary sidebar tabs
 in a disposable CI profile.
+
+`Use Current URL for Pin` is also keyboard-accessible for a single open saved pin: focus its row, open the tab menu with Shift+F10, use the menu's arrow keys, and press Enter or Space on that action. This changes only the saved URL through the existing validated edit command; it does not navigate or reopen the live tab. Repeated keys or clicks while the action is pending do not submit it again.

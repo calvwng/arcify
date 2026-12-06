@@ -108,3 +108,23 @@ test('stale sidebar row fallback no longer chooses or reconstructs a first URL m
     assert.match(fallback, /Utils\.getArchiveView\(currentWindow\.id\)/); assert.match(fallback, /Open the archive and choose its entry/);
     assert.doesNotMatch(fallback, /restoreArchivedTab|chrome\.tabs\.create|chrome\.tabs\.update|pinnedTabState/);
 });
+
+test('distinct valid Spaces with the same displayed name use their current switcher positions, never as restore identity', async () => {
+    const f = fixture(), spaces = [
+        { id: 's', bookmarkFolderId: 'folder', name: 'Work' },
+        { id: 'third', bookmarkFolderId: 'third-folder', name: 'Personal' },
+        { id: 'another-space', bookmarkFolderId: 'another-folder', name: ' Work ' }
+    ];
+    const labels = () => [...f.list().querySelectorAll('.archive-space-label')].map(el => el.textContent);
+    await showArchivedTabsPopup('s', () => spaces);
+    assert.deepEqual(labels(), ['Original Space #1: Work', 'Original Space #3: Work']);
+    spaces.reverse();
+    await showArchivedTabsPopup('s', () => spaces);
+    assert.deepEqual(labels(), ['Original Space #3: Work', 'Original Space #1: Work']);
+    const selected = f.list().children[1].querySelector('button');
+    assert.equal(selected.getAttribute('aria-label'), 'Restore <b>Archived</b> to sidebar Space 1: Work');
+    f.click(selected); await tick();
+    assert.deepEqual(f.requests[0][0], entry('two', 'another-space'));
+    assert.equal(f.requests[0][1].bookmarkFolderId, 'another-folder');
+    assert.equal(f.list().children[0].dataset.archiveEntryId, 'one');
+});

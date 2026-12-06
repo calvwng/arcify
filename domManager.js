@@ -306,15 +306,36 @@ export function showTabContextMenu(x, y, tab, isPinned, isBookmarkOnly, tabEleme
             const replaceBookmarkUrlOption = document.createElement('div');
             replaceBookmarkUrlOption.className = 'context-menu-item';
             replaceBookmarkUrlOption.textContent = 'Use Current URL for Pin';
+            replaceBookmarkUrlOption.dataset.action = 'useCurrentUrl';
+            replaceBookmarkUrlOption.setAttribute('role', 'menuitem');
+            replaceBookmarkUrlOption.tabIndex = 0;
+            let replacing = false, keyboardRequest = false;
             replaceBookmarkUrlOption.addEventListener('click', async () => {
-                if (!session.active || !contextMenu.contains(replaceBookmarkUrlOption)) return;
+                if (replacing || !session.active || !contextMenu.contains(replaceBookmarkUrlOption)) return;
+                replacing = true;
+                const fromKeyboard = keyboardRequest;
+                keyboardRequest = false;
                 try {
                     await onReplaceBookmarkUrlWithCurrent(tab, tabElement);
                 } catch (e) {
                     Logger.warn('[ContextMenu] Failed to replace bookmark URL with current URL:', e);
                 } finally {
+                    // Restore only the still-connected menu's exact keyboard
+                    // origin, never a replacement row or a later focus owner.
+                    if (fromKeyboard && session.active && document.activeElement === replaceBookmarkUrlOption && tabElement.isConnected) {
+                        tabElement.focus({ preventScroll: true });
+                    }
                     closeMenu();
                 }
+            });
+            replaceBookmarkUrlOption.addEventListener('keydown', event => {
+                if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey ||
+                    event.shiftKey || !['Enter', ' '].includes(event.key)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (event.repeat || replacing || !session.active || !contextMenu.contains(replaceBookmarkUrlOption)) return;
+                keyboardRequest = true;
+                replaceBookmarkUrlOption.click();
             });
             contextMenu.appendChild(replaceBookmarkUrlOption);
         }
@@ -404,19 +425,27 @@ export function showTabContextMenu(x, y, tab, isPinned, isBookmarkOnly, tabEleme
 // archived descriptor's Space and folder identify one sidebar Space. Never use
 // this index to authorize a reopen or change the archived entry sent to the store.
 function archiveSpaceLabels(spaces) {
-    const byId = new Map(), seenFolders = new Set(), sharedFolders = new Set();
-    for (const space of Array.isArray(spaces) ? spaces : []) {
+    const byId = new Map(), seenFolders = new Set(), sharedFolders = new Set(), nameCounts = new Map();
+    const ordered = Array.isArray(spaces) ? spaces : [];
+    // This is the same ordered Space list the switcher renders. Positions are
+    // temporary display hints for repeated names, never operation identifiers.
+    for (const [index, space] of ordered.entries()) {
         if (!space) continue;
+        const name = typeof space.name === 'string' ? space.name.trim() : '';
+        if (name) {
+            const key = name.toLowerCase();
+            nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+        }
         if (typeof space.id === 'string' && space.id) {
-            byId.set(space.id, byId.has(space.id) ? null : space);
+            byId.set(space.id, byId.has(space.id) ? null : { folder: space.bookmarkFolderId, name, position: index + 1 });
         }
         if (seenFolders.has(space.bookmarkFolderId)) sharedFolders.add(space.bookmarkFolderId);
         seenFolders.add(space.bookmarkFolderId);
     }
     return (spaceId, folderId) => {
-        const space = byId.get(spaceId);
-        return typeof folderId === 'string' && folderId && space?.bookmarkFolderId === folderId
-            && !sharedFolders.has(folderId) && typeof space.name === 'string' ? space.name.trim() : '';
+        const row = byId.get(spaceId);
+        if (typeof folderId !== 'string' || !folderId || !row?.name || row.folder !== folderId || sharedFolders.has(folderId)) return null;
+        return { name: row.name, position: nameCounts.get(row.name.toLowerCase()) === 1 ? null : row.position };
     };
 }
 
@@ -502,14 +531,18 @@ export async function showArchivedTabsPopup(activeSpaceId, getSpaces = () => [])
     } else {
         message.textContent = '';
         list.style.display = 'block';
-        const originalSpaceName = archiveSpaceLabels(getSpaces());
+        const originalSpace = archiveSpaceLabels(getSpaces());
         allArchived.forEach(({ entry: archivedTab, bookmarkFolderId }) => {
             const item = document.createElement('div');
             item.className = 'tab archived-item';
             item.dataset.archiveEntryId = archivedTab.entryId;
             const title = typeof archivedTab.name === 'string' && archivedTab.name.trim() ? archivedTab.name : (archivedTab.url || 'Archived tab');
-            const spaceName = originalSpaceName(archivedTab.spaceId, bookmarkFolderId);
-            const spaceLabel = spaceName ? `Original Space: ${spaceName}` : 'Original Space: unknown';
+            const space = originalSpace(archivedTab.spaceId, bookmarkFolderId);
+            // Put duplicate-name positions before potentially long titles so a
+            // narrow sidebar need not show the entire row to distinguish them.
+            const spaceLabel = space?.position ? `Original Space #${space.position}: ${space.name}`
+                : `Original Space: ${space?.name || 'unknown'}`;
+            const restoreTo = space?.position ? `sidebar Space ${space.position}: ${space.name}` : space?.name;
             item.title = `${title}\n${archivedTab.url}\n${spaceLabel}\nArchived: ${new Date(archivedTab.archivedAt).toLocaleString()}`;
 
             const favicon = document.createElement('img');
@@ -532,8 +565,8 @@ export async function showArchivedTabsPopup(activeSpaceId, getSpaces = () => [])
             restoreButton.innerHTML = RESTORE_ICON;
             restoreButton.className = 'tab-restore';
             restoreButton.type = 'button';
-            restoreButton.setAttribute('aria-label', spaceName
-                ? `Restore ${title} to ${spaceName}` : `Restore ${title} (original Space unknown)`);
+            restoreButton.setAttribute('aria-label', restoreTo
+                ? `Restore ${title} to ${restoreTo}` : `Restore ${title} (original Space unknown)`);
             restoreButton.style.marginLeft = 'auto';
             let restoring = false;
             const requestId = crypto.randomUUID();

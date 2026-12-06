@@ -11,7 +11,7 @@ A Chrome extension that replicates Arc browser's tab management system, providin
 - Vertical tab management
 - [Persistent Space reordering with drag and keyboard controls](docs/space-ordering.md)
 - Tab grouping functionality
-- Keyboard shortcuts for quick access
+- [Keyboard shortcut reference and current browser assignments](docs/keyboard-shortcuts.md)
 - Bookmark integration
 - [Saved Favorites shared across Spaces and windows](docs/favorites-drop.md)
 - [Optional ordinary Favorite tabs and reload continuity](docs/ordinary-favorites.md)
