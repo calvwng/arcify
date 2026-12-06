@@ -32,6 +32,14 @@ python3 scripts/compare-bookmark-exports.py source.html scratch-export.html --fo
 
 Use a folder name that occurs exactly once in each export (it may appear in your shell history). Omit `--folder` to compare both complete trees, including wrappers. The checker never opens links, contacts a service, or changes either file. It compares saved titles, addresses, entry types and sibling order, including repeats and empty folders. It prints counts and the first differing **position**, not private titles or URLs. For the sample, `root/2/2` means the second child of Projects. Exit codes: 0 match, 1 difference, 2 not verified (including ambiguous folders or unsupported input). A match checks only the selected saved-link structure in the two files; it does not verify their provenance, enclosing folders, icons, dates, live tabs, or session state. This accepts common UTF-8 Netscape bookmark HTML, **not** Arc's Markdown export.
 
+**If different profiles both have a Space called Personal:** Do not choose the first matching name. Use two explicit paths when the enclosing folders differ, for example:
+
+```sh
+python3 scripts/compare-bookmark-exports.py source.html scratch-export.html --source-path "Profile A" "Personal" --scratch-path "Bookmarks bar" "Imported" "Personal"
+```
+
+Replace the example names with the exact folder sequence in each export, starting at its exported root. Give each folder name as one quoted argument; a slash inside a name is literal. The destination may have different enclosing folders, but the selected folder names must match. Missing steps or same-named siblings are **not verified**; the checker never chooses one by position. Names that look like command-line options may be refused also. A match means the selected folders have identical saved contents, not that the two profiles or their enclosing paths correspond. Check the intended profiles yourself. Names entered on the command line may remain in shell history.
+
 **For a by-hand sample:** Put “First” and “Second” at the same URL under one Space, with a nested folder and a third link between them. Add an empty folder, plus a link each under “Favorites” and “Today Tabs”. Pass only if titles, duplicates, parents and sibling order remain intact and no link was opened by discovery. If something differs, stop in the scratch profile; keep the original export and record the first changed path.
 
 ## If comparing Dia instead
