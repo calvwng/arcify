@@ -918,3 +918,106 @@ test('actual sidebar decorates an exact linked split without a new queue request
         await reset();
     }
 });
+
+test('the wired saved Split refresh cannot remove a newer Space reorder result and Undo', async () => {
+    await resetSpaces();
+    const recipeId='12345678-1234-4123-8123-123456789abc';
+    getNode('c').url=chrome.runtime.getURL(`saved-split.html#${recipeId}`);
+    local.splitPinsV1={version:1,destination:{spaceId:'alpha',parentId:'p'},
+        pins:[{recipeId,bookmarkId:'c',parentId:'p',phase:'committed'}]};
+    local.savedSplitRecipesV1=[{id:recipeId,name:'Pair',pages:[{url:'https://one.test/'},{url:'https://two.test/'}]}];
+    const originalCreate=document.createElement, originalQuery=chrome.tabs.query;
+    let openCalls=0, armed=false, rejectRefresh;
+    try {
+        document.createElement=function(tag,...args) {
+            const el=originalCreate.call(this,tag,...args);
+            if(tag==='dialog'){el.showModal=()=>{};el.close=()=>{};}
+            return el;
+        };
+        hooks.splitAction=message=>{
+            if(message.action==='activate')return {success:true,openReview:true,candidates:[],openNewToken:'once'};
+            if(message.action==='openNew'){assert.equal(message.candidateToken,'once');openCalls++;armed=true;return {success:true};}
+            return {success:true,pins:[{bookmarkId:'c',tabIds:[]}]};
+        };
+        chrome.tabs.query=function(query) {
+            if(armed && query.active && query.currentWindow) {
+                armed=false;
+                return new Promise((_,reject)=>{rejectRefresh=reject;});
+            }
+            return originalQuery.call(this,query);
+        };
+        await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged'});
+        await until(()=>row('c')?.classList.contains('split-pin'),'saved Split row');
+        drag(row('c'),'click',100,{button:0});
+        await until(()=>document.querySelector('[data-action="openNewSplit"]'),'open-new choice');
+        document.querySelector('[data-action="openNewSplit"]').click();
+        await until(()=>typeof rejectRefresh==='function','accepted Split awaiting actual sidebar refresh');
+        assert.equal(document.querySelector('.split-pin-recovery-dialog'),null);
+        drag(spaceChips()[2],'keydown',730,{key:'ArrowLeft',altKey:true,shiftKey:true});
+        const notice=document.getElementById('favoritesDropStatus'), undo=document.getElementById('generalUndo');
+        await until(()=>notice.textContent==='Space order updated.'&&!undo.hidden,'newer Space result and Undo');
+        rejectRefresh(Error('fixture: superseded Split refresh failed'));
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(openCalls,1);
+        assert.equal(notice.textContent,'Space order updated.');
+        assert.equal(undo.hidden,false);
+    } finally {
+        document.createElement=originalCreate;chrome.tabs.query=originalQuery;hooks={};
+        delete local.splitPinsV1;delete local.savedSplitRecipesV1;
+        await reset();
+    }
+});
+
+for (const [route, superseded] of [['direct',true],['chooser',true],['direct-error',true],['direct',false],['chooser',false]]) {
+    test(`wired Split ${route} focus receipt ${superseded?'respects newer Undo':'continues its read-only confirmation'}`,async()=>{
+        await resetSpaces();
+        const id='12345678-1234-4123-8123-123456789abc';
+        getNode('c').url=chrome.runtime.getURL(`saved-split.html#${id}`);
+        local.splitPinsV1={version:1,destination:{spaceId:'alpha',parentId:'p'},pins:[{recipeId:id,bookmarkId:'c',parentId:'p',phase:'committed'}]};
+        local.savedSplitRecipesV1=[{id,name:'Pair',pages:[{url:'https://one.test/'},{url:'https://two.test/'}]}];
+        const make=document.createElement, calls=[];
+        let release;
+        try {
+            document.createElement=function(tag,...rest) {
+                const node=make.call(this,tag,...rest);
+                if(tag==='dialog'){node.showModal=()=>{};node.close=()=>{};}
+                return node;
+            };
+            hooks.splitAction=m=>{
+                calls.push(m.action);
+                if(m.action==='activate'&&route==='chooser')return {success:true,openReview:true,openNewToken:'no',candidates:[{candidateToken:'one',entries:[{tabId:1,index:0,title:'Pane',url:'https://one.test/'}]}]};
+                if(m.action===(route==='chooser'?'focusExisting':'activate')){
+                    assert.equal(m.deferFocusConfirmation,true);
+                    return new Promise(resolve=>{release=()=>resolve(route==='direct-error'?{success:false,error:'Unconfirmed old receipt.'}:{success:true,activeTabId:1,confirmationToken:'proof',pendingMessage:'Checking pair.',expiresAt:Date.now()+1000});});
+                }
+                if(m.action==='confirmFocus'){assert.equal(m.confirmationToken,'proof');return {success:true,confirmed:false};}
+                return {success:true,pins:[{bookmarkId:'c',tabIds:[]}]};
+            };
+            await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged'});
+            await until(()=>row('c')?.classList.contains('split-pin'),'saved Split row');
+            drag(row('c'),'click',100,{button:0});
+            if(route==='chooser'){
+                const focus=()=>[...document.querySelectorAll('.split-pin-recovery-dialog button')].find(b=>b.textContent==='Focus existing');
+                await until(focus,'choose existing pair');focus().click();
+            }
+            await until(()=>release,'deferred receipt');
+            const notice=document.getElementById('favoritesDropStatus'),undo=document.getElementById('generalUndo');
+            if(superseded){
+                drag(spaceChips()[2],'keydown',730,{key:'ArrowLeft',altKey:true,shiftKey:true});
+                await until(()=>notice.textContent==='Space order updated.'&&!undo.hidden,'real Space reorder and Undo');
+            }
+            release();
+            await new Promise(resolve=>setImmediate(resolve));
+            if(superseded){
+                assert.equal(notice.textContent,'Space order updated.');assert.equal(undo.hidden,false);
+            }else{
+                await until(()=>notice.textContent==="Couldn't confirm focus on this split. No new tabs were opened.",'observed current read-only confirmation');
+            }
+            assert.equal(calls.filter(a=>a==='confirmFocus').length,superseded?0:1);
+            assert.equal(calls.filter(a=>a==='activate').length,1);
+            assert.equal(calls.filter(a=>a==='focusExisting').length,route==='chooser'?1:0);
+        }finally{
+            document.createElement=make;hooks={};delete local.splitPinsV1;delete local.savedSplitRecipesV1;await reset();
+        }
+    });
+}

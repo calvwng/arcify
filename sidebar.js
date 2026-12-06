@@ -222,7 +222,9 @@ window.addEventListener('pagehide',()=>splitFocusConfirmationUI.begin());
 const splitPinRecoveryUI = createSplitPinRecoveryUI({ document, sendRequest: message => chrome.runtime.sendMessage(message),
     context: () => ({ windowId: currentWindow?.id, spaceId: activeSpaceId, bookmarkFolderId: spaces.find(s => s.id === activeSpaceId)?.bookmarkFolderId }),
     refresh: () => refreshCoordinator.invalidateBookmarks(), showStatus: showFavoritesStatus });
+const splitFeedbackScope = () => `${splitFocusNoticeFence()}:${spaces.find(s=>s.id===activeSpaceId)?.bookmarkFolderId}:${favoritesStatus.resultRevision}`;
 const splitPinAttachUI = createSplitPinAttachUI({ document, sendRequest: message => chrome.runtime.sendMessage(message),
+    getFeedbackScope: splitFeedbackScope,
     context: () => ({ windowId: currentWindow?.id, spaceId: activeSpaceId, bookmarkFolderId: spaces.find(s => s.id === activeSpaceId)?.bookmarkFolderId }),
     refresh: () => refreshCoordinator.invalidateBookmarks(), showStatus: showFavoritesStatus });
 function clearFavoritesPreview() {
@@ -3106,24 +3108,28 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, d
             if (splitPin) {
                 if (tabElement.dataset.splitBusy === 'true') return;
                 tabElement.dataset.splitBusy = 'true';
-                const attempt=splitFocusConfirmationUI.begin(),noticeFence=splitFocusNoticeFence();
+                const attempt=splitFocusConfirmationUI.begin(),noticeFence=splitFocusNoticeFence(),feedbackScope=splitFeedbackScope();
+                const current=()=>splitFocusConfirmationUI.isCurrent(attempt)&&document.visibilityState!=='hidden'&&noticeFence===splitFocusNoticeFence();
+                const ownsFeedback=()=>current()&&feedbackScope===splitFeedbackScope();
                 const space=spaces.find(s=>s.id===activeSpaceId);
                 const route={type:'splitPinAction',windowId:currentWindow.id,spaceId:space?.id,bookmarkFolderId:space?.bookmarkFolderId,bookmarkId:tabElement.dataset.bookmarkId};
                 try {
                     const result=await chrome.runtime.sendMessage({...route,action:'activate',deferFocusConfirmation:true});
                     if(!result?.success)throw new Error(result?.error||'Split View action was not confirmed. Check the sidebar before retrying.');
                     if(result.openReview){
-                        const current=()=>splitFocusConfirmationUI.isCurrent(attempt)&&document.visibilityState!=='hidden'&&noticeFence===splitFocusNoticeFence();
-                        if(current()) await splitPinAttachUI.open(route.bookmarkId,{route,result,current,done:async reply=>{
+                        if(current()) await splitPinAttachUI.open(route.bookmarkId,{route,result,current,done:async (reply,ownsSubmissionFeedback)=>{
                             if(!current())return;
-                            if(reply.confirmationToken&&reply.pendingMessage)splitFocusConfirmationUI.accept(attempt,route,noticeFence,reply);
-                            else await refreshActiveSpaceUI();
+                            if(reply.confirmationToken&&reply.pendingMessage){
+                                // A superseded read-only proof expires on its original deadline.
+                                // Its late pending notice must not remove a newer action's Undo.
+                                if(ownsSubmissionFeedback())splitFocusConfirmationUI.accept(attempt,route,noticeFence,reply);
+                            } else await refreshActiveSpaceUI();
                         }});
                     }else if(result.confirmationToken&&result.pendingMessage){
-                        if(document.visibilityState!=='hidden')splitFocusConfirmationUI.accept(attempt,route,noticeFence,result);
+                        if(ownsFeedback())splitFocusConfirmationUI.accept(attempt,route,noticeFence,result);
                     }else await refreshActiveSpaceUI();
                 }
-                catch (error) { showFavoritesStatus(error.message); }
+                catch (error) { if(ownsFeedback())showFavoritesStatus(error.message); }
                 finally { delete tabElement.dataset.splitBusy; }
                 return;
             }
