@@ -20,6 +20,79 @@ export function folderBrowseReady(panel, title) {
         (panel.heading === title || panel.heading?.endsWith(` / ${title}`)) && panel.buttons.includes('Back to search'));
 }
 
+// Spotlight may replace every result button as asynchronous providers arrive.
+// Observe frames before any input; do not click or retry a retained result handle.
+async function findStableFolderBrowse({ title, query, pathSuffixes }) {
+    const selector = '[data-testid="spotlight-result"]';
+    const matches = () => [...document.querySelectorAll(selector)].filter(el =>
+        el.querySelector('.arcify-spotlight-result-title')?.textContent === `Browse ${title}`);
+    const candidates = matches(), row = candidates.length === 1 ? candidates[0] : null;
+    if (!row) return false;
+    const measure = () => {
+        const current = matches();
+        if (document.visibilityState !== 'visible' || !document.hasFocus() || !row.isConnected
+            || current.length !== 1 || current[0] !== row || row.tagName !== 'BUTTON' || row.disabled
+            || !row.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || row.closest('[inert],[hidden]')
+            || row.dataset.resultType !== 'bookmark-folder-action'
+            || row.querySelector('.arcify-spotlight-result-action')?.textContent !== 'Browse folder'
+            || document.querySelector('[data-testid="spotlight-input"]')?.value !== query) return null;
+        const path = row.querySelector('.arcify-spotlight-result-url')?.textContent;
+        if (!path || !pathSuffixes.some(suffix => path === suffix || path.endsWith(' / ' + suffix))) return null;
+        const { left, top, width, height } = row.getBoundingClientRect();
+        const x = left + width / 2, y = top + height / 2;
+        if (width < 1 || height < 1 || ![x,y,width,height].every(Number.isFinite)
+            || !row.contains(document.elementFromPoint(x,y))) return null;
+        return { x, y, width, height, path };
+    };
+    row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const first = measure(); if (!first) return false;
+    const same = (a,b) => b && Object.keys(a).every(key => a[key] === b[key]);
+    for (let i = 0; i < 2; i++) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        if (!same(first, measure())) return false;
+    }
+    // Bind this particular DOM node, not just a title. A replacement before or
+    // during mouse dispatch invalidates the receipt even if its label matches.
+    const events = [];
+    const observe = event => events.push({
+        type: event.type, trusted: event.isTrusted, primary: event.button === 0 && event.pointerType === 'mouse'
+            && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
+            && (event.type !== 'click' || event.detail === 1),
+        exact: Boolean(same(first, measure()) && row.contains(event.target)
+            && row.contains(document.elementFromPoint(event.clientX, event.clientY)))
+    });
+    // Several readiness samples can overlap. Only the retained proof may
+    // attach listeners, once, outside waitForFunction's polling callback.
+    let armed = false;
+    return {
+        arm: () => {
+            if (armed || !same(first, measure())) return null;
+            for (const type of ['pointerdown','click']) document.addEventListener(type, observe, true);
+            armed = true;
+            return { x: first.x, y: first.y };
+        },
+        finish: () => {
+            if (armed) for (const type of ['pointerdown','click']) document.removeEventListener(type, observe, true);
+            return events;
+        }
+    };
+}
+export async function clickFolderBrowseOnce(page, expected) {
+    const proof = await page.waitForFunction(findStableFolderBrowse, { timeout: 10000, polling: 50 }, expected);
+    let failure, events;
+    try {
+        const point = await proof.evaluate(p => p.arm());
+        assert(point, 'Exact folder row changed before the single pointer action.');
+        await page.mouse.click(point.x, point.y);
+    } catch (error) { failure = error; }
+    try { events = await proof.evaluate(p => p.finish()); } catch (error) { failure ||= error; }
+    try { await proof.dispose(); } catch (error) { failure ||= error; }
+    if (failure) throw failure;
+    assert.deepEqual(events, ['pointerdown','click'].map(type => ({ type, trusted: true, primary: true, exact: true })),
+        'One genuine primary pointer activation must reach the same unique folder result.');
+    return events;
+}
+
 export function assertOwnedEmptySpace(space, rootId, closedHelperId) {
     assert.equal(space.bookmarkFolderId, rootId, 'Cleanup requires exact fixture Space root.');
     assert([...space.spaceBookmarks, ...space.temporaryTabs].every(id => id === closedHelperId),
@@ -65,13 +138,11 @@ export async function exerciseSpotlightFolders({ apiPage, newTabPage, ui, screen
         }));
     };
     const waitBrowse = title => poll(() => helper.page.evaluate(readFolderPanel), panel => folderBrowseReady(panel, title), `exact folder browse panel ${title}`);
-    const browse = async (title, query = `open ${title}`) => {
+    const browse = async (title, pathSuffixes, query = `open ${title}`) => {
         await search(helper.page, query);
-        await helper.page.waitForFunction(title => [...document.querySelectorAll('[data-testid="spotlight-result"]')].some(row => row.querySelector('.arcify-spotlight-result-title')?.textContent === `Browse ${title}`), {}, title);
-        await ui(helper.page, `Browse exact folder ${title}`, () => clickFreshResult(async () => {
-            const handle = await helper.page.evaluateHandle(title => [...document.querySelectorAll('[data-testid="spotlight-result"]')].find(row => row.querySelector('.arcify-spotlight-result-title')?.textContent === `Browse ${title}`), title);
-            assert(handle.asElement()); return handle.asElement();
-        }));
+        const input = await ui(helper.page, `Browse exact folder ${title}`, () =>
+            clickFolderBrowseOnce(helper.page, { title, pathSuffixes, query }));
+        (evidence.browseInputs ||= []).push({ title, input });
         await waitBrowse(title);
     };
     const saveName = async title => {
@@ -88,7 +159,8 @@ export async function exerciseSpotlightFolders({ apiPage, newTabPage, ui, screen
         await local({ action: 'activate', windowId, spaceId: spaces[0].id });
         const parent = await create(roots[0], `Projects ${nonce}`), nested = await create(parent.id, `Areas ${nonce}`);
         helper = await newTabPage(`chrome-extension://${spotlightId}/newtab.html`, windowId);
-        await browse(nested.title, `open Ares ${nonce}`);
+        const folderPath = location => [root.title, `Folder ${location} ${nonce}`, parent.title, nested.title].join(' / ');
+        await browse(nested.title, [folderPath('Source')], `open Ares ${nonce}`);
         assert.match(await helper.page.$eval('.spotlight-folder-panel h3', el => el.textContent), new RegExp(`Projects ${nonce} / Areas ${nonce}$`));
         assert.equal((await apiPage.evaluate(() => chrome.tabs.query({}))).length, before.tabs.length + 1, 'Browsing must not bulk-open child tabs.');
         await checkpoint('fuzzy-nested-browse');
@@ -134,7 +206,10 @@ export async function exerciseSpotlightFolders({ apiPage, newTabPage, ui, screen
         await waitBrowse(parent.title);
         await checkpoint('cross-space-move');
         await button('Back to search');
-        await browse(nested.title);
+        // Search can still display the previous source path. Do not wait for
+        // the expected destination path to appear: the opened panel must resolve
+        // current native ancestry even when the user clicked the older result.
+        await browse(nested.title, [folderPath('Source'), folderPath('Destination')]);
         assert.match(await helper.page.$eval('.spotlight-folder-panel h3', el => el.textContent), new RegExp(`Folder Destination ${nonce} / Projects ${nonce} / Areas ${nonce}$`));
         await button('Back to search');
         await checkpoint('refreshed-destination-path');

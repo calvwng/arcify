@@ -109,7 +109,9 @@ const invalidateArchiveDisplay = () => { archiveDisplayRevision++; invalidateAct
 let pendingActiveSpaceId = null;
 let pendingSessionRevealSpaceId = null;
 let previousSpaceId = null;
-let isCreatingSpace = false;
+// Each creation owns one pause. Nested submissions must not resume native tab
+// handlers until the last creator has settled, including validation and errors.
+let pendingSpaceCreations = 0;
 let isOpeningBookmark = false;
 let isDraggingTab = false;
 let isDraggingSpace = false;
@@ -1435,7 +1437,7 @@ async function setActiveSpace(spaceId, updateTab = true) {
 async function createSpaceFromInactive(spaceName, tabToMove) {
     if (tabToMove?.id) assertNotNativeSplit(await chrome.tabs.get(tabToMove.id));
     Logger.log(`Creating inactive space "${spaceName}" with tab:`, tabToMove);
-    isCreatingSpace = true;
+    pendingSpaceCreations++;
     try {
         const arcifyFolder = await LocalStorage.getOrCreateArcifyFolder();
         const spaceFolders = await chrome.bookmarks.getChildren(arcifyFolder.id);
@@ -1491,7 +1493,7 @@ async function createSpaceFromInactive(spaceName, tabToMove) {
     } catch (error) {
         Logger.error(`Error creating space from inactive bookmark:`, error);
     } finally {
-        isCreatingSpace = false;
+        pendingSpaceCreations--;
     }
 }
 
@@ -3377,7 +3379,7 @@ async function createNewTab(callback = () => {}) {
 
 async function createNewSpace() {
     Logger.log('Creating new space... Button clicked');
-    isCreatingSpace = true;
+    pendingSpaceCreations++;
     try {
         const spaceNameInput = document.getElementById('newSpaceName');
         const spaceColorSelect = document.getElementById('spaceColor');
@@ -3427,7 +3429,6 @@ async function createNewSpace() {
         await saveSpaces();
         await setActiveSpace(space.id);
 
-        isCreatingSpace = false;
         // Reset the space creation UI and show space switcher
         const addSpaceBtn = document.getElementById('addSpaceBtn');
         const inputContainer = document.getElementById('addSpaceInputContainer');
@@ -3439,6 +3440,8 @@ async function createNewSpace() {
         spaceSwitcher.style.visibility = 'visible';
     } catch (error) {
         Logger.error('Error creating new space:', error);
+    } finally {
+        pendingSpaceCreations--;
     }
 }
 
@@ -3471,7 +3474,7 @@ async function cleanTemporaryTabs(spaceId) {
 }
 
 async function handleTabCreated(tab) {
-    if (!sidebarReady || isCreatingSpace || isOpeningBookmark || tab.pinned || tab.windowId !== currentWindow?.id) return;
+    if (!sidebarReady || pendingSpaceCreations > 0 || isOpeningBookmark || tab.pinned || tab.windowId !== currentWindow?.id) return;
     await pendingSpaceSaves;
     const next = await spaceRequest('get');
     await adoptStoredSpaces(next);
@@ -3694,7 +3697,7 @@ function handleTabActivated(activeInfo) {
     activationSequenceByWindow.set(activeInfo.windowId, activationSequence);
     const previousObservedTabId = observedActivationTabByWindow.get(activeInfo.windowId);
     observedActivationTabByWindow.set(activeInfo.windowId, activeInfo.tabId);
-    if (isCreatingSpace) {
+    if (pendingSpaceCreations > 0) {
         Logger.log('Skipping tab creation handler - space is being created');
         return;
     }
