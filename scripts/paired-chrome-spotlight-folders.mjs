@@ -54,15 +54,25 @@ export async function restoreFolderFixtureFocus({ expected, known, read, focusOn
         const dual = values => values.length === 2 && values.includes(previous) && values.includes(requested);
         assert(dual(sample.focused), 'Unexpected focused-window mismatch; no retry.');
         const deadline = now() + settleMs, maxReads = 20;
-        let lastEvents = [], targetSeen = false;
+        // A separate native red (same dual-focus first sample) recorded exactly
+        // target then WINDOW_ID_NONE at the identical performance timestamp.
+        // Do not infer uninterrupted focus from that receipt. Admit only this
+        // exact first two-event shape and require two consecutive exact target
+        // readbacks in the original passive budget; any later away event fails.
+        const sameTickNone = sample.events.length === 2 && sample.events[0].id === requested &&
+            sample.events[1].id === -1 && sample.events[0].atMs === sample.events[1].atMs;
+        receipt.sameTickNoneObserved = sameTickNone;
+        let lastEvents = [], targetSeen = false, exactReads = 0;
         const inspect = current => {
             validateFocusSample(current, known, requested);
             assert(dual(current.focused) || equalIds(current.focused, expected), 'Unexpected focused set during passive convergence.');
             assert(current.events.length >= lastEvents.length && lastEvents.every((e,i) =>
                 current.events[i].id === e.id && current.events[i].atMs === e.atMs), 'Native focus event receipt changed.');
-            for (const entry of current.events.slice(lastEvents.length)) {
+            for (let index = lastEvents.length; index < current.events.length; index++) {
+                const entry = current.events[index];
                 assert(entry.id === previous || entry.id === -1 || entry.id === requested, 'Unexpected native focus transition.');
-                assert(!targetSeen || entry.id === requested, 'Focus moved away after the requested target was observed.');
+                const initialSameTickNone = sameTickNone && lastEvents.length === 0 && index === 1 && entry.id === -1;
+                assert(!targetSeen || entry.id === requested || initialSameTickNone, 'Focus moved away after the requested target was observed.');
                 if (entry.id === requested) targetSeen = true;
             }
             lastEvents = current.events;
@@ -84,7 +94,13 @@ export async function restoreFolderFixtureFocus({ expected, known, read, focusOn
             } finally { clearTimeout(timer); }
             receipt.last = sample; receipt.passiveReads++;
             if (now() > deadline) break;
-            if (inspect(sample)) { receipt.mode = 'observed-exact-convergence'; return receipt; }
+            if (inspect(sample)) {
+                if (!sameTickNone || ++exactReads === 2) {
+                    receipt.mode = sameTickNone ? 'observed-exact-convergence-after-same-tick-none' : 'observed-exact-convergence'; return receipt;
+                }
+            } else if (sameTickNone && exactReads) {
+                throw new Error('Exact restored focus returned to dual after the same-timestamp sentinel. Nothing was replayed.');
+            }
         }
         throw timeoutError();
     } finally { retain(structuredClone(receipt)); }
