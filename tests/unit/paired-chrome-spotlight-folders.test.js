@@ -208,6 +208,37 @@ test('focus bits alone cannot repair a red without native target-focus receipt; 
     }
 });
 
+// Exact first dual receipt shape retained in #196 synthetic native red:
+// target and no-window sentinel were adjacent at the same performance tick.
+const sameTickNoneSample = (focused, extra = []) => ({ ...focusSample(focused),
+    events:[{id:42,atMs:10},{id:-1,atMs:10},...extra] });
+
+test('the observed same-timestamp trailing focus sentinel only permits two exact passive target readbacks', async()=>{
+    const f=await driveFocus([prior(),sameTickNoneSample([30,42]),sameTickNoneSample([42]),sameTickNoneSample([42])],{settleMs:500});
+    assert.ifError(f.error);assert.deepEqual(f.focuses,[42]);assert.equal(f.receipt.sameTickNoneObserved,true);
+    assert.equal(f.receipt.mode,'observed-exact-convergence-after-same-tick-none');assert.equal(f.receipt.passiveReads,2);
+    assert.deepEqual(f.receipt.last.focused,[42]);assert.deepEqual(f.receipt.first.events,[{id:42,atMs:10},{id:-1,atMs:10}]);
+});
+
+test('same-timestamp exception is limited to the exact first two-event receipt and does not admit unstable or late focus', async()=>{
+    for(const [label,samples,opts] of [
+        ['different timestamp',[prior(),dual([42,-1]),focusSample([42],[42,-1])],{}],
+        ['extra initial event',[prior(),sameTickNoneSample([30,42],[{id:42,atMs:10}])],{}],
+        ['sentinel after first sample',[prior(),dual([42]),sameTickNoneSample([42])],{}],
+        ['later sentinel',[prior(),sameTickNoneSample([30,42]),sameTickNoneSample([42],[{id:-1,atMs:11}])],{}],
+        ['later identical timestamp sentinel',[prior(),sameTickNoneSample([30,42]),sameTickNoneSample([42],[{id:-1,atMs:10}])],{}],
+        ['other-window event',[prior(),sameTickNoneSample([30,42]),sameTickNoneSample([42],[{id:30,atMs:11}])],{}],
+        ['unknown-window event',[prior(),sameTickNoneSample([30,42]),sameTickNoneSample([42],[{id:45,atMs:11}])],{}],
+        ['zero focused',[prior(),sameTickNoneSample([30,42]),sameTickNoneSample([])],{}],
+        ['first exact then dual',[prior(),sameTickNoneSample([30,42]),sameTickNoneSample([42]),sameTickNoneSample([30,42])],{settleMs:500}],
+        ['only one exact within bound',[prior(),sameTickNoneSample([30,42]),sameTickNoneSample([42])],{settleMs:200}],
+        ['late exact first',[prior(),sameTickNoneSample([30,42]),sameTickNoneSample([42])],{lateRead:true}],
+    ]) {
+        const f=await driveFocus(samples,opts);assert(f.error,label);assert.deepEqual(f.focuses,[42],label);
+        assert.equal(f.receipt.mode,'not-settled',label);assert(f.receipt.passiveReads<=20,label);
+    }
+});
+
 test('native focus observer uses exactly one update; records post-request events and cleans listener', async t=>{
     const {installFolderFocusObservation,readFolderFocusObservation,requestFolderFixtureFocus,stopFolderFocusObservation}=await import('../../scripts/paired-chrome-spotlight-folders.mjs');
     const desc=Object.getOwnPropertyDescriptor(globalThis,'chrome'),listeners=new Set(),updates=[];
