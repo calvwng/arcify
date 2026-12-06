@@ -64,6 +64,7 @@ jobs:
           test -f dist/background.js
           test -f dist/sidebar.js
           test -f dist/sidebar.html
+          python3 scripts/test-compare-bookmark-exports.py
           python3 scripts/test-verify-package.py
           GITHUB_SHA="$(git rev-parse HEAD)" python3 scripts/verify-package.py arcify-extension.zip dist manifest.json > package-receipt.json
           test -s package-receipt.json
