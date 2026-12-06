@@ -795,6 +795,69 @@ describe('Keyboard Shortcuts', () => {
       }
     });
 
+    test('plain Space-switcher navigation focuses chips without switching or reordering', async () => {
+      const chipSelector = '#spaceSwitcher button[data-space-id]';
+      try {
+        let count = await sidebarPage.evaluate(selector => document.querySelectorAll(selector).length, chipSelector);
+        while (count < 3) {
+          await sidebarPage.close();
+          sidebarPage = await createSpace(browser, extensionId, `Keyboard Navigation ${count}`);
+          await sidebarPage.waitForFunction(previous => document.querySelectorAll('#spaceSwitcher button[data-space-id]').length > previous,
+            { polling: 50, timeout: 10000 }, count);
+          count = await sidebarPage.evaluate(selector => document.querySelectorAll(selector).length, chipSelector);
+        }
+        // Wait for the actual persisted active Space, not just the chip paint.
+        await sidebarPage.waitForFunction(async () => {
+          const active = document.querySelector('#spaceSwitcher button[aria-current=true]');
+          const owner = await chrome.windows.getCurrent();
+          const { activeSpaces = {} } = await chrome.storage.session.get('activeSpaces');
+          return active && active.dataset.spaceId === activeSpaces[owner.id];
+        }, { polling: 50, timeout: 10000 });
+        const snapshot = () => sidebarPage.evaluate(async () => {
+          const chips = [...document.querySelectorAll('#spaceSwitcher button[data-space-id]')];
+          const owner = await chrome.windows.getCurrent();
+          const { activeSpaces = {} } = await chrome.storage.session.get('activeSpaces');
+          const { spaces = [] } = await chrome.storage.local.get('spaces');
+          return { order: chips.map(chip => chip.dataset.spaceId),
+            displayedActive: chips.filter(chip => chip.getAttribute('aria-current') === 'true').map(chip => chip.dataset.spaceId),
+            storedActive: activeSpaces[owner.id], storedOrder: spaces.map(space => space.id) };
+        });
+        const before = await snapshot();
+        expect(before.order.length).toBeGreaterThanOrEqual(3);
+        expect(new Set(before.order).size).toBe(before.order.length);
+        const [first, second] = before.order;
+        const last = before.order.at(-1);
+        expect(before.displayedActive).toEqual([before.storedActive]);
+        await sidebarPage.bringToFront();
+        await sidebarPage.evaluate(() => {
+          const strip = document.getElementById('spaceSwitcher');
+          window.__spaceChipKeyReceipt = [];
+          strip.addEventListener('keydown', event => {
+            window.__spaceChipKeyReceipt.push({ key: event.key, trusted: event.isTrusted, source: event.target.dataset.spaceId });
+          }, true);
+          strip.querySelector('button[data-space-id]').focus();
+        });
+        const sequence = [
+          ['ArrowLeft', first, first], ['ArrowRight', first, second],
+          ['End', second, last], ['ArrowRight', last, last],
+          ['Home', last, first]
+        ];
+        for (const [key, source, destination] of sequence) {
+          await sidebarPage.waitForFunction(id => document.activeElement?.matches('#spaceSwitcher button[data-space-id]') &&
+            document.activeElement.dataset.spaceId === id, { polling: 50, timeout: 3000 }, source);
+          await sidebarPage.keyboard.press(key);
+          await sidebarPage.waitForFunction(id => document.activeElement?.matches('#spaceSwitcher button[data-space-id]') &&
+            document.activeElement.dataset.spaceId === id, { polling: 50, timeout: 3000 }, destination);
+          expect(await snapshot()).toEqual(before);
+        }
+        expect(await sidebarPage.evaluate(() => window.__spaceChipKeyReceipt))
+          .toEqual(sequence.map(([key, source]) => ({ key, source, trusted: true })));
+      } catch (error) {
+        await takeScreenshotOnFailure(sidebarPage, 'space-switcher-focus-navigation-failure');
+        throw error;
+      }
+    }, 120000);
+
     test('should have keyboard-accessible tab close buttons', async () => {
       try {
         logTestStep('Testing tab close button keyboard accessibility...');
