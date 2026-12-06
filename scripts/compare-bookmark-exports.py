@@ -126,6 +126,32 @@ def select(rows, name):
     return matches[0]
 
 
+def select_path(rows, parts):
+    # Start at the exported root. Every step must be an exact, unique
+    # direct-child folder. A differently named profile wrapper on either
+    # side is an intentional user-supplied boundary, never inferred.
+    for depth, part in enumerate(parts, 1):
+        matches = [children for kind, title, children in rows if kind == 'folder' and title == part]
+        if len(matches) != 1:
+            raise Unsupported(f'path step {depth}: expected exactly one direct-child folder; found {len(matches)}')
+        rows = matches[0]
+    return rows
+
+
+class Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error('repeated selection')
+        setattr(namespace, self.dest, values)
+
+
+class PrivateArgumentParser(argparse.ArgumentParser):
+    def error(self, _message):
+        # argparse's default error includes unrecognized values, potentially
+        # folder names or local paths. Help still describes the valid forms.
+        self.exit(2, 'NOT VERIFIED: invalid command arguments; use --help for usage.\n')
+
+
 def counts(rows):
     links, dirs = 0, 0
     for kind, _, value in rows:
@@ -158,11 +184,20 @@ def difference(left, right, path='root'):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = PrivateArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('source', type=Path)
     parser.add_argument('scratch', type=Path)
-    parser.add_argument('--folder', help='Compare children of this exact, unique folder in both exports, ignoring outer wrappers.')
+    parser.add_argument('--folder', action=Once, help='Compare children of this exact, unique folder in both exports, ignoring outer wrappers.')
+    parser.add_argument('--source-path', action=Once, nargs='+', metavar='FOLDER', help='Exact direct-child folder names from the source root, in order.')
+    parser.add_argument('--scratch-path', action=Once, nargs='+', metavar='FOLDER', help='Corresponding direct-child folder names from the scratch root, in order.')
     args = parser.parse_args()
+    if (args.source_path is None) != (args.scratch_path is None) or (
+            args.source_path is not None and args.folder is not None):
+        print('NOT VERIFIED: supply both paths together, without --folder.', file=sys.stderr)
+        return 2
+    if args.source_path and args.source_path[-1] != args.scratch_path[-1]:
+        print('NOT VERIFIED: the selected folders must have the same final name.', file=sys.stderr)
+        return 2
     try:
         if args.source.samefile(args.scratch):
             raise Unsupported('select two separate files, not the same file twice')
@@ -172,9 +207,10 @@ def main():
         print(f'NOT VERIFIED: {err}', file=sys.stderr)
         return 2
     selected = []
-    for label, path in [('source', args.source), ('scratch', args.scratch)]:
+    for label, path, parts in [('source', args.source, args.source_path), ('scratch', args.scratch, args.scratch_path)]:
         try:
-            selected.append(select(read(path), args.folder))
+            rows = read(path)
+            selected.append(select_path(rows, parts) if parts else select(rows, args.folder))
         except (Unsupported, OSError) as err:
             reason = err if isinstance(err, Unsupported) else 'cannot read file'
             print(f'NOT VERIFIED: {label}: {reason}', file=sys.stderr)

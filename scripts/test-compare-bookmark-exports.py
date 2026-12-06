@@ -70,6 +70,42 @@ class ExportComparison(unittest.TestCase):
             code, out = self.run_files(SAMPLE, b, '--folder', SPACE)
             self.assertEqual(code, 2); self.assertIn(f'found {n}', out)
 
+    def test_explicit_source_and_scratch_paths_disambiguate_multiple_profiles(self):
+        def document(groups):
+            def nested(title, children):
+                return '<DT><H3>' + title + '</H3><DL>' + children + '</DL>'
+            return '<!DOCTYPE NETSCAPE-Bookmark-file-1><DL>' + ''.join(
+                nested(profile, nested('Personal', '<DT><A HREF="' + url + '">' + label + '</A>'))
+                for profile, label, url in groups) + '</DL>'
+        a = document([('Profile A', SECRET, SAME), ('Profile B', 'Different', 'https://example.test/two')])
+        b = document([('Imported A', SECRET, SAME), ('Imported B', 'Different', 'https://example.test/two')])
+        self.assertEqual(self.run_files(a, b, '--folder', 'Personal')[0], 2)
+        args = ('--source-path', 'Profile A', 'Personal', '--scratch-path', 'Imported A', 'Personal')
+        code, out = self.run_files(a, b, *args)
+        self.assertEqual(code, 0); self.assertIn('1 link, 0 folders', out)
+        self.assertEqual(self.run_files(a, b, *args[:-2], 'Imported B', 'Personal')[0], 1)
+        self.assertEqual(self.run_files(a.replace('Profile A', 'Source / One'), b, '--source-path', 'Source / One',
+                                       'Personal', '--scratch-path', 'Imported A', 'Personal')[0], 0)
+        # Repeated sibling names and non-child matches must not pick an arbitrary destination.
+        other = '<DT><H3>Personal</H3><DL></DL>'
+        duplicate_child = b.replace('</DL></DL>', '</DL>' + other + '</DL>', 1)
+        self.assertEqual(self.run_files(a, duplicate_child, *args)[0], 2)
+        ambiguous = b.replace('Imported B', 'Imported A')
+        self.assertEqual(self.run_files(a, ambiguous, *args)[0], 2)
+        self.assertEqual(self.run_files(a, b, '--source-path', 'Profile A', 'Missing', 'Personal',
+                                       '--scratch-path', 'Imported A', 'Personal')[0], 2)
+        self.assertEqual(self.run_files(a, b, '--source-path', 'Profile A',
+                                       '--scratch-path', 'Imported A')[0], 2)
+
+    def test_path_modes_are_explicit_and_do_not_echo_private_names(self):
+        for args in [('--source-path', SECRET), ('--scratch-path', SECRET),
+                     ('--folder', SPACE, '--source-path', SECRET, '--scratch-path', SECRET),
+                     ('--misspelled-option', SECRET), ('--folder', SECRET, '--folder', SPACE),
+                     ('--source-path', SPACE, '--scratch-path', SPACE, '--scratch-path', SPACE)]:
+            code, out = self.run_files(SAMPLE, SAMPLE, *args)
+            self.assertEqual(code, 2)
+            self.assertIn('NOT VERIFIED', out)
+
     def test_unsupported_format_not_reported_as_empty_match(self):
         for bad in ['', '# Arc Data Export', '<html></html>', SAMPLE[:SAMPLE.rfind('</DL>')], SAMPLE.replace('<DT><A ', '<DT><HR><A ', 1),
                     SAMPLE.replace('<DT><A ', '<DT><A HREF="extra" ', 1), b'\xff\xfe',
