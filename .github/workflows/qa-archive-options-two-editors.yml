@@ -1,0 +1,75 @@
+name: Options stale editor native comparison
+on:
+  pull_request:
+    branches: [fix/archive-options-opt-in-dec06]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/archive-options-two-editors-dec06'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Compare exact old and new Options with the same independently launched test
+        shell: bash
+        env:
+          CI: 'true'
+          BASE: dd7feeaba6a5a37781a7ec4fd1c87affe0c3ffe5
+          PRODUCT: 252fa45874ded1deaddf4ea92ce39a25d1b0184c
+          QA: ${{ github.event.pull_request.head.sha }}
+          NODE_OPTIONS: --experimental-vm-modules
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$QA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          test "$(git rev-parse "$PRODUCT^")" = "$BASE"
+          test "$(git diff --name-only "$PRODUCT" HEAD)" = '.github/workflows/qa-archive-options-two-editors.yml'
+          test "$(git rev-parse "$PRODUCT^{tree}")" = 'af823b6056b2cee9372ff1ccb9e20324c6ae97a4'
+          test "$(git rev-parse "$BASE^{tree}")" = '649886ea14a0b8870440e6bd953b36751a8171a4'
+          spec=tests/e2e/archive-settings-ownership.test.js
+          for arm in base candidate; do
+            ref="$PRODUCT"; if test "$arm" = base; then ref="$BASE"; fi
+            dir="$RUNNER_TEMP/$arm"; git worktree add --detach "$dir" "$ref"
+            if test "$arm" = base; then git show "$PRODUCT:$spec" > "$dir/$spec"; fi
+            test "$(git hash-object "$dir/$spec")" = "$(git rev-parse "$PRODUCT:$spec")"
+            ( cd "$dir"
+              npm ci
+              npm run build
+              sha256sum dist/options.js
+              code=0
+              node node_modules/jest/bin/jest.js --config jest.config.js --runInBand --runTestsByPath "$spec" --json --outputFile="$RUNNER_TEMP/$arm.json" || code=$?
+              if test "$arm" = base; then test "$code" = 1; else test "$code" = 0; fi
+            )
+          done
+          node --input-type=module <<'JS'
+          import {readFileSync} from 'node:fs';
+          import assert from 'node:assert/strict';
+          const report=arm=>JSON.parse(readFileSync(process.env.RUNNER_TEMP+'/'+arm+'.json','utf8'));
+          const before=report('base'), after=report('candidate');
+          assert.equal(before.numTotalTests,1); assert.equal(before.numFailedTests,1); assert.equal(before.numRuntimeErrorTestSuites,0);
+          const test=before.testResults[0].assertionResults[0];assert.equal(test.status,'failed');assert.equal(test.failureMessages.length,1);
+          const message=test.failureMessages[0].replace(/\x1b\[[0-9;]*m/g,'');
+          // Require a completed comparison with the exact opposite configuration.
+          // A timeout, launch failure, lost event, or different mismatch never confirms the old defect.
+          for(const segment of ['-   "autoArchiveEnabled": false','+   "autoArchiveEnabled": true','-   "autoArchiveIdleMinutes": 1440','+   "autoArchiveIdleMinutes": 360']) assert(message.includes(segment),message);
+          assert.equal(after.numTotalTests,1);assert.equal(after.numPassedTests,1);assert.equal(after.numFailedTests,0);
+          console.log('Confirmed: original reenables cleanup and replaces 1440 with 360, candidate keeps false and 1440; fresh-editor explicit opt-in still works.');
+          JS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: native-options-comparison
+          path: |
+            ${{ runner.temp }}/base.json
+            ${{ runner.temp }}/candidate.json
+          retention-days: 7
+          if-no-files-found: warn
