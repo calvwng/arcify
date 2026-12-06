@@ -120,14 +120,114 @@ export async function observeTodayOrderGroupConsole(existingSession) {
     return { snapshot: () => structuredClone({ ...evidence, sessionDetached: session.detached === true }), close };
 }
 
+// Read-only listener in the already-open disposable companion page. It is
+// scoped to the first native browser-API creation with grouping on. No raw
+// URL/title content, native query, controller command or worker attachment.
+export function installTodayOrderCreationEvents({ observerId, deadline, windowId, expectedUrl, baselineIds }) {
+    const normalId = value => Number.isSafeInteger(value) && value > 0;
+    const unavailable = reason => ({ source: 'existing-page-native-creation-events', status: 'unavailable', reason });
+    if (typeof observerId !== 'string' || !Number.isFinite(deadline) || Date.now() > deadline
+        || !normalId(windowId) || typeof expectedUrl !== 'string'
+        || !/^http:\/\/127\.0\.0\.1:\d{1,5}\/today-order\/[a-f0-9]{32}\/source$/.test(expectedUrl)
+        || !Array.isArray(baselineIds) || baselineIds.length > 256 || !baselineIds.every(normalId)
+        || new Set(baselineIds).size !== baselineIds.length) return unavailable('scope-or-deadline');
+    if (globalThis.__todayOrderCreationObserver) return unavailable('observer-already-present');
+    const baseline = new Set(baselineIds), tracked = new Set(), registrations = [];
+    const trace = { source: 'existing-page-native-creation-events', status: 'listening', targetWindowId: windowId,
+        startedAt: Date.now(), events: [], dropped: 0, overflow: false, listenerClosed: false,
+        absenceIsNotProof: true, productReceiptNotObserved: true };
+    let timer, closed = false;
+    function stop(status) {
+        if (closed) return;
+        closed = true; clearTimeout(timer);
+        let cleanupFailed = false;
+        for (const [event, listener] of registrations.splice(0)) try { event.removeListener(listener); } catch { cleanupFailed = true; }
+        trace.listenerClosed = !cleanupFailed;
+        trace.status = cleanupFailed ? 'cleanup-unconfirmed' : status;
+        trace.finishedAt = Date.now();
+    }
+    function remember(id) {
+        if (!normalId(id)) return false;
+        if (!tracked.has(id) && tracked.size >= 16) { trace.overflow = true; return false; }
+        tracked.add(id); return true;
+    }
+    function record(value) {
+        if (closed) return;
+        if (trace.events.length >= 64) { trace.overflow = true; trace.dropped = Math.min(trace.dropped + 1, 1000000); return; }
+        trace.events.push({ sequence: trace.events.length + 1, ...value });
+    }
+    const kind = value => value === expectedUrl ? 'expected'
+        : value === undefined || value === null || value === '' ? 'absent'
+        : /^(?:about:blank|chrome:\/\/(?:newtab|new-tab-page)\/?)$/.test(value) ? 'blank-or-newtab' : 'other';
+    const native = tab => ({ id: tab.id, windowId: normalId(tab.windowId) ? tab.windowId : null,
+        baseline: baseline.has(tab.id), committed: kind(tab.url), pending: kind(tab.pendingUrl),
+        status: ['loading','complete','unloaded'].includes(tab.status) ? tab.status : 'unknown',
+        pinned: typeof tab.pinned === 'boolean' ? tab.pinned : null, incognito: typeof tab.incognito === 'boolean' ? tab.incognito : null,
+        split: Number.isInteger(tab.splitViewId) ? tab.splitViewId >= 0 : null });
+    const inScope = (id, target) => normalId(id) && (target === windowId || tracked.has(id));
+    const created = tab => { if (inScope(tab?.id, tab?.windowId) && remember(tab.id)) record({ event: 'created', ...native(tab) }); };
+    const updated = (id, change, tab) => {
+        if (!tab || tab.id !== id || !inScope(id, tab.windowId) || baseline.has(id) && !tracked.has(id)) return;
+        const fields = ['url','pendingUrl','status','pinned','splitViewId'].filter(key => Object.hasOwn(change || {}, key));
+        if (fields.length && remember(id)) record({ event: 'updated', fields, ...native(tab) });
+    };
+    const removed = (id, info) => { if (inScope(id, info?.windowId) && remember(id)) record({ event: 'removed', id,
+        windowId: normalId(info?.windowId) ? info.windowId : null, baseline: baseline.has(id), closingWindow: info?.isWindowClosing === true }); };
+    const replaced = (added, removed) => {
+        if (!normalId(added) || !normalId(removed) || !tracked.has(added) && !tracked.has(removed)
+            && !baseline.has(added) && !baseline.has(removed)) return;
+        if (remember(added) && remember(removed)) record({ event: 'replaced', added, removed });
+    };
+    const detached = (id, info) => { if (inScope(id, info?.oldWindowId) && remember(id)) record({ event: 'detached', id,
+        windowId: normalId(info?.oldWindowId) ? info.oldWindowId : null, baseline: baseline.has(id) }); };
+    const attached = (id, info) => { if (inScope(id, info?.newWindowId) && remember(id)) record({ event: 'attached', id,
+        windowId: normalId(info?.newWindowId) ? info.newWindowId : null, baseline: baseline.has(id) }); };
+    try {
+        for (const [name, listener] of [['onCreated',created],['onUpdated',updated],['onRemoved',removed],
+            ['onReplaced',replaced],['onDetached',detached],['onAttached',attached]]) {
+            const event = chrome.tabs[name];
+            if (!event?.addListener || !event.removeListener) throw Error('missing-event');
+            registrations.push([event, listener]); event.addListener(listener);
+        }
+        globalThis.__todayOrderCreationObserver = { observerId, trace, stop };
+        // Cleanup deadline is diagnostic-only, not an acceptance wait or retry.
+        timer = setTimeout(() => stop('diagnostic-expired'), 30000);
+        return { source: trace.source, status: 'listening' };
+    } catch {
+        stop('setup-unavailable');
+        if (globalThis.__todayOrderCreationObserver?.observerId === observerId) delete globalThis.__todayOrderCreationObserver;
+        return unavailable('registration');
+    }
+}
+export function finishTodayOrderCreationEvents(observerId) {
+    const entry = globalThis.__todayOrderCreationObserver;
+    if (!entry || entry.observerId !== observerId) return { source: 'existing-page-native-creation-events', status: 'unavailable', reason: 'no-matching-observer' };
+    entry.stop('finished'); delete globalThis.__todayOrderCreationObserver;
+    return entry.trace;
+}
+export async function observeTodayOrderNativeCreation(page, scope) {
+    const observerId = randomBytes(16).toString('hex'), deadline = Date.now() + 1000;
+    const setup = await passiveCapture(() => page.evaluate(installTodayOrderCreationEvents, { ...scope, observerId, deadline }));
+    // Finish even when setup acknowledgement timed out: the in-page absolute
+    // deadline prevents a late install, and the self-cleanup bounds any
+    // listener whose response was lost. Never infer a complete start from it.
+    return { finish: async () => {
+        const observed = await passiveCapture(() => page.evaluate(finishTodayOrderCreationEvents, observerId));
+        if (observed?.unavailable) return { source: 'existing-page-native-creation-events', status: 'unavailable', reason: 'finish-failed' };
+        return { ...observed, setupConfirmed: setup?.status === 'listening',
+            setupStatus: setup?.status === 'listening' ? 'confirmed' : setup?.unavailable ? 'ack-unavailable' : 'unavailable' };
+    } };
+}
+
 export async function observeTodayOrderCreation({ phase, before, read, action, poll, assertCreated, onResult, onObservation,
-    captureInputs, observeConsole, record }) {
+    captureInputs, observeConsole, observeNativeEvents, record }) {
     const attempt = { phase, before: structuredClone(before), source: 'passive-creation-diagnostic', observations: 0 };
-    let consoleObserver;
+    let consoleObserver, nativeObserver;
     const emit = async stage => { try { await record(stage, structuredClone(attempt)); } catch (error) { attempt.recordError = diagnosticError(error); } };
     try {
         try { consoleObserver = await observeConsole(); } catch (error) { attempt.consoleUnavailable = diagnosticError(error); }
         attempt.inputsBefore = await passiveCapture(captureInputs);
+        if (observeNativeEvents) try { nativeObserver = await observeNativeEvents(); } catch { attempt.nativeCreationEvents = { source: 'existing-page-native-creation-events', status: 'unavailable', reason: 'setup-failed' }; }
         await emit('creation-attempt-started');
         const result = await action(); onResult(result);
         // Reuse the original poll reads: snapshot() may enter the controller.
@@ -153,6 +253,7 @@ export async function observeTodayOrderCreation({ phase, before, read, action, p
     } catch (error) { attempt.outcome = 'failed'; attempt.error = diagnosticError(error); throw error; }
     finally {
         attempt.inputsAfter = await passiveCapture(captureInputs);
+        if (nativeObserver) try { attempt.nativeCreationEvents = await nativeObserver.finish(); } catch { attempt.nativeCreationEvents = { source: 'existing-page-native-creation-events', status: 'unavailable', reason: 'finish-failed' }; }
         try { consoleObserver?.close(); attempt.console = consoleObserver?.snapshot(); }
         catch (error) { attempt.consoleUnavailable = diagnosticError(error); }
         await emit('creation-attempt-finished');
@@ -359,6 +460,8 @@ export async function exerciseTodayCreationOrder({ apiPage, nativeSidebar, pageF
         const after = await observeTodayOrderCreation({ phase, before, read, action, poll,
             captureInputs: () => apiPage.evaluate(readTodayOrderProjectionInputs),
             observeConsole: groupSync ? observeGroupConsole : () => observeTodayOrderGroupConsole(null), record: checkpoint,
+            observeNativeEvents: groupSync && phase === 'browser-api-standalone-top'
+                ? () => observeTodayOrderNativeCreation(peerPage, { windowId, expectedUrl, baselineIds: before.tabs.filter(tab => tab.windowId === windowId).map(tab => tab.id) }) : undefined,
             onResult: result => { if (Number.isInteger(result?.id || result?.tabId)) owned.add(result.id || result.tabId); },
             onObservation: state => { for (const tab of state.tabs.filter(tab => !before.tabs.some(old => old.id === tab.id))) owned.add(tab.id); },
             assertCreated: state => assertTodayCreated(before, state, { ...request(), atTop, afterTabId, requireOpener, activate, expectedUrl }) });

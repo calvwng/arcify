@@ -4,7 +4,7 @@ import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 import { target, pinned, today, baseIds, makeTab, baseline, reload, events, opened, pinKeys, owns } from '../fixtures/group-history-interleaving.js';
 import { explicitTodayEpochs } from '../../explicit-today-ownership.js';
-import { pendingLayoutWindowIds } from '../../durable-today-layout.js';
+import { DURABLE_LAYOUT_KEY, sealDurableLayout, readDurableLayout, layoutRetired, pendingLayoutWindowIds } from '../../durable-today-layout.js';
 import { moveTodayTabsToSpace } from '../../today-move-store.js';
 
 const originals=new Set([...baseIds,301]);
@@ -70,4 +70,37 @@ test('opt-in CLI rejects local paths without printing names or raw records', () 
     assert.equal(result.status,1);
     assert.equal(result.stdout,'');
     assert.equal(result.stderr.trim(),'Historical replay refused an input or failed an invariant. No path or record details were printed.');
+});
+
+// Synthetic old-epoch rival history, not a replay of an actual browser. The
+// matching control preserves five authenticated current Today witnesses and
+// exact saved pins; only the sealed target history differs. Production
+// onCreated, track, persistence and native projection paths run unmodified.
+for(const mode of ['current-full','old-epoch-pending-only'])test(`observed creation authority depends on a current cohort: ${mode}`,async()=>{
+    const f=await baseline();f.sync.syncTabGroups=true;f.sync.todayNewTabsAtTop=true;
+    const before=await readDurableLayout(f.local[DURABLE_LAYOUT_KEY]);assert(before);
+    if(mode==='old-epoch-pending-only'){
+        const original=before.cohorts.find(c=>c.binding?.windowId===target),old=structuredClone(original);
+        Object.assign(old,{contextSubset:true,explicitOnly:true,choiceRevision:before.revision+1});
+        old.binding.epoch={kind:'browser',epoch:'older-browser-token',generation:'older-pair-generation'};
+        const rival=structuredClone(old);rival.id='ambiguous-rival-cohort';
+        f.local[DURABLE_LAYOUT_KEY]=await sealDurableLayout(before.revision+1,[...before.cohorts.filter(c=>c.id!==original.id),old,rival],before.snapshotProof);
+    }
+    delete f.session.spaceSession;const s=await reload(f);
+    assert.equal(f.tabs.filter(t=>t.windowId===target&&owns(s,t)).length,5);
+    const live=s.durableLayout.cohorts.filter(c=>c.binding?.windowId===target&&!layoutRetired(s.durableLayout,c)&&!s.layoutPending.has(c.id));
+    assert.equal(live.length,mode==='current-full'?1:0);
+    assert.equal(pendingLayoutWindowIds(s,f.tabs,await explicitTodayEpochs(s)).has(target),mode==='old-epoch-pending-only');
+    await assertUnaffectedMembership(f,s);
+    events();s.install();await s.chain;s.active[target]='target';
+    const t=makeTab(201,7,'unique-standalone-new');f.tabs.push(t);
+    const event=chrome.tabs.onCreated.emit(t);
+    const captured=s.layoutObservedCreations?.has(t.id)===true;
+    await event;await s.chain;
+    const owners=s.spaces.filter(x=>x.temporaryTabs.includes(t.id)||x.spaceBookmarks.includes(t.id)),records=f.local.spaceTabSnapshot.filter(x=>x.tabId===t.id);
+    assert.equal(owners.length,1);assert.equal(owners[0].id,'target');assert.equal(records.length,1);
+    assert.equal(captured,mode==='current-full');assert.equal(owns(s,t),mode==='current-full');
+    assert.equal(t.groupId>=0,mode==='current-full');
+    assert.equal(pendingLayoutWindowIds(s,f.tabs,await explicitTodayEpochs(s)).has(target),mode==='old-epoch-pending-only');
+    await assertUnaffectedMembership(f,s);
 });
