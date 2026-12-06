@@ -40,6 +40,7 @@ import { exerciseBookmarkMultiSelection, assertNativeDragSourceStable } from './
 import assert from 'node:assert/strict';
 import { createPairedChromeRunReport, beginPairedChromeCase, assertPairedChromeRunPassed } from './paired-chrome-run-plan.mjs';
 import { createServer } from 'node:http';
+import { createLayoutTransitionObserver } from './paired-chrome-layout-transition.mjs';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -185,7 +186,7 @@ const report = {
     ]
 };
 const OUTPUT = resolve(ROOT, report.runMode === 'folder-actions' ? 'test-results/paired-chrome-folder-actions' : report.runMode === 'move-drag' ? 'test-results/paired-chrome-move-drag' : report.runMode === 'little-arc' ? 'test-results/paired-chrome-little-arc' : report.runMode === 'archive-reopen' ? 'test-results/paired-chrome-archive-reopen' : report.runMode === 'archive-actions' ? 'test-results/paired-chrome-archive-actions' : report.runMode === 'extended-actions' ? 'test-results/paired-chrome-extended-actions' : report.runMode === 'recovery-actions' ? 'test-results/paired-chrome-recovery-actions' : report.runMode === 'appearance-actions' ? 'test-results/paired-chrome-appearance-actions' : report.runMode === 'native-split' ? 'test-results/paired-chrome-native-split' : report.runMode === 'full' ? 'test-results/paired-chrome' : 'test-results/paired-chrome-favorite-lifecycle');
-let launchOptions, persistentFixture, ordinaryFixture;
+let launchOptions, persistentFixture, ordinaryFixture, layoutTransition;
 let browser, server, profile, arcifyId, spotlightId, arcifyOptions, spotlightOptions, fixture, sourcePage, sidebarFixture;
 const observedPages = new Set();
 const networkTargets = new WeakMap();
@@ -193,7 +194,26 @@ const networkSessions = [];
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const head = path => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: path, encoding: 'utf8' }).trim();
 const slug = value => value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-async function saveReport() { await writeFile(resolve(OUTPUT, 'report.json'), JSON.stringify(report, null, 2)); }
+async function saveReport() {
+    // Observe at the runner's existing report boundaries. The reviewed case
+    // bodies, failure handling, and mandatory acceptance assertions stay intact.
+    if (report.runMode === 'full' && Array.isArray(report.checks)) {
+        const finished = report.finishedAt || report.checks.some(c => c.status === 'failed' || c.caseIndex === 41 && c.status === 'passed');
+        if (finished) {
+            await layoutTransition?.stop();
+        } else if (!report.firstLayoutTransition && report.checks.some(c => c.caseIndex === 4 && c.status === 'passed')) {
+            // Case 4 has already proven the two sibling /duplicate bookmarks
+            // reopened to distinct live IDs by native input in this profile.
+            try {
+                layoutTransition = createLayoutTransitionObserver({ extensionId: arcifyId, fixture,
+                    getCaseIndex: () => report.checks.find(c => c.status === 'running')?.caseIndex });
+                report.firstLayoutTransition = layoutTransition.report;
+                await layoutTransition.bind(arcifyOptions);
+            } catch { report.firstLayoutTransition = { schemaVersion: 1, status: 'unavailable' }; }
+        }
+    }
+    await writeFile(resolve(OUTPUT, 'report.json'), JSON.stringify(report, null, 2));
+}
 async function recordUi(checkpoint) {
     report.uiActions ||= [];
     report.uiActions.push(checkpoint);
@@ -843,6 +863,7 @@ async function reloadPairedExtension(name, { preserveForeground = false } = {}) 
         collectingInitialContexts = false;
         assert(defaultContexts.size > 0, 'The original extension options realm must be observed before reload.');
         const readTargets = async () => (await targetsCdp.send('Target.getTargets')).targetInfos;
+        if (name === 'arcify') await layoutTransition?.beforeReload(page);
         const original = await reloadObservedExtension({ url, readTargets,
             releaseObservers: async () => {
                 const network = await networkTargets.get(workerTarget);
@@ -863,6 +884,7 @@ async function reloadPairedExtension(name, { preserveForeground = false } = {}) 
         const reopened = await observePage(await browser.newPage());
         await reopened.goto(`chrome-extension://${id}/options.html`);
         if (name === 'arcify') arcifyOptions = reopened; else spotlightOptions = reopened;
+        if (name === 'arcify') await layoutTransition?.afterReload(reopened);
         if (!page.isClosed()) await page.close();
         if (name === 'arcify') {
             evidence.onboarding = await waitForExpectedReloadOnboarding({
