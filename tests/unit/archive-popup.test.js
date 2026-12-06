@@ -16,10 +16,10 @@ function fixture() {
     Utils.getSettings = async () => ({ autoArchiveEnabled: false, autoArchiveIdleMinutes: 60 });
     Utils.getArchiveView = async windowId => { assert.equal(windowId, 10); views++;
         return { context: { windowId, sourceTabId: views, sourceUrl: `https://source${views}.test/`, spaceId: 's', bookmarkFolderId: 'folder' },
-            entries: [{ entry: entry('one'), bookmarkFolderId: 'folder' }, { entry: entry('two', 'another-space'), bookmarkFolderId: 'another-folder' }] }; };
+            entries: hooks.entries || [{ entry: entry('one'), bookmarkFolderId: 'folder' }, { entry: entry('two', 'another-space'), bookmarkFolderId: 'another-folder' }] }; };
     Utils.restoreArchivedTab = async (...args) => { requests.push(args); return hooks.restore ? hooks.restore(...args) : { consumed: true }; };
     const click = node => node.dispatchEvent(new window.Event('click', { bubbles: true, cancelable: true }));
-    return { document, requests, hooks, click, views: () => views, list: () => document.querySelector('.archived-tabs-list'),
+    return { document, window, requests, hooks, click, views: () => views, list: () => document.querySelector('.archived-tabs-list'),
         message: () => document.querySelector('.no-archived-tabs-message') };
 }
 
@@ -64,4 +64,61 @@ test('stale sidebar row fallback no longer chooses or reconstructs a first URL m
     const start = source.indexOf('// A stale ordinary row'), end = source.indexOf('// Tab not found and not in archive', start), fallback = source.slice(start, end);
     assert.match(fallback, /Utils\.getArchiveView\(currentWindow\.id\)/); assert.match(fallback, /Open the archive and choose its entry/);
     assert.doesNotMatch(fallback, /restoreArchivedTab|chrome\.tabs\.create|chrome\.tabs\.update|pinnedTabState/);
+});
+
+const searchRows = () => [
+    {entry:{...entry('one'),name:'Alpha report'},bookmarkFolderId:'folder'},
+    {entry:{...entry('two','another-space'),name:'Alpha twin'},bookmarkFolderId:'another-folder'},
+    {entry:{...entry('other'),name:'Different page',url:'https://different.test/'},bookmarkFolderId:'folder'}
+];
+function search(f,value,input=f.document.querySelector('.archive-search-input')){
+    input.value=value;input.dispatchEvent(new f.window.Event('input',{bubbles:true,cancelable:true}));return input;
+}
+const visibleIds=f=>[...f.list().children].filter(row=>!row.hidden).map(row=>row.dataset.archiveEntryId);
+const status=f=>f.document.querySelector('.archive-search-status');
+test('local case-insensitive title/address terms filter existing exact rows without reads, writes, reorder or Enter restore',async()=>{
+    const f=fixture();f.hooks.entries=searchRows();await showArchivedTabsPopup('s');
+    const rows=[...f.list().children],input=f.document.querySelector('.archive-search-input');
+    assert.equal(input.type,'search');assert.equal(input.disabled,false);assert.match(input.parentElement.textContent,/Search archived tabs/);
+    assert.equal(status(f).getAttribute('role'),'status');assert.equal(status(f).textContent,'Showing 3 of 3 archived tabs.');
+    search(f,'  ALPHA   same.test  ');assert.deepEqual(visibleIds(f),['one','two']);assert.equal(status(f).textContent,'Showing 2 of 3 archived tabs.');
+    assert.deepEqual([...f.list().children],rows);
+    search(f,'twin');assert.deepEqual(visibleIds(f),['two']);
+    const enter=new f.window.Event('keydown',{bubbles:true,cancelable:true});Object.defineProperty(enter,'key',{value:'Enter'});input.dispatchEvent(enter);
+    assert(enter.defaultPrevented);assert.deepEqual(f.requests,[]);assert.equal(f.views(),1);
+    search(f,'no matches');assert.deepEqual(visibleIds(f),[]);assert.equal(status(f).textContent,'No matching archived tabs.');assert.equal(f.message().textContent,'');
+    search(f,'');assert.deepEqual(visibleIds(f),['one','two','other']);assert.deepEqual([...f.list().children],rows);
+    assert.deepEqual(f.requests,[]);assert.equal(f.views(),1);
+});
+test('hidden exact rows cannot restore; visible same-URL twin uses original exact receipt and result count is independent of warning',async()=>{
+    const f=fixture();f.hooks.entries=searchRows();f.hooks.restore=async()=>({consumed:true,warning:'Reopened; focus warning.'});await showArchivedTabsPopup('s');
+    const [one,two,other]=f.list().children;search(f,'twin');f.click(one);f.click(other.querySelector('.tab-restore'));await tick();
+    assert.deepEqual(f.requests,[]);assert.equal(f.views(),1);
+    f.click(two.querySelector('.tab-restore'));await tick();assert.equal(f.requests.length,1);assert.equal(f.requests[0][0].entryId,'two');
+    assert.equal(f.requests[0][1].bookmarkFolderId,'another-folder');assert.equal(f.requests[0][1].context.sourceTabId,1);
+    assert.deepEqual([...f.list().children],[one,other]);assert.equal(status(f).textContent,'No matching archived tabs.');
+    assert.equal(f.message().textContent,'Reopened; focus warning.');
+    search(f,'');assert.deepEqual(visibleIds(f),['one','other']);assert.equal(status(f).textContent,'Showing 2 of 2 archived tabs.');
+    assert.equal(f.message().textContent,'Reopened; focus warning.');
+});
+test('filter changes while exact restore pending do not replay or remove another row; failed result retains warning and row',async()=>{
+    const f=fixture();f.hooks.entries=searchRows();let resolve;f.hooks.restore=()=>new Promise(r=>{resolve=r;});
+    await showArchivedTabsPopup('s');search(f,'twin');const row=f.list().children[1];f.click(row);await tick();
+    search(f,'different');assert(row.hidden);f.click(row);assert.equal(f.requests.length,1);
+    resolve({consumed:false});await tick();assert.equal(f.list().children.length,3);assert.match(f.message().textContent,/retained/);
+    search(f,'twin');assert.deepEqual(visibleIds(f),['two']);assert.equal(row.querySelector('.tab-restore').disabled,false);assert.equal(f.requests.length,1);
+});
+test('reopening clears query, keeps exactly one search control, and detached old filters cannot affect new rows',async()=>{
+    const f=fixture();f.hooks.entries=searchRows();await showArchivedTabsPopup('s');
+    const old=search(f,'twin');assert.deepEqual(visibleIds(f),['two']);await showArchivedTabsPopup('s');
+    const current=f.document.querySelector('.archive-search-input');assert.notEqual(current,old);assert.equal(current.value,'');
+    assert.equal(f.document.querySelectorAll('.archive-search-input').length,1);assert.deepEqual(visibleIds(f),['one','two','other']);
+    search(f,'no matches',old);assert.deepEqual(visibleIds(f),['one','two','other']);assert.equal(f.views(),2);assert.deepEqual(f.requests,[]);
+});
+test('empty archive is distinct from no matching rows; search is disabled and CSS guarantees hidden rows are absent from layout',async()=>{
+    const f=fixture();f.hooks.entries=[];await showArchivedTabsPopup('s');assert(f.document.querySelector('.archive-search-input').disabled);
+    assert.equal(f.message().textContent,'No archived tabs.');assert.equal(status(f).textContent,'');assert.equal(f.list().style.display,'none');
+    const css=readFileSync(new URL('../../styles.css',import.meta.url),'utf8');
+    assert.match(css,/\.archived-tabs-list \.archived-item\[hidden\] \{ display: none !important; \}/);
+    assert.match(css,/\.archived-tabs-popup:not\(\.visible\) \.archive-search-controls \{ display: none; \}/);
 });

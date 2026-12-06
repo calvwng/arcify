@@ -21,6 +21,8 @@ Existing sidebar Utils functions use the authenticated `archiveStore` internal m
 
 `view(windowId)` returns that source context and the global list of `{entry, bookmarkFolderId}` descriptors. An unchanged legacy object without `entryId` resolves only if its entire remaining record has exactly one match. URL-only removal is no longer accepted. Full-array replacement requires the complete expected prior snapshot, preventing a stale sidebar from erasing concurrent additions.
 
+The Archive popup has a local title/address search. Whitespace-separated search terms are matched case-insensitively against the currently rendered saved title or URL, preserving native archive order and separate same-URL entries. This only hides nonmatching rows; typing or Enter never reopens a tab, changes the archive, or makes another worker request. Reopening the popup clears the query. The result count is separate from reopen warnings; only an explicit visible row/restore action uses the existing exact entry receipt and original Space checks. Search terms are not persisted, logged or sent to another service.
+
 A stale ordinary sidebar row has no archived timestamp or entry identity. Its old first-URL fallback now asks the user to choose the exact entry in the existing archive popup. It never guesses among archived rows or rebuilds a pin.
 
 ## Reopen lifecycle
