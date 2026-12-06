@@ -8,7 +8,7 @@ export const spaceDeleteMessage = space => `Delete Space “${space.name}”? Th
 // Shared by header and switcher. Every operation carries the clicked stable ID;
 // opening a menu or editor never selects a Space or changes its order.
 export function createSpaceContextMenu({ document, roots, getSpace, update, newFolder, remove,
-    confirm = message => globalThis.confirm(message), report = () => {}, isBusy = () => false, onOpen = () => {} }) {
+    confirm = message => globalThis.confirm(message), report = () => {}, isBusy = () => false, onOpen = () => {}, createCopyAction }) {
     let surface = null, origin = null, targetId = null, kind = null, menuSession = null;
     function restoreFocus() {
         const fallback = [...document.querySelectorAll('#spaceSwitcher button[data-space-id]')].find(button => button.dataset.spaceId === targetId);
@@ -202,6 +202,23 @@ export function createSpaceContextMenu({ document, roots, getSpace, update, newF
             catch (error) { close(); report(error.message); }
         }, surface, 'menuitem');
         const localSurface = surface;
+        // This read-only clipboard action carries its own immutable clicked
+        // identity, not the controller's later mutable target or another menu.
+        const chip = trigger?.matches('#spaceSwitcher button[data-space-id]');
+        const originCurrent = () => !!trigger?.isConnected && (chip
+            ? trigger.dataset.spaceId === spaceId && [...document.querySelectorAll('#spaceSwitcher button[data-space-id]')].filter(row => row.dataset.spaceId === spaceId).length === 1
+            : trigger.closest('.space[data-space-id]')?.dataset.spaceId === spaceId && [...document.querySelectorAll('.space[data-space-id]')].filter(row => row.dataset.spaceId === spaceId).length === 1);
+        const copyAction = event.isTrusted === true && originCurrent() ? createCopyAction?.(spaceId, originCurrent) : null;
+        if (copyAction) {
+            const control = button('Copy saved Space as Markdown', event => {
+                if (event.isTrusted !== true || surface !== localSurface || !menuSession?.active || !control.isConnected
+                    || origin !== trigger || targetId !== spaceId || !originCurrent() || isBusy()) return;
+                close(); // Same exact origin gets focus, without selecting it.
+                void copyAction();
+            }, localSurface, 'menuitem');
+            control.dataset.action = 'copySavedSpaceMarkdown';
+            localSurface.insertBefore(control, localSurface.lastElementChild.previousElementSibling);
+        }
         menuSession = createContextMenuSession(document, { onEscape: restoreFocus });
         menuSession.onClose(() => { if (surface === localSurface) { surface = null; kind = null; } });
         if (!menuSession.attach(localSurface)) return;

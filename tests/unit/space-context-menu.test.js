@@ -6,7 +6,7 @@ import { createSpaceSwitcher } from '../../space-switcher.js';
 import { SPACE_ICONS } from '../../space-icons.js';
 
 const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
-function fixture() {
+function fixture({createCopyAction}={}) {
     const { window, document } = parseHTML('<html><body><div id="spaces"><div class="space" data-space-id="a"><div class="space-header"><input class="space-name"></div></div><div class="space" data-space-id="b"><div class="space-header"><input class="space-name"></div></div></div><div id="spaceSwitcher"></div><button id="outside"></button></body></html>');
     let focused = document.body;
     Object.defineProperty(document, 'activeElement', { get: () => focused });
@@ -21,7 +21,7 @@ function fixture() {
     const controller = createSpaceContextMenu({ document, roots: [document.getElementById('spaces'), document.getElementById('spaceSwitcher')], getSpace: id => spaces.find(space => space.id === id),
         async update(id, changes) { writes.push([id, changes]); await writeHook?.(); Object.assign(spaces.find(space => space.id === id), changes); switcher.render(); },
         async newFolder(id, name) { writes.push([id, { folder: name }]); }, remove: id => deletions.push(id),
-        confirm(message) { confirms.push(message); return accept; }, report: message => reports.push(message), isBusy: () => busy });
+        confirm(message) { confirms.push(message); return accept; }, report: message => reports.push(message), isBusy: () => busy, createCopyAction });
     function event(target, type, props = {}) {
         const e = new window.Event(type, { bubbles: true, cancelable: true }); Object.assign(e, { clientX: 280, clientY: 480, ...props }); target.dispatchEvent(e); return e;
     }
@@ -298,4 +298,22 @@ test('failed custom tint saves keep hex text and focus available for correction 
     assert.equal(input.value, '#ffffff'); assert.equal(f.spaces[1].customTint, undefined); assert.equal(input.disabled, false);
     assert.match(f.document.querySelector('.space-editor-status').textContent, /Storage unavailable/);
     f.setHook(null); f.event(input.closest('form'), 'submit'); await settle(); assert.equal(f.spaces[1].customTint, '#ffffff');
+});
+
+test('Space copy menu binds a trusted current header or inactive chip, never selects or writes and stale/scripted controls are inert',async()=>{
+    const captured=[],copied=[];
+    const f=fixture({createCopyAction:(id,originCurrent)=>{captured.push(id);return async()=>{if(originCurrent())copied.push(id);};}});
+    const item=()=>f.document.querySelector('[data-action="copySavedSpaceMarkdown"]');
+    f.event(f.chip('b'),'contextmenu',{isTrusted:false});assert.equal(item(),null);
+    f.event(f.chip('b'),'contextmenu',{isTrusted:true});assert(item());assert.equal(item().getAttribute('role'),'menuitem');
+    const stale=item();f.event(stale,'click',{isTrusted:false});assert.deepEqual(copied,[]);
+    f.event(f.header('a'),'contextmenu',{isTrusted:true});f.event(stale,'click',{isTrusted:true});assert.deepEqual(copied,[]);
+    f.event(item(),'click',{isTrusted:true});await settle();assert.deepEqual(copied,['a']);assert.equal(f.document.activeElement,f.header('a'));
+    f.event(f.chip('b'),'keydown',{key:'F10',shiftKey:true,isTrusted:true});assert(item());
+    f.event(f.document,'keydown',{key:'End'});assert.equal(f.document.activeElement.textContent,'Delete');
+    f.event(f.document,'keydown',{key:'ArrowUp'});assert.equal(f.document.activeElement,item());
+    f.event(item(),'click',{isTrusted:true});await settle();assert.deepEqual(copied,['a','b']);assert.equal(f.document.activeElement,f.chip('b'));
+    f.event(f.chip('b'),'contextmenu',{isTrusted:true});const old=item();f.event(f.document,'keydown',{key:'Escape'});f.event(old,'click',{isTrusted:true});assert.deepEqual(copied,['a','b']);
+    f.event(f.chip('b'),'contextmenu',{isTrusted:true});const detached=item();f.chip('b').remove();f.event(detached,'click',{isTrusted:true});assert.deepEqual(copied,['a','b']);
+    assert.deepEqual(captured,['b','a','b','b','b']);assert.deepEqual(f.activations,[]);assert.deepEqual(f.moves,[]);assert.deepEqual(f.writes,[]);assert.deepEqual(f.deletions,[]);
 });
