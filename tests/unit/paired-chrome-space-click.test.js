@@ -48,6 +48,76 @@ test('exact current chip dispatches one real mouse call after measurement and hi
     assert.equal(result.mouseClickAttempts, 1); assert.equal(result.status, 'clicked');
     assert.deepEqual(result.observations.map(item => item.phase), ['before-measurement', 'before-input']);
 });
+// Normalized to the test's Space ID, from #175's frozen sync-on Work
+// before-measurement receipt: retained BUTTON detached, all computed style
+// fields empty, no rects, unique foreground/focused ready replacement, no input.
+const detachedBeforeMeasurement = () => replaced({
+    source: chip({ connected: false, disabled: false, display: '', visibility: '', opacity: '', pointerEvents: '', rects: [] }),
+    current: chip({ rects: [{ x: 77.359375, y: 848, width: 85.203125, height: 32 }] })
+});
+test('detachment before measurement uses one fresh lookup without scrolling the stale handle', async () => {
+    const h = harness([{ before: detachedBeforeMeasurement() }, {}]);
+    const result = await clickExactSpaceChip(h.page, 'work', h.record);
+    assert.deepEqual(h.counts(), { lookups: 2, mouseCalls: 1 });
+    assert.deepEqual(h.calls, ['lookup', 'observe', 'dispose', 'lookup', 'observe', 'scroll', 'point', 'observe', 'mouse', 'dispose']);
+    assert.equal(result.status, 'clicked');
+    assert.equal(result.mouseClickAttempts, 1);
+    assert.equal(result.observations[0].phase, 'before-measurement');
+    assert.equal(result.observations[0].source.connected, false);
+    assert.equal(result.observations[0].current.connected, true);
+    assert.equal(result.observations[0].preInputVerified, true);
+    assert.equal(result.observations[0].reacquisition, 'detached-before-measurement');
+    assert.deepEqual(result.observations.map(item => item.phase), ['before-measurement', 'before-measurement', 'before-input']);
+});
+
+for (const [label, before] of [
+    ['still-connected source', state({ sourceIsCurrent: false })],
+    ['source identity contradiction', detachedBeforeMeasurement()],
+    ['wrong detached source ID', replaced({ source: chip({ spaceId: 'personal', connected: false }) })],
+    ['wrong detached source element', replaced({ source: chip({ tag: 'DIV', connected: false }) })],
+    ['wrong replacement ID', replaced({ current: chip({ spaceId: 'personal' }) })],
+    ['wrong replacement element', replaced({ current: chip({ tag: 'DIV' }) })],
+    ['missing replacement', replaced({ current: null, currentCount: 0 })],
+    ['duplicate replacement', replaced({ currentCount: 2 })],
+    ['disabled replacement', replaced({ current: chip({ disabled: true }) })],
+    ['hidden replacement', replaced({ current: chip({ display: 'none', rects: [] }) })],
+    ['invisible replacement', replaced({ current: chip({ visibility: 'hidden' }) })],
+    ['transparent replacement', replaced({ current: chip({ opacity: '0' }) })],
+    ['pointer-disabled replacement', replaced({ current: chip({ pointerEvents: 'none' }) })],
+    ['non-finite replacement geometry', replaced({ current: chip({ rects: [{ x: NaN, y: 1, width: 80, height: 32 }] }) })],
+    ['zero replacement geometry', replaced({ current: chip({ rects: [{ x: 0, y: 0, width: 0, height: 0 }] }) })],
+    ['background', replaced({ visibility: 'hidden' })],
+    ['unfocused', replaced({ focused: false })]
+]) test(`before-measurement never reacquires ${label}`, async () => {
+    if (label === 'source identity contradiction') before.sourceIsCurrent = true;
+    const h = harness([{ before }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), /uniquely connected and visible/);
+    assert.deepEqual(h.counts(), { lookups: 1, mouseCalls: 0 });
+    assert.deepEqual(h.calls, ['lookup', 'observe', 'dispose']);
+    assert.equal(h.records[0].status, 'failed');
+    assert.equal(h.records[0].observations[0].reacquisition, undefined);
+});
+
+test('second before-measurement detachment exhausts shared extra-lookup budget', async () => {
+    const h = harness([{ before: detachedBeforeMeasurement() }, { before: detachedBeforeMeasurement() }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), /uniquely connected and visible/);
+    assert.deepEqual(h.counts(), { lookups: 2, mouseCalls: 0 });
+    assert.deepEqual(h.calls, ['lookup', 'observe', 'dispose', 'lookup', 'observe', 'dispose']);
+});
+test('point detachment after first before-measurement reacquisition exhausts the same budget', async () => {
+    const error = pointError();
+    const h = harness([{ before: detachedBeforeMeasurement() }, { pointError: error, after: replaced() }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), actual => actual === error);
+    assert.deepEqual(h.counts(), { lookups: 2, mouseCalls: 0 });
+    assert.equal(h.calls.filter(call => call === 'scroll').length, 1);
+});
+test('before-measurement detachment after first point reacquisition exhausts the same budget', async () => {
+    const h = harness([{ pointError: pointError(), after: replaced() }, { before: detachedBeforeMeasurement() }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), /uniquely connected and visible/);
+    assert.deepEqual(h.counts(), { lookups: 2, mouseCalls: 0 });
+    assert.equal(h.calls.filter(call => call === 'scroll').length, 1);
+});
+
 test('locked pre-input point failure and positive replacement proof allow exactly one fresh lookup', async () => {
     const h = harness([{ pointError: pointError(), after: replaced() }, {}]);
     await clickExactSpaceChip(h.page, 'work', h.record);

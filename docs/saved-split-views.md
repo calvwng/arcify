@@ -14,6 +14,15 @@ and activates the exact chosen pair; it does not move the tabs out of Today.
 With multiple candidates, none is selected. **Cancel** changes nothing. **Open
 new** explicitly creates two new tabs while leaving existing ones untouched.
 When no possible match exists, clicking the closed pin reopens it normally.
+If a chosen action is accepted but the sidebar cannot finish updating, the
+message distinguishes this from an unconfirmed action. Check the existing tabs
+or reopen the sidebar before trying again; nothing is retried automatically.
+The chooser cannot submit another action while the accepted request's follow-up
+callback is still in progress. Attach/Unlink requests enqueue a sidebar refresh;
+the notice covers failures of that callback itself, not every later asynchronous
+repaint. The ordinary saved-pin review may await its immediate follow-up.
+If another action has already shown a newer result, the older Split callback
+leaves that message and its Undo control alone. It also skips any late pending-focus notice; this does not replay or undo native tab actions.
 Loading or unavailable evidence is not silently treated as absence. Equal URLs
 may trigger review but never establish identity or grant ownership.
 The row replaces the two Today rows only while the background verifies an exact

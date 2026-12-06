@@ -30,7 +30,7 @@ function artifact(file) {
     const digest = () => createHash('sha256').update(readFileSync(file)).digest('hex');
     const hash = digest(), info = known.get(hash) || (hash === holdout[0] && holdout[1]);
     assert(info, 'Unknown artifact SHA-256. Refusing to open it.');
-    const bytes = execFileSync('unzip', ['-p', resolve(file), 'report.json'], { maxBuffer: 128 * 1024 * 1024 });
+    const bytes = execFileSync('unzip', ['-p', resolve(file), 'report.json'], { maxBuffer: 128 * 1024 * 1024, stdio: ['ignore','pipe','pipe'] });
     assert.equal(hash, digest(), 'Artifact changed while reading.');
     const report = JSON.parse(bytes);
     assert.equal(report.status, info[1]);
@@ -137,4 +137,12 @@ export async function compareRecordedHistory(files) {
     return rows;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) console.table(await compareRecordedHistory(process.argv.slice(2)));
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+    try { console.table(await compareRecordedHistory(process.argv.slice(2))); }
+    catch {
+        // File-system errors include local paths, and assertion diffs can include
+        // synthetic receipt details. Keep both off the public CI/terminal output.
+        console.error('Historical replay refused an input or failed an invariant. No path or record details were printed.');
+        process.exitCode = 1;
+    }
+}

@@ -17,7 +17,15 @@ The [earlier #142 pass](https://github.com/calvwng/arcify/actions/runs/475760941
 
 ## A causal model, with a control
 
-Run `node --test tests/unit/group-history-interleaving.test.js`. Both arms use current production initialization, restore, persistence, tab-event listeners, and the real Move entry point; Chromium APIs and input timing are synthetic. The initial window contains the two distinct equal-URL saved pins and five independently witnessed Today tabs. A second window is held constant.
+Run the opt-in historical characterization from the repository root:
+
+```sh
+node --test tests/research/group-history-interleaving.test.js
+```
+
+These assertions describe the sticky/subset history observed in this investigation, not a desired future release invariant. A safe prevention can make this characterization fail without causing a regression. Default unit CI separately checks the synthetic inventory's observable non-guessing, saved-pin and Today membership, successful Move/close, and cross-window isolation (`node --test tests/unit/group-history-interleaving.test.js`); it does not require the old subset/precedence shape to persist.
+
+Both arms use current production initialization, restore, persistence, tab-event listeners, and the real Move entry point; Chromium APIs and input timing are synthetic. The initial window contains the two distinct equal-URL saved pins and five independently witnessed Today tabs. A second window is held constant.
 
 | Check | Stable warm reload | One unrelated page present only during warm reload |
 | --- | --- | --- |
@@ -52,6 +60,8 @@ node scripts/replay-group-history-checkpoints.mjs red-101.zip green-142.zip red-
 ```
 
 The script accepts them in any order, checks each ZIP against its registered SHA-256, refuses other inputs, and never downloads, starts Chrome or writes storage. It checks 32 endpoint combinations and nine distinct interim/initial ledgers per run.
+
+The CLI prints only a comparison table on success and a generic error on failure; it does not print local file paths or assertion diffs. The ZIPs are local inputs, not repository fixtures. Actions artifacts expire according to their retention window and may require authorized GitHub access while available. If an original has expired and no authorized, digest-matching local copy remains, this exact comparison cannot be reproduced; a newly generated ZIP or a real browser profile is not a substitute. Even these disposable test receipts can include full tab URLs, bookmark contents, browser/session identifiers and other detailed storage evidence. Do not commit or republish the ZIPs, extracted reports, or raw assertion failures; retain originals only in an appropriate authorized local workspace. Share the sanitized aggregate comparison and public artifact references/digests instead.
 
 **Holdout:** After freezing the four-run comparison, the same predicates were applied to the [#159 failing artifact](https://github.com/calvwng/arcify/actions/runs/47587618055/artifacts/15961706082). Its failure was already known; what was not used to fit the comparison was its eight-cell pattern. All eight combinations followed the red pattern, with no change to membership, restored witnesses or the other windows. Its seven-slot record had only **one** blocking direct newer choice, an unretired six-slot record; a retired direct edge is not necessary. Add the original #159 ZIP as a fifth argument to reproduce. This is a check on a separate run, not a blind prediction of its failure or an estimate of failure frequency.
 
