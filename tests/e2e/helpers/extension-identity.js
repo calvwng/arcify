@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { waitForExtensionWorkerIdentity } from '../../../scripts/paired-chrome-worker.mjs';
+
+const arcifyName = 'Arcify: Arc like vertical tab spaces';
+const selectors = manifest => ({ name: manifest.name, version: manifest.version, mv: manifest.manifest_version,
+    worker: manifest.background?.service_worker, type: manifest.background?.type,
+    options: manifest.options_page, sidebar: manifest.side_panel?.default_path });
+
+// Chromium's unpacked ID hashes a manifest key when supplied; otherwise it
+// hashes the native bytes of the exact canonical path passed to --load-extension.
+// See chromium/src/components/crx_file/id_util.cc (GenerateIdForPath).
+export function expectedArcifyPackage(directory, manifest, platform = process.platform) {
+    const identity = selectors(manifest);
+    assert.deepEqual(identity, { name: arcifyName, version: manifest.version, mv: 3, worker: 'background.js',
+        type: 'module', options: 'options.html', sidebar: 'sidebar.html' }, 'Expected an Arcify MV3 package.');
+    assert.equal(typeof identity.version, 'string'); assert(identity.version.length > 0);
+    let bytes;
+    if (Object.hasOwn(manifest, 'key')) {
+        assert.equal(typeof manifest.key, 'string');
+        const encoded = manifest.key.replace(/\s+/g, '');
+        bytes = Buffer.from(encoded, 'base64');
+        assert(bytes.length && bytes.toString('base64') === encoded, 'Invalid packaged extension key.');
+    } else {
+        const nativePath = platform === 'win32' ? directory.replace(/^[a-z](?=:)/, c => c.toUpperCase()) : directory;
+        bytes = Buffer.from(nativePath, platform === 'win32' ? 'utf16le' : 'utf8');
+    }
+    const id = Array.from(createHash('sha256').update(bytes).digest('hex').slice(0, 32), digit =>
+        String.fromCharCode(97 + parseInt(digit, 16))).join('');
+    return { id, url: `chrome-extension://${id}/${identity.worker}`, identity };
+}
+
+async function bounded(operation, ms, message) {
+    let timer;
+    try { return await Promise.race([operation,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); })]); }
+    finally { clearTimeout(timer); }
+}
+
+// Board a single, already launched disposable browser. Predicate is synchronous:
+// neither open a management page nor attach to an unrelated extension to guess.
+export async function connectArcifyWorker(browser, expected, { timeout = 15_000 } = {}) {
+    const matches = t => t.type() === 'service_worker' && t.url() === expected.url;
+    try {
+        await bounded((async () => {
+            const target = await browser.waitForTarget(matches, { timeout });
+            const unique = () => {
+                const found = browser.targets().filter(matches);
+                assert.equal(found.length, 1, 'Expected exactly one worker for the packaged Arcify identity.');
+                assert.equal(found[0], target, 'Packaged Arcify worker was replaced during its identity check.');
+            };
+            unique();
+            const worker = await target.worker();
+            assert(worker, 'Packaged Arcify worker is unavailable.');
+            const proof = await waitForExtensionWorkerIdentity(worker, expected.id, undefined,
+                { timeout, evaluationTimeout: timeout });
+            assert.deepEqual(selectors(proof.manifest), expected.identity, 'Loaded worker manifest does not match the packaged Arcify build.');
+            unique();
+        })(), timeout, 'Timed out confirming the exact packaged Arcify extension worker.');
+        return { browser, extensionId: expected.id };
+    } catch (error) {
+        try { await bounded(browser.close(), 5_000, 'Timed out closing the failed disposable browser.'); }
+        catch (cleanup) { throw new AggregateError([error, cleanup], 'Arcify startup and browser cleanup both failed.', { cause: error }); }
+        throw error;
+    }
+}
