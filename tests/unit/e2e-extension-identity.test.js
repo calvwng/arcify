@@ -1,0 +1,109 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { expectedArcifyPackage, connectArcifyWorker } from '../e2e/helpers/extension-identity.js';
+
+const manifest = { name: 'Arcify: Arc like vertical tab spaces', version: '5.1.0', manifest_version: 3,
+    background: { service_worker: 'background.js', type: 'module' }, options_page: 'options.html', side_panel: { default_path: 'sidebar.html' } };
+const path = '/home/runner/work/arcify/arcify/arcify/dist';
+const expected = expectedArcifyPackage(path, manifest, 'linux');
+const valid = (overrides = {}) => ({ id: expected.id, url: expected.url, hasRuntime: true, manifest, ...overrides });
+const missing = () => ({ id: null, url: expected.url, hasRuntime: false, manifest: null });
+
+test('unpacked path matches the actual Linux hosted Chrome Arcify registry; Windows drive normalization and keyed builds are explicit', () => {
+    assert.equal(expected.id, 'hgpbgfcpafeihhllphnmhkmpdopcpkhl');
+    assert.equal(expectedArcifyPackage('c:\\Arcify\\dist', manifest, 'win32').id, 'bdffacidgejpkjljeiniojkichbkffkk');
+    assert.notEqual(expectedArcifyPackage(path + '-other', manifest, 'linux').id, expected.id);
+    const keyed = { ...manifest, key: Buffer.from('synthetic fixture key').toString('base64') };
+    assert.equal(expectedArcifyPackage('/another', keyed).id, 'cogfokgbhcaohicdjapnlanbbeddpidd');
+    for (const key of ['', 'not%%%base64']) assert.throws(() => expectedArcifyPackage(path, { ...manifest, key }));
+    assert.throws(() => expectedArcifyPackage(path, { ...manifest, name: 'Arcify Spotlight' }), /Arcify MV3/);
+});
+
+function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTargets = false, waitError, closeError, stall } = {}) {
+    const failures = [];
+    const count = { waits: 0, observed: 0, closes: 0, timeout: null, snapshots: 0 };
+    const worker = { evaluate: async () => {
+        count.observed++;
+        if (stall === 'evaluation') return new Promise(() => {});
+        const r = reports.length > 1 ? reports.shift() : reports[0];
+        if (r instanceof Error) throw r;
+        return r;
+    } };
+    const own = { type: () => 'service_worker', url: () => expected.url,
+        worker: async () => stall === 'attach' ? await new Promise(() => {}) : worker };
+    const foreign = { type: () => 'service_worker', url: () => 'chrome-extension://' + 'a'.repeat(32) + '/background.js',
+        worker: async () => assert.fail('Do not enter the wrong extension.') };
+    const wrongType = { type: () => 'page', url: () => expected.url };
+    const wrongScript = { type: () => 'service_worker', url: () => expected.url + '?also-not-exact' };
+    const all = [foreign, wrongType, wrongScript, own];
+    let available = delayedTargets ? all.slice(0, 3) : all;
+    const browser = { waitForTarget: async (predicate, { timeout }) => {
+        count.waits++; count.timeout = timeout;
+        if (stall === 'target') return new Promise(() => {});
+        assert.equal(predicate(foreign), false); assert.equal(predicate(wrongScript), false); assert.equal(predicate(wrongType), false);
+        if (waitError) throw waitError;
+        if (delayedTargets) {
+            assert(!available.find(predicate));
+            await Promise.resolve(); available = all;
+        }
+        return available.find(predicate);
+    }, targets: () => {
+        count.snapshots++;
+        if (changeAfterRead && count.observed) return available.filter(t => t !== own);
+        return candidates === 'duplicate' ? [...available, { ...own }] : available;
+    }, close: async () => { count.closes++; if (closeError) throw closeError; } };
+    return { count, browser, failures, connect: (timeout = 1_000, reportFailure = receipt => failures.push(receipt)) =>
+        connectArcifyWorker(browser, expected, { timeout, reportFailure }) };
+}
+
+test('late exact worker and temporarily missing bindings succeed without probing unrelated extensions or closing the browser', async () => {
+    const f = fixture({ delayedTargets: true, reports: [missing(), valid()] });
+    assert.deepEqual(await f.connect(), { browser: f.browser, extensionId: expected.id });
+    assert.deepEqual(f.failures, []);
+    assert.equal(f.count.waits, 1); assert.equal(f.count.closes, 0); assert.equal(f.count.observed, 2);
+});
+for (const [name, options, pattern] of [
+    ['wrong runtime ID', { reports: [valid({ id: 'a'.repeat(32) })] }, /runtime ID/],
+    ['wrong worker location', { reports: [valid({ url: 'https:\/\/invalid.example/' })] }, /execution context/],
+    ['wrong package name', { reports: [valid({ manifest: { ...manifest, name: 'Arcify Companion' } })] }, /manifest does not match/],
+    ['wrong package version', { reports: [valid({ manifest: { ...manifest, version: '5.0.0' } })] }, /manifest does not match/],
+    ['wrong packaged route', { reports: [valid({ manifest: { ...manifest, options_page: 'other.html' } })] }, /manifest does not match/],
+    ['duplicate exact target', { candidates: 'duplicate' }, /exactly one/],
+    ['worker disappeared after verification', { changeAfterRead: true }, /exactly one/],
+    ['driver failure', { reports: [new Error('driver failed')] }, /driver failed/],
+    ['no matching worker event', { waitError: new Error('target wait expired') }, /target wait expired/],
+    ['unresponsive worker attachment', { stall: 'attach' }, /Timed out confirming/],
+]) test('startup rejects ' + name + ' and closes only this disposable browser once', async () => {
+    const f = fixture(options); await assert.rejects(f.connect(options.stall ? 10 : 1_000), pattern);
+    assert.equal(f.count.waits, 1); assert.equal(f.count.closes, 1);
+});
+
+test('cleanup failure preserves setup as the cause and both errors as evidence', async () => {
+    const primary = new Error('no target'), cleanup = new Error('cannot close');
+    const f = fixture({ waitError: primary, closeError: cleanup });
+    await assert.rejects(f.connect(), error => error.cause === primary && error.errors[1] === cleanup);
+    assert.equal(f.count.closes, 1);
+});
+
+for (const [name, options, phase, completedBindingSamples] of [
+    ['missing worker target', { stall: 'target' }, 'wait-target', 0],
+    ['unresponsive selected target', { stall: 'attach' }, 'attach-worker', 0],
+    ['unresponsive evaluation', { stall: 'evaluation' }, 'read-bindings', 0],
+    ['completed evaluation without bindings', { reports: [missing()] }, 'read-bindings', 1],
+]) test('a bounded startup failure records a distinct phase or sample count for ' + name, async () => {
+    const f = fixture(options);
+    await assert.rejects(f.connect(10), /Timed out confirming/);
+    assert.deepEqual(f.failures, [{ phase, completedBindingSamples }]);
+    assert.equal(f.count.waits, 1); assert.equal(f.count.closes, 1);
+});
+
+test('the last check rejects a replaced target and telemetry cannot mask cleanup or the setup cause', async () => {
+    const f = fixture({ changeAfterRead: true });
+    await assert.rejects(f.connect(), /exactly one/);
+    assert.deepEqual(f.failures, [{ phase: 'verify-final-target', completedBindingSamples: 1 }]);
+    const primary = new Error('setup failed'), cleanup = new Error('close failed');
+    const g = fixture({ waitError: primary, closeError: cleanup });
+    await assert.rejects(g.connect(1_000, () => { throw Error('reporter failed'); }),
+        error => error.cause === primary && error.errors[1] === cleanup);
+    assert.equal(g.count.closes, 1);
+});
