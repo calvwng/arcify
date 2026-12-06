@@ -1,5 +1,11 @@
 # Bridge validation record
 
+## Reading a paired run
+
+Read the [workflow](../.github/workflows/paired-extension-smoke.yml) and [runner](../scripts/paired-chrome-smoke.mjs) **at the tested Arcify commit**. The standard jobs check out the Spotlight revision required by `PINNED_SPOTLIGHT`; the isolated `little-arc` job checks its own `PINNED_LITTLE_ARC_SPOTLIGHT`. The two pins can match or differ. Neither means “latest Spotlight main.”
+
+In the job’s `report.json`, compare `environment.arcifyHead` and `environment.spotlightHead` with that job’s expected revisions. Check `runMode`, `status` and `summary` for coverage: a focused pass does not cancel a failed full run, and a skipped Little Arc job is not an acceptance result. The dated revisions and browser versions below describe those runs only.
+
 ## Verified ordinary-Favorite and Today-selection checkpoint (2026-10-15)
 
 Arcify `536507988e6a9d2b9fdfd05d05ac965e9b82b362` with Spotlight
