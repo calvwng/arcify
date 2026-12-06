@@ -119,7 +119,7 @@ globalThis.chrome = {
         } },
     storage: { onChanged, local: area(local), sync: area(settings), session: area(session) },
     windows: { async update(id, properties) { mutations.push(['window-update',id,properties]); return {id,...properties}; }, async getAll() { return [{id:10,type:'normal'}, {id:20,type:'normal'}]; }, async get(id) { return { id, type: 'normal', incognito: false }; }, getCurrent(_options, callback) { callback?.({ id: 10 }); return Promise.resolve({ id: 10 }); } },
-    tabs: { ...Object.fromEntries(['onActivated', 'onCreated', 'onUpdated', 'onRemoved', 'onAttached', 'onDetached', 'onMoved'].map(name => [name, listeners()])),
+    tabs: { ...Object.fromEntries(['onActivated', 'onCreated', 'onUpdated', 'onRemoved', 'onAttached', 'onDetached', 'onMoved', 'onReplaced'].map(name => [name, listeners()])),
         async query(query) { return structuredClone(tabs.filter(tab => (!query.windowId || tab.windowId === query.windowId) && (!query.active || tab.active))); },
         async get(id) { await beforeGetTab?.(id); return structuredClone(tabs.find(tab => tab.id === id)); },
         async remove(id) { tabs.splice(tabs.findIndex(tab => tab.id === id), 1); await beforeRemove?.(id); await chrome.tabs.onRemoved.emit(id, { windowId: 10 }); },
@@ -383,6 +383,143 @@ test('real sidebar copies clicked row rather than active tab, exposes live mute,
     await context(6); event(menuItem('duplicate'), 'click'); await wait(300);
     assert(live(88)?.closest('[data-tab-type="temporary"]')); assert.equal(local.pinnedTabStatesById[88], undefined);
     assert.equal(local.tabNameOverridesById[88], undefined); assert.equal(storedSpaces[0].temporaryTabs.indexOf(88), storedSpaces[0].temporaryTabs.indexOf(6) + 1);
+});
+
+
+test('real sidebar Copy Saved URL is distinct, fresh and read-only on an away inactive Space pin', async () => {
+    const tab = tabs.find(item => item.id === 2);
+    const saved = bookmarks.find(item => item.id === 'b30');
+    assert(tab && saved && !tab.active, 'Use the inactive pin rather than the active page');
+    const original = structuredClone(tab);
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const requests = [], copied = [], savedUrl = saved.url;
+    const currentUrl = new URL('/other/path?value=kept#part', savedUrl).href;
+    const nativeState = patch => {
+        for (const key of Object.keys(tab)) delete tab[key];
+        Object.assign(tab, structuredClone(original), { status: 'complete', incognito: false, url: currentUrl }, patch);
+    };
+    const readProof = () => structuredClone({ tabs, bookmarks, storedSpaces, bindings: local.pinnedTabStatesById,
+        aliases: local.tabNameOverridesById, mutations });
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { async writeText(value) { copied.push(value); } } } });
+    beforeTabMenuRequest = message => { requests.push(structuredClone(message)); };
+    try {
+        nativeState({});
+        await chrome.tabs.onUpdated.emit(tab.id, { url: tab.url, status: 'complete' }, structuredClone(tab));
+        await refresh();
+        assert.equal(live(2).dataset.pinnedUrl, savedUrl);
+        const proof = readProof(), expected = { currentUrl, savedUrl };
+        await pinContext('b30');
+        assert.equal(menuItem('copyLink').textContent, 'Copy Link');
+        const mouse = menuItem('copySavedUrl');
+        assert(mouse); assert.equal(mouse.textContent, 'Copy Saved URL'); assert.equal(mouse.getAttribute('role'), 'menuitem');
+        event(mouse, 'click'); await wait(50);
+        assert.deepEqual(requests, [{ type: 'tabMenuAction', windowId: 10, spaceId: 'alpha', bookmarkFolderId: 'p',
+            tabId: 2, bookmarkId: 'b30', parentId: 'p', action: 'copySavedUrl', expected }]);
+        assert.deepEqual(copied, [savedUrl]);
+        assert.match(document.getElementById('favoritesDropNotice').textContent, /Saved URL copied/);
+        assert.deepEqual(readProof(), proof);
+
+        clear(); const origin = live(2); origin.focus();
+        event(origin, 'keydown', { key: 'F10', shiftKey: true }); await wait(30);
+        const keyboard = menuItem('copySavedUrl'); assert(keyboard); keyboard.focus();
+        event(keyboard, 'keydown', { key: 'Enter' }); event(keyboard, 'click'); await wait(50);
+        assert.equal(document.getElementById('tab-context-menu'), null);
+        assert.equal(document.activeElement, origin);
+        assert.deepEqual(requests, [requests[0], requests[0]], 'Exactly one request per explicit menu activation');
+        assert.deepEqual(copied, [savedUrl, savedUrl]);
+        assert.deepEqual(readProof(), proof);
+
+        await pinContext('b30'); event(menuItem('copyLink'), 'click'); await wait(50);
+        assert.equal(requests.at(-1).action, 'copyLink');
+        assert.deepEqual(copied, [savedUrl, savedUrl, currentUrl]);
+        assert.deepEqual(readProof(), proof);
+
+        // Native navigation can race the click before a sidebar repaint. The
+        // worker still checks the captured URLs, rather than copying either old
+        // or newly unrelated metadata from the stale menu.
+        await pinContext('b30'); const stale = menuItem('copySavedUrl'); assert(stale);
+        beforeTabMenuRequest = message => { requests.push(structuredClone(message)); tab.url = 'https://changed-after-menu.test/'; };
+        event(stale, 'click'); await wait(50);
+        assert.equal(requests.length, 4); assert.deepEqual(requests.at(-1).expected, expected);
+        assert.deepEqual(copied, [savedUrl, savedUrl, currentUrl]);
+        assert.match(document.getElementById('favoritesDropNotice').textContent, /could not be confirmed/);
+        nativeState({}); assert.deepEqual(readProof(), proof);
+        beforeTabMenuRequest = message => { requests.push(structuredClone(message)); };
+
+        // These changes exist only in the fresh native read; retaining the
+        // stale row here ensures its cached divergence cannot expose the action.
+        for (const [label, patch] of [
+            ['same path', { url: savedUrl + '?query=other#hash' }],
+            ['non-web', { url: 'chrome://settings/' }],
+            ['loading', { status: 'loading' }],
+            ['pending', { pendingUrl: 'https://pending.test/' }],
+            ['discarded', { discarded: true }],
+            ['native split', { splitViewId: 7 }],
+            ['native Favorite', { pinned: true }],
+            ['private', { incognito: true }]
+        ]) {
+            nativeState(patch); await pinContext('b30');
+            assert(document.getElementById('tab-context-menu'), label);
+            assert.equal(menuItem('copySavedUrl'), null, label);
+            clear();
+        }
+        nativeState({});
+        await pinContext('b10'); assert(menuItem('copyLink')); assert.equal(menuItem('copySavedUrl'), null, 'closed');
+        clear();
+        event(row('b30'), 'click', { ctrlKey: true }); event(row('b10'), 'click', { ctrlKey: true });
+        event(row('b30'), 'contextmenu', { pageX: 20, pageY: 20 }); await wait(30);
+        assert.equal(menuItem('copySavedUrl'), null, 'multiple saved pins');
+        clear();
+        // Choose a real ordinary Today row from this fixture's current
+        // projection, not a tab created by an earlier test in this file.
+        const currentSpace = storedSpaces.find(space => space.id === 'alpha');
+        const todayRow = [...content().querySelectorAll('[data-tab-type="temporary"] .tab[data-tab-id]')]
+            .find(element => !element.dataset.bookmarkId && currentSpace.temporaryTabs.includes(Number(element.dataset.tabId)));
+        assert(todayRow, 'A rendered ordinary Today row is required');
+        const todayId = Number(todayRow.dataset.tabId), nativeToday = await chrome.tabs.get(todayId);
+        assert.equal(live(todayId), todayRow);
+        assert.equal(nativeToday.id, todayId);
+        assert.equal(nativeToday.windowId, 10);
+        assert.equal(nativeToday.pinned, false);
+        assert(!nativeToday.incognito);
+        assert.equal(nativeToday.url, todayRow.dataset.url);
+        assert(!local.pinnedTabStatesById[todayId]?.bookmarkId);
+        await context(todayId); assert(menuItem('copyLink')); assert.equal(menuItem('copySavedUrl'), null, 'ordinary Today');
+        clear();
+
+        // Favorites use their own separate menu path even when attached to
+        // a live native tab at an address different from the saved record.
+        const send = chrome.runtime.sendMessage;
+        chrome.runtime.sendMessage = message => message.type === 'favoriteStore' && message.action === 'get'
+            ? Promise.resolve({ success: true, favorites: [
+                { id: 'copy-live-favorite', title: 'Live Favorite', url: savedUrl, tabId: 2 },
+                { id: 'copy-closed-favorite', title: 'Closed Favorite', url: savedUrl, tabId: null }
+            ], nativeTabs: [{ id: 620, index: 0, title: 'Browser pin', url: currentUrl, pinned: true }] })
+            : send(message);
+        try {
+            await onChanged.emit({ favoriteSession: { newValue: { fixture: true } } }, 'session'); await wait(50);
+            for (const selector of ['[data-favorite-id="copy-live-favorite"]', '[data-favorite-id="copy-closed-favorite"]', '.native-favorite[data-tab-id="620"]']) {
+                const favorite = document.querySelector('#pinnedFavicons ' + selector); assert(favorite);
+                event(favorite, 'contextmenu');
+                assert(document.getElementById('tab-context-menu'));
+                assert.equal(menuItem('copySavedUrl'), null);
+                assert.doesNotMatch(document.getElementById('tab-context-menu').textContent, /Copy Saved URL/);
+                clear();
+            }
+        } finally {
+            chrome.runtime.sendMessage = send;
+            await onChanged.emit({ favoriteSession: { newValue: {} } }, 'session'); await wait(50);
+        }
+        assert.equal(requests.length, 4); assert.deepEqual(copied, [savedUrl, savedUrl, currentUrl]);
+        assert.deepEqual(readProof(), proof);
+    } finally {
+        clear(); beforeTabMenuRequest = null;
+        for (const key of Object.keys(tab)) delete tab[key];
+        Object.assign(tab, original);
+        await chrome.tabs.onUpdated.emit(tab.id, { url: tab.url }, structuredClone(tab)); await refresh();
+        if (descriptor) Object.defineProperty(globalThis, 'navigator', descriptor);
+        else delete globalThis.navigator;
+    }
 });
 
 

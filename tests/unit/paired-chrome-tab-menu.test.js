@@ -348,3 +348,29 @@ test('keyboard current-URL AX receipt retains strict scalar assertions without n
         assert.throws(() => assertUseCurrentUrlMenuAccessibility(wrong));
     }
 });
+
+test('genuine clipboard reads distinguish saved, live and closed results before the live URL becomes the saved URL', async () => {
+    const source = await readFile(new URL('../../scripts/paired-chrome-tab-menu.mjs', import.meta.url), 'utf8');
+    const at = source.indexOf('const copyCases = ['), end = source.indexOf('const beforeUseCurrent = await read();', at);
+    assert(at >= 0 && end > at);
+    const scope = source.slice(at, end);
+    let cursor = 0;
+    for (const line of [
+        "'copyLink', `${base}/ordinary`, 'ordinary-seed'",
+        "'copySavedUrl', `${base}/edited`, 'live-saved'",
+        "'copyLink', `${base}/away`, 'live-current'",
+        "'copyLink', `${base}/edited`, 'closed-saved'",
+        'assert.equal(findBookmark(beforeCopy, seeded.live.id).url, `${base}/edited`)',
+        'assert.equal(findBookmark(beforeCopy, seeded.closed.id).url, `${base}/edited`)',
+        'assert.equal(findTab(beforeCopy, pinTabId).url, `${base}/away`)',
+        'assert.notEqual(clipboardProof.at(-1).expected, expected)',
+        'await item(action)', "await input.press('KeyV')",
+        'assert.equal(await input.evaluate(node => node.value), expected)',
+        'assertTabMenuCancelled(beforeCopy, afterCopy)', "await checkpoint('clipboard'"
+    ]) {
+        const index = scope.indexOf(line, cursor);
+        assert(index >= cursor, 'Missing or out-of-order proof: ' + line);
+        cursor = index + line.length;
+    }
+    assert(!/clipboard\.read|overridePermissions|dispatchEvent\(/.test(scope));
+});
