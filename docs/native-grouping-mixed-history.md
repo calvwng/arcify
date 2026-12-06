@@ -51,7 +51,11 @@ For reproduction, download the four original artifacts linked above and run:
 node scripts/replay-group-history-checkpoints.mjs red-101.zip green-142.zip red-142.zip green-148.zip
 ```
 
-The script accepts them in any order, checks each ZIP against its registered SHA-256, refuses other inputs, and never downloads, starts Chrome or writes storage. It checks 32 endpoint combinations and nine distinct interim/initial ledgers per run. The earlier 38/49 failure still lacks this evidence; [the separate diagnostic](https://github.com/calvwng/arcify/pull/170) captures counts only if that particular failure recurs.
+The script accepts them in any order, checks each ZIP against its registered SHA-256, refuses other inputs, and never downloads, starts Chrome or writes storage. It checks 32 endpoint combinations and nine distinct interim/initial ledgers per run.
+
+**Holdout:** After freezing the four-run comparison, the same predicates were applied to the [#159 failing artifact](https://github.com/calvwng/arcify/actions/runs/47587618055/artifacts/15961706082). Its failure was already known; what was not used to fit the comparison was its eight-cell pattern. All eight combinations followed the red pattern, with no change to membership, restored witnesses or the other windows. Its seven-slot record had only **one** blocking direct newer choice, an unretired six-slot record; a retired direct edge is not necessary. Add the original #159 ZIP as a fifth argument to reproduce. This is a check on a separate run, not a blind prediction of its failure or an estimate of failure frequency.
+
+The #149 and [#162](https://github.com/calvwng/arcify/actions/runs/47589316276/job/145891693899) 38/49 failures occurred *before* this scenario. Offline replay confirms both had one moved, ungrouped tab and no native destination mapping. Neither captured the sealed layout at that point. [The separate diagnostic](https://github.com/calvwng/arcify/pull/170) captures counts only if that particular failure recurs.
 
 ## Repair boundary
 

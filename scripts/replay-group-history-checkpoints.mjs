@@ -1,6 +1,6 @@
 /**
  * Offline comparison of four SHA-pinned synthetic paired-smoke artifacts.
- * Usage: node scripts/replay-group-history-checkpoints.mjs <zip1> <zip2> <zip3> <zip4>
+ * Usage: node scripts/replay-group-history-checkpoints.mjs <zip1> <zip2> <zip3> <zip4> [#159-holdout.zip]
  * Requires Node 22+ and unzip. No browser launch, network, profile, mutation or retries.
  */
 import assert from 'node:assert/strict';
@@ -19,13 +19,16 @@ const known = new Map([
     ['64e4086a99abbf789b82a70c3f34e568062162b4a7883e41d062f9f35c0de9c1', ['#142 red', 'failed']],
     ['87a1211c7439886d7e1410b7e780508a7f59c25905b20f5b9645b369e6bbd033', ['#148 green', 'passed']]
 ]);
+// Added only after the four-artifact model above was frozen. This entry
+// supplies a new fixture, not another predicate or a per-artifact override.
+const holdout = ['981de7a988a1de85d118343cf3ebb41511e54fd48b3a111f31c6d484bae69807', ['#159 holdout red', 'failed']];
 const clone = structuredClone;
 const values = (receipt, area) => Object.fromEntries(Object.entries(receipt.data[area]).filter(([, v]) => v.present).map(([k, v]) => [k, v.value]));
 function artifact(file) {
     const size = statSync(file).size;
     assert(size > 0 && size < 32 * 1024 * 1024, 'Expected an original bounded paired report ZIP.');
     const digest = () => createHash('sha256').update(readFileSync(file)).digest('hex');
-    const hash = digest(), info = known.get(hash);
+    const hash = digest(), info = known.get(hash) || (hash === holdout[0] && holdout[1]);
     assert(info, 'Unknown artifact SHA-256. Refusing to open it.');
     const bytes = execFileSync('unzip', ['-p', resolve(file), 'report.json'], { maxBuffer: 128 * 1024 * 1024 });
     assert.equal(hash, digest(), 'Artifact changed while reading.');
@@ -95,13 +98,16 @@ function strip(cp) {
 }
 
 export async function compareRecordedHistory(files) {
-    assert.equal(files.length, 4, 'Supply all four original ZIPs; no download is performed.');
+    assert([4,5].includes(files.length), 'Supply all four original ZIPs, optionally with the registered holdout; no download is performed.');
     const seen = new Set(), rows = [];
     for (const file of files) {
         const { hash, info: [label, status], report } = artifact(file); assert(!seen.has(hash), 'Duplicate input.'); seen.add(hash);
         const off = report.todayOrderSyncOff.checkpoints.filter(c => c.inputsBefore && c.inputsAfter);
         const early = off[0], late = report.todayOrderSyncOn.checkpoints.find(c => c.inputsBefore && c.inputsAfter);
-        assert.equal(off.length, 7); assert.equal(encode(strip(early)) === encode(strip(late)), true, 'Target strip or ownership changed.');
+        assert.equal(off.length, 7); assert.equal(strip(early).tabs.length, 7);
+        assert.equal(encode(strip(early)) === encode(strip(late)), true, 'Target strip or ownership changed.');
+        const earlyReceipt = early.before.selectionRecovery.receipt, lateReceipt = late.before.selectionRecovery.receipt;
+        assert(earlyReceipt.epoch !== lateReceipt.epoch && earlyReceipt.generation !== lateReceipt.generation, 'Expected a changed paired identity.');
         const points = { early, late }, matrix = { early: {}, late: {} };
         for (const [i, identity] of Object.entries(points)) for (const [j, ledger] of Object.entries(points)) {
             const withEarly = await replay(early, identity, ledger.inputsBefore);
@@ -122,10 +128,12 @@ export async function compareRecordedHistory(files) {
             const v = await replay(late, late, snapshot);
             assert.equal(v.reserved, layout.fingerprint !== values(early.inputsBefore, 'local').spaceDurableTodayLayout.fingerprint);
         }
+        assert.equal(revisions.size, 9);
         rows.push({ source: label, native: 'early and late', earlyIdentityEarlyLedger: matrix.early.early, earlyIdentityLateLedger: matrix.early.late,
             lateIdentityEarlyLedger: matrix.late.early, lateIdentityLateLedger: matrix.late.late, distinctSyncOffLedgers: revisions.size });
     }
-    assert.equal(seen.size, known.size);
+    assert([...known.keys()].every(hash => seen.has(hash)), 'All four original registered artifacts are required.');
+    assert.equal(seen.has(holdout[0]), files.length === 5);
     return rows;
 }
 
