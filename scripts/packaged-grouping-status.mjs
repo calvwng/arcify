@@ -63,7 +63,19 @@ export async function checkPackagedGroupingStatus({ browser, control, extensionI
         },phase+' stable focused baseline before one click');
         const stage={expectedStatus:expect,sender,quietMs:Date.now()-since,observations,beforeDigest:digest(pre.state)};
         evidence[phase]=stage;await record(evidence);
-        await page.click('#grouping-status-check');
+        if (phase==='syncOff') {
+            // A single real Tab from the native switch must reach the check;
+            // Enter must request the result, not toggle the setting or navigate.
+            await page.focus('#syncTabGroups');
+            assert.equal(await page.evaluate(()=>document.activeElement?.id),'syncTabGroups');
+            await page.keyboard.press('Tab');
+            assert.equal(await page.evaluate(()=>document.activeElement?.id),'grouping-status-check');
+            await page.keyboard.press('Enter');
+            stage.input='Tab from switch, Enter';
+        } else {
+            await page.click('#grouping-status-check');
+            stage.input='pointer';
+        }
         await page.waitForFunction(s=>document.querySelector('#grouping-status-result')?.textContent.includes(s),{},pattern);
         const after=await readState(page);
         stage.afterDigest=digest(after);stage.senderAfter=await source();stage.text=await page.$eval('#grouping-status-result',e=>e.textContent);
@@ -103,6 +115,31 @@ export async function checkPackagedGroupingStatus({ browser, control, extensionI
     await control.evaluate(()=>chrome.storage.sync.set({syncTabGroups:true}));
     await clicked(a,setup.held.win,'deferred','paused Space-to-Chrome grouping','held');await record(evidence);
     await clicked(b,setup.clear.win,'not-deferred','was not paused for restored tabs','clear');
+    // A real, already-checked Settings tab now changes windows. The transfer
+    // is fixture setup, not part of either no-write click comparison.
+    const transfer=await b.evaluate(async({from,to,options})=>{
+        const documentStart=performance.timeOrigin;
+        const before=await chrome.tabs.getCurrent();
+        if(before?.url!==options||before.incognito!==false||before.windowId!==from||
+            !document.querySelector('#grouping-status-result')?.textContent.includes('was not paused for restored tabs'))
+            throw Error('Transfer must start with the visible control-window result');
+        const moved=await chrome.tabs.move(before.id,{windowId:to,index:-1});
+        if(moved?.id!==before.id||moved.windowId!==to)throw Error('Real Settings tab did not transfer');
+        return {id:before.id,documentStart};
+    },{from:setup.clear.win,to:setup.held.win,options});
+    // The receiving window may not be active; don't use animation frames
+    // to poll the moved document or activate it to manufacture an invalidation.
+    const cleared=await poll(()=>b.evaluate(async ({id,win,options})=>{
+        const tab=await chrome.tabs.getCurrent();
+        return {atTarget:tab?.id===id && tab.windowId===win && tab.url===options,
+            blank:document.querySelector('#grouping-status-result')?.textContent==='',
+            documentStart:performance.timeOrigin};
+    },{id:transfer.id,win:setup.held.win,options}),value=>value.atTarget&&value.blank,
+        'same checked tab cleared its result after a real transfer');
+    assert.equal(cleared.documentStart,transfer.documentStart,'A reload is not evidence that a live Options document invalidated its result');
+    evidence.transferredSettingsTab={clearedBeforeNewCheck:true,sameDocument:true};
+    await record(evidence);
+    await clicked(b,setup.held.win,'deferred','paused Space-to-Chrome grouping','afterTransfer');
     const end=await readState(b),held=end.tabs.find(t=>t[0]===setup.held.tab),clear=end.tabs.find(t=>t[0]===setup.clear.tab);
     assert.equal(held[3],-1,'Observed held native tab must remain ungrouped');
     assert(clear[3]>=0,'Unaffected native control tab must actually be grouped');

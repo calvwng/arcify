@@ -1,5 +1,6 @@
 import { isSplitPinUrl } from './split-pin-identity.js';
 import { getSpaceTabs, spaceRequest } from './space-client.js';
+import { observeStartupPinInputs, planStartupPins, startupSavedBookmarks } from './startup-saved-pin-bindings.js';
 /**
  * Bookmark Utils - Consolidated bookmark operations for Arcify Chrome Extension
  * 
@@ -16,6 +17,7 @@ import { getSpaceTabs, spaceRequest } from './space-client.js';
  */
 
 import { Logger } from './logger.js';
+import { getSpaceBookmarkFolder } from './space-bookmarks.js';
 
 export const BookmarkUtils = {
 
@@ -245,7 +247,7 @@ export const BookmarkUtils = {
 
     /**
      * Match tabs with bookmarks in a folder and return tab IDs
-     * Processes bookmark folder recursively and finds corresponding tabs
+     * Processes the whole bookmark subtree before confirming any startup association
      * @param {Object} folder - Bookmark folder object
      * @param {string} spaceId - Space ID to match against
      * @param {Function} setTabNameOverride - Function to set tab name overrides
@@ -254,53 +256,66 @@ export const BookmarkUtils = {
      * @returns {Promise<Array>} Array of tab IDs that match bookmarks
      */
     async matchTabsWithBookmarks(folder, spaceId, setTabNameOverride = null, setPinnedTabState = null, claimedTabIds = null, getUrlKey = null, windowId = null) {
-        const bookmarks = [];
-        const items = folder.children || await chrome.bookmarks.getChildren(folder.id);
-        const { spaces = [] } = await chrome.storage.local.get('spaces');
-        const pinnedIds = new Set(spaces.find(s => s.id === spaceId)?.spaceBookmarks || []);
-        const tabs = (await getSpaceTabs(spaceId)).filter(tab => !tab.incognito && !tab.pinned && pinnedIds.has(tab.id) && (windowId === null || tab.windowId === windowId));
-        const claimed = claimedTabIds || new Set();
-        const { pinnedTabStatesById = {} } = await chrome.storage.local.get('pinnedTabStatesById');
-
-        for (const item of items) {
-            if (item.url) {
-                if (isSplitPinUrl(item.url)) continue;
-                // This is a bookmark. Pick the first matching tab that hasn't already
-                // been bound to another bookmark in this run, so URL twins don't both
-                // get claimed by a single bookmark.
-                const available = tabs.filter(t => !claimed.has(t.id));
-                const exact = available.filter(t => pinnedTabStatesById[t.id]?.bookmarkId === item.id);
-                let tab = exact[0] || available.find(t => t.url === item.url && !pinnedTabStatesById[t.id]?.bookmarkId);
-                // Legacy recovery is limited to already-pinned members without a binding.
-                // Ordinary temporary tabs must never be promoted by a matching URL.
-                if (!tab && getUrlKey) {
-                    const targetKey = getUrlKey(item.url);
-                    tab = available.find(t => !pinnedTabStatesById[t.id]?.bookmarkId && getUrlKey(t.url) === targetKey);
-                }
-                const matches = exact.length ? exact : tab ? [tab] : [];
-                for (const tab of matches) {
-                    claimed.add(tab.id);
-                    bookmarks.push(tab.id);
-                    // Set tab name override with the bookmark's title if needed
-                    if (item.title && item.title !== tab.title && setTabNameOverride) {
-                        await setTabNameOverride(tab.id, tab.url, item.title);
-                        Logger.log(`[BookmarkUtils] Override set for tab ${tab.id} from bookmark: ${item.title}`);
+        const claimed = claimedTabIds || new Set(), fence=observeStartupPinInputs(windowId);
+        try {
+            const read = async () => {
+                fence.check();
+                const [native,local]=await Promise.all([chrome.tabs.query({}),
+                    chrome.storage.local.get(['spaces','pinnedTabStatesById','tabNameOverridesById'])]);
+                const spaces=local.spaces||[], owners=spaces.filter(s=>s.id===spaceId);
+                if(owners.length!==1||(owners[0].bookmarkFolderId&&owners[0].bookmarkFolderId!==folder.id))
+                    throw Error('Saved Space changed. No new associations were confirmed.');
+                const root=owners[0].bookmarkFolderId?await getSpaceBookmarkFolder(owners[0]):folder;
+                if(folder.parentId!=null&&root.parentId!==folder.parentId)throw Error('Saved Space root changed.');
+                const bookmarks=await startupSavedBookmarks(root), ids=new Set(owners[0].spaceBookmarks);
+                const tabs=native.filter(t=>ids.has(t.id)&&!t.incognito&&!t.pinned&&(windowId===null||t.windowId===windowId));
+                const candidateIds=new Set(tabs.map(t=>t.id)), counts=new Map();
+                for(const space of spaces)for(const list of [space.spaceBookmarks,space.temporaryTabs])
+                    for(const id of list||[])if(candidateIds.has(id))counts.set(id,(counts.get(id)||0)+1);
+                if(tabs.some(t=>counts.get(t.id)!==1))throw Error('Saved tab ownership changed or is ambiguous.');
+                fence.check();
+                return {bookmarks,tabs,spaces,states:local.pinnedTabStatesById||{},names:local.tabNameOverridesById||{},claimed,key:getUrlKey||undefined};
+            };
+            const initial=await read(),{matches,retained}=planStartupPins(initial),keep=new Set(retained);
+            const layout=rows=>(rows||[]).map(s=>[s.id,s.bookmarkFolderId,s.spaceBookmarks,s.temporaryTabs]);
+            for(const {tab,mark,kind} of matches) {
+                const validate=async(forAlias=false)=>{
+                    const fresh=await read(), binding=fresh.states[tab.id]?.bookmarkId;
+                    if((kind==='exact'||forAlias&&setPinnedTabState)?binding!==mark.id:binding&&binding!==mark.id)
+                        throw Error('Saved pin binding changed during recovery.');
+                    if(kind==='legacy') {
+                        // The binding just written cannot validate itself.
+                        fresh.states={...fresh.states};delete fresh.states[tab.id];
                     }
-                    // Persist tab->bookmark binding so the renderer's primary matcher
-                    // (byBookmarkId) survives across sessions and isn't displaced by
-                    // newly opened URL twins.
-                    if (setPinnedTabState) {
-                        await setPinnedTabState(tab.id, { pinnedUrl: item.url, bookmarkId: item.id });
-                    }
+                    const next=planStartupPins(fresh).matches.find(m=>m.kind===kind&&m.tab.id===tab.id&&m.mark.id===mark.id);
+                    if(!next||next.tab.windowId!==tab.windowId||next.tab.url!==tab.url||next.mark.url!==mark.url||next.mark.title!==mark.title)
+                        throw Error('Saved tab or bookmark changed or became ambiguous.');
+                    // A canonical membership or matching candidate may change during async tree reads.
+                    // Verify the final snapshot without mistaking last-focus or our own alias write for a role change.
+                    const final=await chrome.storage.local.get(['spaces','pinnedTabStatesById']);
+                    if(JSON.stringify(layout(final.spaces))!==JSON.stringify(layout(fresh.spaces))
+                        ||fresh.tabs.some(t=>(final.pinnedTabStatesById?.[t.id]?.bookmarkId||null)!==(t.id===tab.id?binding||null:fresh.states[t.id]?.bookmarkId||null)))
+                        throw Error('Saved tab ownership changed during recovery.');
+                    fence.check();
+                };
+                const previous=initial.states[tab.id], previousName=initial.names[tab.id];
+                // A healthy exact pin already has both fields. Avoid a traversal
+                // or an idempotent storage setter per tab on normal sidebar open.
+                if(setPinnedTabState&&!(previous?.bookmarkId===mark.id&&previous.pinnedUrl===mark.url)) {
+                    await setPinnedTabState(tab.id,{pinnedUrl:mark.url,bookmarkId:mark.id},
+                        {onlyIfUnboundOrMatching:true,beforeWrite:()=>validate(false)});
                 }
-            } else {
-                // This is a folder, recursively process it
-                const subFolderBookmarks = await this.matchTabsWithBookmarks(item, spaceId, setTabNameOverride, setPinnedTabState, claimed, getUrlKey, windowId);
-                bookmarks.push(...subFolderBookmarks);
+                if(tab.url&&mark.title&&mark.title!==tab.title&&setTabNameOverride
+                    &&!(previousName?.name===mark.title&&previousName.originalDomain===new URL(tab.url).hostname)) {
+                    await setTabNameOverride(tab.id,tab.url,mark.title,{beforeWrite:()=>validate(true)});
+                }
+                keep.add(tab.id);
             }
-        }
-
-        return bookmarks;
+            fence.check();
+            if(claimedTabIds)for(const id of keep)claimedTabIds.add(id);
+            // These are retained membership IDs, NOT proof of bookmark identity.
+            return [...keep];
+        } finally { fence.stop(); }
     },
 
     /**

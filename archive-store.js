@@ -129,10 +129,16 @@ export class ArchiveStore {
     async addUnlocked(data, { beforeWrite = async () => {}, onAdded } = {}) {
         if (!record(data) || !data.url || !data.name || !data.spaceId || isStartupLauncherUrl(data.url)) return null;
         const { entries, absent } = await this.readEntriesUnlocked();
-        const existing = entries.find(entry => entry.url === data.url);
+        // A recoverable destination is a stable Space, not just a URL: the same
+        // page in another Space cannot stand in for the tab we are closing.
+        const existing = entries.find(entry => entry.spaceId === data.spaceId && entry.url === data.url);
         if (existing) return { entry: existing, added: false };
         const entry = { ...copy(data), entryId: crypto.randomUUID(), archivedAt: Date.now() };
-        const next = [...entries, entry].sort((a, b) => b.archivedAt - a.archivedAt).slice(0, 100);
+        // This is the newest insertion when timestamps tie. A clock reversal or
+        // imported future dates can still exclude it from the shared cap. Never
+        // report an archive (or close the live tab) without its retained row.
+        const next = [entry, ...entries].sort((a, b) => b.archivedAt - a.archivedAt).slice(0, 100);
+        if (!next.includes(entry)) return null;
         await beforeWrite();
         await chrome.storage.local.set({ [ARCHIVE_KEY]: next });
         onAdded?.(absent ? undefined : entries, next);
@@ -422,6 +428,9 @@ export class ArchiveStore {
             if (!tab || tab.id !== tabId || tab.windowId !== windowId || tab.url !== url
                 || tab.incognito || tab.pinned
                 || this.store.isGlobalTab(tab) || isStartupLauncherTab(tab) || owners.length !== 1 || owners[0].space.id !== spaceId) stale();
+            // The alarm must not close a page that Archive itself cannot reopen.
+            // This is an ineligible tab, not a failed sweep: later idle tabs still run.
+            if (automatic && !isReopenableArchiveUrl(tab.url)) throw autoRevoked;
             const pendingNavigation = tab.pendingUrl && tab.pendingUrl !== url;
             if (pendingNavigation && !(automatic && isStillIdle && owners[0].section === 'temporaryTabs')) stale();
             // Only the alarm supplies this cancellation guard. Joining a native

@@ -129,17 +129,29 @@ const Utils = {
         this._tabNameChain = run.then(() => {}, () => {});
         return run;
     },
-    setTabNameOverride: async function (tabId, url, name) {
+    setTabNameOverride: async function (tabId, url, name, {beforeWrite=null}={}) {
         if (!tabId || !url || !name) return;
         const originalDomain = new URL(url).hostname;
         return this._serializeTabNameOp(async () => {
             const overrides = await this.getTabNameOverrides();
             const tab = await chrome.tabs.get(tabId);
             if (tab.incognito) throw new Error('Private tabs cannot store Space metadata.');
+            if(beforeWrite)await beforeWrite();
             const previous = overrides[tabId];
             if (previous && Object.keys(previous).length === 2 && previous.name === name && previous.originalDomain === originalDomain) return;
-            overrides[tabId] = { name, originalDomain };
+            const written={name,originalDomain};
+            overrides[tabId] = written;
             await this.saveTabNameOverrides(overrides);
+            if(beforeWrite)try {await beforeWrite();} catch(error) {
+                // Only roll back this call's still-exact record while holding
+                // the name lock. Never overwrite a newer user edit.
+                const latest=await this.getTabNameOverrides(), current=latest[tabId];
+                if(current&&Object.keys(current).length===2&&current.name===written.name&&current.originalDomain===written.originalDomain) {
+                    if(previous)latest[tabId]=previous;else delete latest[tabId];
+                    await this.saveTabNameOverrides(latest);
+                }
+                throw error;
+            }
         });
     },
     removeTabNameOverride: async function (tabId) {

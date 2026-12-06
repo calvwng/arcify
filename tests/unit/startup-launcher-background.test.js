@@ -206,6 +206,24 @@ for (const boundary of ['before-sweep', 'queued', 'before-write', 'after-write']
     });
 }
 
+for (const url of ['chrome://newtab/', 'chrome://newtab/?fixture#test', 'chrome://flags/', 'chrome-extension://other/page.html']) {
+    test(`automatic archive keeps an unreopenable ${url} and still archives the next eligible Today tab`, async () => {
+        const app = fixture({ alarmIntegration: true });
+        Object.assign(app.tabs[0], { url, title: 'Unreopenable page', splitViewId: -1 });
+        await app.fire();
+        assert.deepEqual(app.removed, [2]);
+        assert.deepEqual(app.local.archivedTabs.map(entry => [entry.url, entry.spaceId]), [['https://browsing.test/', 'home']]);
+    });
+}
+
+test('automatic archive still handles a supported browser page', async () => {
+    const app = fixture({ alarmIntegration: true });
+    Object.assign(app.tabs[0], { url: 'chrome://version/', title: 'Version' });
+    await app.fire();
+    assert.deepEqual(app.removed, [1, 2]);
+    assert.deepEqual(app.local.archivedTabs.map(entry => entry.url).sort(), ['chrome://version/', 'https://browsing.test/']);
+});
+
 test('manual and unguarded writers retain the original native-split refusal', async () => {
     for (const options of [{}, { automatic: true }]) {
         const app = fixture({ alarmIntegration: true });

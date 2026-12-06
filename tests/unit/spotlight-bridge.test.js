@@ -1244,3 +1244,15 @@ test('provider never accepts an aliased helper owned by a different extension do
     assertError(await createSpotlightBridge(store)(request('openTab', payload), SENDER), 'STALE_HELPER_SOURCE');
     assert.equal(challenged, false); assert.equal(writes('tab.create').length, 0);
 });
+
+test('Spotlight uses the native title of an unidentified saved pin but keeps a same-URL Today alias', async () => {
+    local.spaces[0].spaceBookmarks.push(1);
+    local.spaces[0].temporaryTabs = local.spaces[0].temporaryTabs.filter(id => id !== 1);
+    local.tabNameOverridesById = {1:{name:'Stale guessed pin name'},2:{name:'My Today alias'}};
+    const snapshot=await getBridgeSnapshot(await makeStore(),1);
+    assert.equal(snapshot.tabs.find(t=>t.id===1).title,'First');
+    assert.equal(snapshot.tabs.find(t=>t.id===2).title,'My Today alias');
+    assert.equal(local.tabNameOverridesById[1].name,'Stale guessed pin name');
+    assert.equal(snapshot.bookmarks.find(m=>m.id==='twin-2').tabId,null);
+    assert.deepEqual(mutations,[]);
+});
