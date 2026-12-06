@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { createHash } from 'node:crypto';
 import { readSourceText } from '../source-text.js';
+import { originalSavedSplitWatchBytes, savedSplitWatchPaths } from './helpers/saved-split-workflow-watch.js';
 import { createPairedChromeRunReport, beginPairedChromeCase, assertPairedChromeRunPassed } from '../../scripts/paired-chrome-run-plan.mjs';
 
 const smoke = readSourceText(new URL('../../scripts/paired-chrome-smoke.mjs', import.meta.url));
@@ -524,7 +525,7 @@ function assertOriginalWorkflowReceipts(workflow) {
         'scripts/paired-chrome-spotlight-split.mjs', 'spotlight-split-actions.js',
         'tests/unit/spotlight-split-actions.test.js', 'tests/unit/paired-chrome-spotlight-split.test.js',
         'tests/unit/paired-chrome-split-wiring.test.js', 'scripts/lib/spotlight-pair-split-*.mjs', 'docs/spotlight-split-actions.md'];
-    const legacyWorkflow = originalNativeMenuWatchBytes(workflow);
+    const legacyWorkflow = originalNativeMenuWatchBytes(originalSavedSplitWatchBytes(workflow));
     const originalEvents = addedWatchPaths.reduce((source, path) => source.replace(`      - '${path}'\n`, ''), legacyWorkflow.slice(0, legacyWorkflow.indexOf('jobs:')))
         .replace(/  workflow_dispatch:\n    inputs:[\s\S]*?(?=  pull_request:)/, '  workflow_dispatch:\n');
     assert.equal(digest(originalEvents), '1bc18e330dfd97cfdca18fa5cb05a035dd3061ed1a61e182c82019aee5d1e1d1');
@@ -699,4 +700,20 @@ test('legacy callback receipts reject missing, duplicate or wrong native menu ad
 test('fresh helper wiring inverse rejects missing, duplicated and wrong-mode setup',async()=>{
  const definitions=[];await runOrchestration('full',null,definitions);const original=definitions.find(d=>d.caseIndex===36);
  for(const callback of [original.callback.replace(freshHelperSetup,''),original.callback.replace(freshHelperSetup,freshHelperSetup+freshHelperSetup),original.callback.replace("report.runMode === 'full'","report.runMode === 'favorite-lifecycle'")])assert.throws(()=>originalCallbackBytes({...original,callback}),/Exact full-only/);
+});
+
+test('the reviewed saved-Split watch block is required exactly once and in its original trigger position', () => {
+    const lines = savedSplitWatchPaths.map(path => "      - '" + path + "'\n");
+    const block = lines.join('');
+    assert(workflow.includes(block));
+    const normalized = originalSavedSplitWatchBytes(workflow);
+    assert(lines.every(line => !normalized.includes(line)));
+    assert.throws(() => originalSavedSplitWatchBytes(workflow.replace(lines[0], '')), /Exactly one/);
+    assert.throws(() => originalSavedSplitWatchBytes(workflow.replace(lines[0], lines[0] + lines[0])), /Exactly one/);
+    assert.throws(() => originalSavedSplitWatchBytes(workflow.replace(block, lines[1] + lines[0] + lines.slice(2).join(''))), /order and insertion point/);
+    const moved = workflow.replace(block, '').replace('jobs:\n', 'jobs:\n' + block);
+    assert.throws(() => originalSavedSplitWatchBytes(moved), /trigger header/);
+    const movedWithinHeader = workflow.replace(block, '').replace("      - 'native-split-safety.js'\n", block + "      - 'native-split-safety.js'\n");
+    assert.throws(() => originalSavedSplitWatchBytes(movedWithinHeader), /order and insertion point/);
+    assert.throws(() => assertOriginalWorkflowReceipts(workflow.replace(block, block + "      - 'unreviewed.js'\n")), /Expected values/);
 });

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { createHash } from 'node:crypto';
 import { readSourceText } from '../source-text.js';
+import { originalSavedSplitWatchBytes } from './helpers/saved-split-workflow-watch.js';
 import { LITTLE_ARC_CASE_NAME, serveLittleArcFixture } from '../../scripts/paired-chrome-little-arc.mjs';
 import { createPairedChromeRunReport } from '../../scripts/paired-chrome-run-plan.mjs';
 import { validateLittleArcAcceptanceContext } from '../../scripts/paired-chrome-little-arc-context.mjs';
@@ -152,7 +153,7 @@ function originalNativeMenuWatchBytes(text) {
 function originalLittleArcWorkflowBytes(workflow) {
     // Exact additional base for the reviewed stacked split-pin draft only.
     workflow = workflow.replace('    branches: [main, integration/four-priority-workstreams]\n', '    branches: [main]\n');
-    const legacy = originalNativeMenuWatchBytes(workflow)
+    const legacy = originalNativeMenuWatchBytes(originalSavedSplitWatchBytes(workflow))
         .replace("      - 'scripts/paired-chrome-spotlight-folders.mjs'\n", '')
         .replace("      - 'tests/unit/paired-chrome-spotlight-folders.test.js'\n", '');
     const restored = legacy.slice(0, legacy.indexOf('  # Supplemental fresh-profile case 38:'))
