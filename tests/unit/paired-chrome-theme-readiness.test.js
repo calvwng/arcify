@@ -91,7 +91,10 @@ test('legacy cleanup restores exact original key presence and preserves every un
     const prior = globalThis.chrome, f = syncFixture(); globalThis.chrome = f.api;
     try { await restoreThemeLegacySync({ evaluate: (fn, args) => fn(args) }, f.original, f.receipt);
         assert.deepEqual(f.current, f.original); assert.deepEqual(f.calls[0], ['set', { syncTabGroups: false }]);
-        assert.equal(f.calls[1][1].length, 11); assert(!f.calls[1][1].includes('untouched'));
+        assert.deepEqual(f.calls[1][1].slice().sort(), ['defaultSpaceName', 'startupLauncherEnabled', 'startupPromptEnabled',
+            'ordinaryFavoriteTabs', 'invertTabOrder', 'todayNewTabsAtTop', 'showAllOpenTabsInCollapsedFolders',
+            'colorOverrides', 'debugLoggingEnabled'].sort());
+        assert(!f.calls[1][1].includes('untouched'));
     } finally { globalThis.chrome = prior; }
 });
 test('legacy cleanup refuses an unowned concurrent change without overwriting or removing anything', async () => {
@@ -215,6 +218,8 @@ test('theme cleanup restores sparse sync after the actual Settings form save', a
     runInNewContext(source, context);
     await context.saveOptions();
     assert.equal(current.syncTabGroups, true);
+    assert(!Object.hasOwn(current, 'autoArchiveEnabled'));
+    assert(!Object.hasOwn(current, 'autoArchiveIdleMinutes'));
     const receipt = { wrote: true, trace: [{ type: 'change', trusted: true }], sync: structuredClone(current) };
     const previous = globalThis.chrome;
     globalThis.chrome = api;
