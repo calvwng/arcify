@@ -553,7 +553,7 @@ async function initializeNormalSidebar() {
     await initSidebar();
     archiveIntentConsumer = createArchiveIntentConsumer({ document, getState: () => ({ ready: sidebarReady && !pendingActiveSpaceId,
         revision: archiveDisplayRevision, windowId: currentWindow?.id, spaceId: activeSpaceId, bookmarkFolderId: spaces.find(space => space.id === activeSpaceId)?.bookmarkFolderId }),
-        showPopup: showArchivedTabsPopup, onError: showFavoritesStatus });
+        showPopup: spaceId => showArchivedTabsPopup(spaceId, () => spaces), onError: showFavoritesStatus });
     archiveIntentConsumer.start();
     await updatePinnedFavicons(); // Initial load before taking the tour baseline
     initSidebarTour().catch(error => Logger.error("Tour initialization failed:", error));
@@ -1143,7 +1143,7 @@ function createSpaceElement(space) {
     archiveButton.addEventListener('click', (e) => {
         e.stopPropagation(); // Prevent closing immediately if clicking outside logic exists
         const opening = !popup.classList.contains('visible');
-        if (opening) showArchivedTabsPopup(space.id);
+        if (opening) showArchivedTabsPopup(space.id, () => spaces);
         setArchivePopupOpen(spaceContainer, opening);
     });
 

@@ -23,6 +23,8 @@ Existing sidebar Utils functions use the authenticated `archiveStore` internal m
 
 The Archive popup has a local title/address search. Whitespace-separated search terms are matched case-insensitively against the currently rendered saved title or URL, preserving native archive order and separate same-URL entries. This only hides nonmatching rows; typing or Enter never reopens a tab, changes the archive, or makes another worker request. Reopening the popup clears the query. The result count is separate from reopen warnings; only an explicit visible row/restore action uses the existing exact entry receipt and original Space checks. Search terms are not persisted, logged or sent to another service.
 
+The sidebar shows the current name indicated by sidebar metadata for each entry's original Space, including when that Space is not active. When distinct Spaces have the same display name, each gets its current one-based position in the sidebar switcher. Reopening the popup refreshes names and positions after a rename or reorder. “Original Space: unknown” means the sidebar metadata cannot uniquely match both the recorded Space and its captured folder; it does not redirect a restore to the active Space. The keyboard-accessible restore button name the entry and known destination. These labels are display-only: reopening still uses the exact original entry and store checks. Search remains a saved-title/address filter, not a Space-name search.
+
 A stale ordinary sidebar row has no archived timestamp or entry identity. Its old first-URL fallback now asks the user to choose the exact entry in the existing archive popup. It never guesses among archived rows or rebuilds a pin.
 
 ## Reopen lifecycle
