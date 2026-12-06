@@ -12,7 +12,7 @@ import { enqueueBookmarkOperation } from '../../bookmark-writer.js';
 
 const source = readFileSync(new URL('../../background.js', import.meta.url), 'utf8').replace(/^import .*;\s*$/gm, '');
 function fixture({ alarmIntegration = false } = {}) {
-    const onAlarm = [], onActivated = [], onChanged = [], hooks = {};
+    const onAlarm = [], onActivated = [], onChanged = [], hooks = {}, alarmState = new Map();
     const clock = { now: 1_800_000_000_000 };
     const settings = { autoArchiveEnabled: true, autoArchiveIdleMinutes: 10 };
     const messages = [], startups = [], archives = [], removed = [], alarms = [], actions = [], globals = new Set();
@@ -27,7 +27,9 @@ function fixture({ alarmIntegration = false } = {}) {
         runtime: { id: 'arcify', getURL: path => `chrome-extension://arcify/${path}`, onInstalled: event,
             onStartup: { addListener: fn => startups.push(fn) }, onMessage: { addListener: fn => messages.push(fn) } },
         sidePanel: { setPanelBehavior: async () => {} }, commands: { onCommand: event },
-        alarms: { onAlarm: { addListener: fn => onAlarm.push(fn) }, clear: async () => {}, create: async (...args) => alarms.push(args) },
+        alarms: { onAlarm: { addListener: fn => onAlarm.push(fn) },
+            clear: async name => { await hooks.beforeClearAlarm?.(name); alarmState.delete(name); },
+            create: async (name, spec) => { alarms.push([name, spec]); await hooks.beforeCreateAlarm?.(name, spec); alarmState.set(name, structuredClone(spec)); } },
         storage: { onChanged: { addListener: fn => onChanged.push(fn) }, local: area(local), session: area(session) },
         windows: { onRemoved: event },
         tabs: { onCreated: event, onActivated: { addListener: fn => onActivated.push(fn) }, onUpdated: event, onRemoved: event, query: async () => tabs,
@@ -53,12 +55,12 @@ function fixture({ alarmIntegration = false } = {}) {
         registerPeek() {},
         createFavoriteContinuity: () => ({}), FavoriteStore: class { install() {} }, registerFavoriteMessages() {}, registerTodayFolderMessages() {}, registerTodayMoveMessages() {}, registerGeneralUndoMessages() {}, registerTodayRecoveryMessages() {}, registerSharedToday() {}, registerLittleArcHeader() {}, registerLittleArcLinkMenu() {}, registerSavedMoveMessages() {}, registerSelectedTabClose() {}, registerTabMenuMessages() {}, registerTodaySplitMessages() {}, registerSavedSplitMessages() {}, registerSplitPinMessages() {}, registerMoveTabWindowMessages() {}, registerArchiveMessages() {},
         SpaceStore: class { isTransientTab() { return false; } isTransientWindow() { return false; } forgetTab() {} async persist() {} archiveStore = alarmIntegration ? new ArchiveStore(this) : { archiveUnlocked: async request => { archives.push({ url: request.url, spaceId: request.spaceId }); removed.push(request.tabId); } }; spaces = [{ id: 'home', bookmarkFolderId: 'home-folder', spaceBookmarks: [], temporaryTabs: [1, 2] }]; install() {} async run(fn) { await hooks.beforeRun?.(); return fn(); } isGlobalTab(tab) { return globals.has(tab.id); } async dispatch(message) { actions.push(message); return this.spaces; } },
-        Utils: { getSettings: async () => ({ ...settings }),
+        Utils: { getSettings: async () => { const observed = { ...settings }; await hooks.beforeSettings?.(observed); return observed; },
             getPinnedTabStates: async () => ({}), addArchivedTab: async tab => archives.push(tab) },
         Logger: { log() {}, error(error) { throw error; } } };
     runInNewContext(source, context);
     return { fire: () => onAlarm[0]({ name: 'autoArchiveTabsAlarm' }), activate: id => Promise.all(onActivated.map(fn => fn({ tabId: id, windowId: 1 }))),
-        settingsChanged: change => onChanged.forEach(fn => fn(change, 'sync')), hooks, clock, settings, context, messages, startups, archives, removed, alarms, launcherRegistered, actions, globals, tabs, local, session, bookmarkCreates };
+        settingsChanged: change => onChanged.forEach(fn => fn(change, 'sync')), hooks, alarmState, clock, settings, context, messages, startups, archives, removed, alarms, launcherRegistered, actions, globals, tabs, local, session, bookmarkCreates };
 }
 
 test('startup launcher registration preserves existing auto-archive startup hook', async () => {
@@ -459,4 +461,69 @@ test('recent tabs use only current-session observations and native recent activi
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(replies[0].success, true);
     assert.deepEqual(Array.from(replies[0].tabs, tab => [tab.id, tab.lastActivity]), [[3, app.clock.now], [2, 0]]);
+});
+
+function alarmGate() {
+    let entered, release;
+    return { started: new Promise(resolve => { entered = resolve; }), hold: () => { entered(); return new Promise(resolve => { release = resolve; }); }, open: () => release() };
+}
+
+test('a superseded settings read cannot recreate an alarm after newer explicit disable', async () => {
+    const app = fixture(), old = alarmGate();
+    const name = 'autoArchiveTabsAlarm';
+    app.alarmState.set(name, { periodInMinutes: 5 });
+    let reads = 0;
+    app.hooks.beforeSettings = () => ++reads === 1 ? old.hold() : undefined;
+    const first = app.context.setupAutoArchiveAlarm();
+    await old.started;
+    app.settings.autoArchiveEnabled = false;
+    const newest = app.context.setupAutoArchiveAlarm();
+    // Deliver the captured read after the new request; it has stale enabled=true.
+    await new Promise(resolve => setImmediate(resolve));
+    old.open();
+    await Promise.all([first, newest]);
+    assert.equal(app.alarmState.has(name), false, 'the latest disable must win');
+    assert.deepEqual(app.alarms, [], 'superseded observation cannot issue create');
+});
+
+for (const direction of ['create-then-disable', 'clear-then-enable', 'create-then-extend']) test('an earlier issued alarm operation cannot outlast newer reconciliation: ' + direction, async () => {
+        const app = fixture(), old = alarmGate(), name = 'autoArchiveTabsAlarm';
+        let nativeOperations = 0;
+        const holdFirst = () => ++nativeOperations === 1 ? old.hold() : undefined;
+        app.hooks.beforeCreateAlarm = holdFirst;
+        app.hooks.beforeClearAlarm = holdFirst;
+        app.settings.autoArchiveEnabled = direction !== 'clear-then-enable';
+        app.settings.autoArchiveIdleMinutes = 60;
+        const first = app.context.setupAutoArchiveAlarm(); await old.started;
+        if (direction === 'create-then-disable') app.settings.autoArchiveEnabled = false;
+        else {
+            app.settings.autoArchiveEnabled = true;
+            app.settings.autoArchiveIdleMinutes = 1440;
+        }
+        const newest = app.context.setupAutoArchiveAlarm();
+        await new Promise(resolve => setImmediate(resolve)); old.open();
+        await Promise.all([first, newest]);
+        assert.equal(nativeOperations, 2);
+        if (direction === 'create-then-disable') assert.equal(app.alarmState.has(name), false, direction);
+        else assert.deepEqual(app.alarmState.get(name), { periodInMinutes: 720 }, direction);
+});
+
+test('the scheduler skips obsolete queued revisions and resumes after a reported native error', async () => {
+    const app = fixture(), old = alarmGate(), name = 'autoArchiveTabsAlarm';
+    let firstCall = true;
+    app.hooks.beforeCreateAlarm = async () => {
+        if (firstCall) { firstCall = false; await old.hold(); throw new Error('synthetic native failure'); }
+    };
+    const first = app.context.setupAutoArchiveAlarm();
+    // The fake logger intentionally throws; still do not poison newer work.
+    const failed = assert.rejects(first);
+    await old.started;
+    app.settings.autoArchiveIdleMinutes = 60;
+    const obsolete = app.context.setupAutoArchiveAlarm();
+    app.settings.autoArchiveIdleMinutes = 1440;
+    const newest = app.context.setupAutoArchiveAlarm();
+    old.open();
+    await Promise.all([failed, obsolete, newest]);
+    assert.deepEqual(app.alarms.map(([,spec]) => spec.periodInMinutes), [5,720]);
+    assert.deepEqual(app.alarmState.get(name), { periodInMinutes: 720 });
 });
