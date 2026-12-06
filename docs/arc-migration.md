@@ -54,6 +54,8 @@ Arc's official exporter describes a per-Space list of sidebar links, but does no
 
 Never paste the private checklist or export into an issue/PR or online converter. The goal is to save what you can before sunset, not to claim that the Markdown preserved information it did not record.
 
+**Copy a saved folder's links in Arcify:** Right-click a saved folder header (or focus it and press Shift+F10), then choose **Copy All Links**. It copies one plain-text URL per line from the folder and its nested saved bookmarks in the current sidebar order, including repeated addresses. It uses saved addresses, not the destinations of currently navigated pinned tabs. Only noncredentialed HTTP(S) links are copied; unsupported items, including saved Split View markers, are counted and skipped. Empty or stale folders leave the clipboard unchanged, and an unconfirmed clipboard result is not retried. This is a convenience for reviewing or manually transferring links, not a lossless export of titles, hierarchy, empty folders, live tabs or session state. Use a bookmark HTML export for structure.
+
 **For a by-hand sample:** Put “First” and “Second” at the same URL under one Space, with a nested folder and a third link between them. Add an empty folder, plus a link each under “Favorites” and “Today Tabs”. Pass only if titles, duplicates, parents and sibling order remain intact and no link was opened by discovery. If something differs, stop in the scratch profile; keep the original export and record the first changed path.
 
 ## If comparing Dia instead

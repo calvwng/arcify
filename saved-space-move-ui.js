@@ -162,7 +162,7 @@ export function appendSavedMovePicker(options) {
 
 // Preparation and the picker share one cancellable session. Stale menu nodes
 // cannot dispatch even if they are retained after Back, dismissal or replacement.
-export async function openSavedFolderContextMenu({ document, element, event, keyboard = false, prepareMove, createMoveAction,
+export async function openSavedFolderContextMenu({ document, element, event, keyboard = false, prepareMove, createMoveAction, createCopyAction,
     canCreate = async () => false, createFolder, deleteFolder, beginInteraction = () => () => {}, showStatus = () => {} }) {
     const focusTarget = element.querySelector(':scope > .folder-header') || element;
     const session = createContextMenuSession(document, { onEscape: () => { if (keyboard && focusTarget.isConnected) focusTarget.focus(); } });
@@ -181,18 +181,29 @@ export async function openSavedFolderContextMenu({ document, element, event, key
             menu.style.left = `${Math.max(5, Math.min(x, view.innerWidth - bounds.width - 5))}px`;
             menu.style.top = `${Math.max(5, Math.min(y, view.innerHeight - bounds.height - 5))}px`;
         }
-        function item(label, action, callback) {
+        function item(label, action, callback, trustedOnly = false) {
             const control = document.createElement('div'); control.className = 'context-menu-item';
             control.textContent = label; control.dataset.action = action; control.setAttribute('role', 'menuitem'); control.tabIndex = 0;
-            control.addEventListener('click', () => {
-                if (!session.active || !menu.contains(control)) return;
-                if (!snapshot.validate()) { session.close(); showStatus(STALE); return; }
+            const activate = event => {
+                if (!session.active || !menu.contains(control) || trustedOnly && event.isTrusted !== true) return;
+                if (!snapshot.validate()) {
+                    session.close(); showStatus(trustedOnly ? 'The saved folder changed. Reopen its menu. Nothing was copied.' : STALE); return;
+                }
                 session.close(); void Promise.resolve().then(callback).catch(error => showStatus(error.message));
+            };
+            control.addEventListener('click', activate);
+            control.addEventListener('keydown', event => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                event.preventDefault();
+                if (trustedOnly) {
+                    if (!event.repeat && !event.isComposing) activate(event);
+                } else control.click();
             });
-            control.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); control.click(); } });
             menu.append(control);
         }
         if (allowCreate) item('New Folder', 'newFolder', createFolder);
+        const copyAction = createCopyAction?.(snapshot);
+        if (copyAction) item('Copy All Links', 'copyAllFolderLinks', copyAction, true);
         appendSavedMovePicker({ document, menu, actions: createMoveAction(snapshot), close: session.close, active: () => session.active, reposition });
         item('Delete Folder', 'deleteFolder', deleteFolder);
         attached = session.attach(menu);

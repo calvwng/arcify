@@ -27,6 +27,7 @@ import { createTodayTabSelection } from './today-tab-selection.js';
 import { createTodayFolderAction } from './today-folder-ui.js';
 import { createTodaySpaceMoveAction } from './today-space-move-ui.js';
 import { createSavedSpaceMoveAction, captureSavedSelectionMove, captureSavedFolderMove, openSavedFolderContextMenu } from './saved-space-move-ui.js';
+import { createSavedFolderCopyAction, observeSavedFolderCopy, isSavedFolderCopyForeground } from './saved-folder-copy.js';
 import { createTodaySplitUI } from './today-split-ui.js';
 import { assertNotNativeSplit, hasNativeSplit } from './native-split-safety.js';
 import { createSavedFavoritesUI } from './saved-favorites-ui.js';
@@ -180,6 +181,14 @@ const savedMoveCapture = {
     readTree: id => chrome.bookmarks.getSubTree(id),
     readInverted: () => Utils.getInvertTabOrder()
 };
+const copySavedFolderLinks = createSavedFolderCopyAction({
+    ...savedMoveCapture,
+    readRoots: () => chrome.bookmarks.search({ title: 'Arcify' }),
+    observe: () => observeSavedFolderCopy({ bookmarks: chrome.bookmarks, storage: chrome.storage, document }),
+    foreground: () => isSavedFolderCopyForeground(document),
+    normalContext: () => chrome.extension?.inIncognitoContext === false,
+    showStatus: showFavoritesStatus
+});
 const moveSavedSelection = createSavedSpaceMoveAction({ selection: bookmarkSelection, getContext: favoritesContext,
     readInverted: () => Utils.getInvertTabOrder(),
     sendRequest: message => chrome.runtime.sendMessage(message), showStatus: showFavoritesStatus,
@@ -3943,7 +3952,7 @@ function setupFolderContextMenu(folderElement, space, item = null) {
         await openSavedFolderContextMenu({ document, element: folderElement, event, keyboard,
             prepareMove: active => captureSavedFolderMove(folderElement, { ...savedMoveCapture,
                 active: () => active() && !pendingActiveSpaceId }),
-            createMoveAction: moveSavedSelection,
+            createMoveAction: moveSavedSelection, createCopyAction: copySavedFolderLinks,
             canCreate: async () => {
                 const spaceFolder = await getSpaceBookmarkFolder(space);
                 return folderId && await canCreateFolder(spaceFolder.id, folderId);
