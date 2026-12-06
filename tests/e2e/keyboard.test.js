@@ -798,21 +798,39 @@ describe('Keyboard Shortcuts', () => {
     test('plain Space-switcher navigation focuses chips without switching or reordering', async () => {
       const chipSelector = '#spaceSwitcher button[data-space-id]';
       try {
-        let count = await sidebarPage.evaluate(selector => document.querySelectorAll(selector).length, chipSelector);
-        while (count < 3) {
-          await sidebarPage.close();
-          sidebarPage = await createSpace(browser, extensionId, `Keyboard Navigation ${count}`);
-          await sidebarPage.waitForFunction(previous => document.querySelectorAll('#spaceSwitcher button[data-space-id]').length > previous,
-            { polling: 50, timeout: 10000 }, count);
-          count = await sidebarPage.evaluate(selector => document.querySelectorAll(selector).length, chipSelector);
-        }
-        // Wait for the actual persisted active Space, not just the chip paint.
-        await sidebarPage.waitForFunction(async () => {
-          const active = document.querySelector('#spaceSwitcher button[aria-current=true]');
+        // The creation helper returns when the row and durable Space exist,
+        // before createNewSpace finishes activation and closes the drawer.
+        // Never take a keyboard baseline while that activation is still pending.
+        const waitReady = expectedName => sidebarPage.waitForFunction(async name => {
+          const strip = document.getElementById('spaceSwitcher');
+          const chips = [...strip.querySelectorAll('button[data-space-id]')];
+          const active = chips.filter(chip => chip.getAttribute('aria-current') === 'true');
+          const created = name === null ? active :
+            chips.filter(chip => chip.querySelector('.space-switcher-name')?.textContent === name);
+          if (active.length !== 1 || created.length !== 1 || active[0] !== created[0] ||
+            document.getElementById('addSpaceInputContainer').classList.contains('visible') ||
+            document.getElementById('addSpaceBtn').getAttribute('aria-expanded') !== 'false' ||
+            getComputedStyle(strip).visibility !== 'visible') return false;
+          const id = active[0].dataset.spaceId;
           const owner = await chrome.windows.getCurrent();
           const { activeSpaces = {} } = await chrome.storage.session.get('activeSpaces');
-          return active && active.dataset.spaceId === activeSpaces[owner.id];
-        }, { polling: 50, timeout: 10000 });
+          const { spaces = [] } = await chrome.storage.local.get('spaces');
+          return activeSpaces[owner.id] === id &&
+            spaces.some(space => space.id === id && (name === null || space.name === name));
+        }, { polling: 50, timeout: 10000 }, expectedName);
+        let count = await sidebarPage.evaluate(selector => document.querySelectorAll(selector).length, chipSelector);
+        let lastCreatedName = null;
+        while (count < 3) {
+          await sidebarPage.close();
+          lastCreatedName = `Keyboard Navigation ${count}`;
+          sidebarPage = await createSpace(browser, extensionId, lastCreatedName);
+          await sidebarPage.waitForFunction(previous => document.querySelectorAll('#spaceSwitcher button[data-space-id]').length > previous,
+            { polling: 50, timeout: 10000 }, count);
+          await waitReady(lastCreatedName);
+          count = await sidebarPage.evaluate(selector => document.querySelectorAll(selector).length, chipSelector);
+        }
+        await sidebarPage.bringToFront();
+        await waitReady(lastCreatedName);
         const snapshot = () => sidebarPage.evaluate(async () => {
           const chips = [...document.querySelectorAll('#spaceSwitcher button[data-space-id]')];
           const owner = await chrome.windows.getCurrent();
@@ -828,7 +846,6 @@ describe('Keyboard Shortcuts', () => {
         const [first, second] = before.order;
         const last = before.order.at(-1);
         expect(before.displayedActive).toEqual([before.storedActive]);
-        await sidebarPage.bringToFront();
         await sidebarPage.evaluate(() => {
           const strip = document.getElementById('spaceSwitcher');
           window.__spaceChipKeyReceipt = [];
