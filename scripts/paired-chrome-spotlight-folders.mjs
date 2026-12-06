@@ -54,19 +54,37 @@ export async function restoreFolderFixtureFocus({ expected, known, read, focusOn
         const dual = values => values.length === 2 && values.includes(previous) && values.includes(requested);
         assert(dual(sample.focused), 'Unexpected focused-window mismatch; no retry.');
         const deadline = now() + settleMs, maxReads = 20;
-        let lastEvents = [], targetSeen = false;
+        // Focus-event timestamps are not a stable way to identify a window
+        // switch. WINDOW_ID_NONE records no positively focused Chrome window;
+        // never count it as a target event. During the unresolved transition
+        // accept at most one trailing sentinel, then require two exact native
+        // target-only readbacks without a new sentinel or competing target.
+        // This proves sampled restoration, not uninterrupted focus.
+        let lastEvents = [], targetSeen = false, trailingNone = 0, exactReadbacks = 0;
+        receipt.trailingNoneObserved = 0; receipt.exactReadbacks = 0;
         const inspect = current => {
             validateFocusSample(current, known, requested);
             assert(dual(current.focused) || equalIds(current.focused, expected), 'Unexpected focused set during passive convergence.');
             assert(current.events.length >= lastEvents.length && lastEvents.every((e,i) =>
                 current.events[i].id === e.id && current.events[i].atMs === e.atMs), 'Native focus event receipt changed.');
+            let newNone = false;
             for (const entry of current.events.slice(lastEvents.length)) {
                 assert(entry.id === previous || entry.id === -1 || entry.id === requested, 'Unexpected native focus transition.');
-                assert(!targetSeen || entry.id === requested, 'Focus moved away after the requested target was observed.');
                 if (entry.id === requested) targetSeen = true;
+                else if (entry.id === -1) {
+                    // The native events and focused-bit read are not atomic.
+                    // A sample carrying a new sentinel cannot count toward
+                    // the final stable exact readbacks, even if bits are exact.
+                    assert(exactReadbacks === 0, 'Focus became absent after an exact restored readback.');
+                    if (targetSeen) {
+                        assert(trailingNone === 0, 'Repeated no-window event after requested target.');
+                        receipt.trailingNoneObserved = ++trailingNone;
+                    }
+                    newNone = true;
+                } else assert(!targetSeen, 'Focus moved to another window after the requested target was observed.');
             }
             lastEvents = current.events;
-            return equalIds(current.focused, expected) && targetSeen;
+            return equalIds(current.focused, expected) && targetSeen && !newNone;
         };
         inspect(sample);
         const timeoutError = () => new Error('Native focused-window set did not settle to the exact restored target with a focus receipt. Nothing was replayed.');
@@ -84,7 +102,12 @@ export async function restoreFolderFixtureFocus({ expected, known, read, focusOn
             } finally { clearTimeout(timer); }
             receipt.last = sample; receipt.passiveReads++;
             if (now() > deadline) break;
-            if (inspect(sample)) { receipt.mode = 'observed-exact-convergence'; return receipt; }
+            if (inspect(sample)) {
+                receipt.exactReadbacks = ++exactReadbacks;
+                if (exactReadbacks === 2) { receipt.mode = 'observed-exact-convergence'; return receipt; }
+            } else if (exactReadbacks) {
+                throw new Error('Exact restored focus did not remain exact. Nothing was replayed.');
+            }
         }
         throw timeoutError();
     } finally { retain(structuredClone(receipt)); }
