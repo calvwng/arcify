@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { durableFavoriteRecords, nativePinContents, assertUnchangedExtensionRegistry,
-    assertFreshFavoriteRead, assertFavoritesAfterRestart, assertFavoriteReopened, requestScopedFavorite, assertFavoriteRender, assertOrdinaryFavoriteRestartBoundary } from '../../scripts/paired-chrome-favorites-restart.mjs';
+    openFavoriteRestartReader, assertFreshFavoriteRead, assertFavoritesAfterRestart, assertFavoriteReopened, requestScopedFavorite, assertFavoriteRender, assertOrdinaryFavoriteRestartBoundary } from '../../scripts/paired-chrome-favorites-restart.mjs';
 import { FAVORITE_FAVICON_PNG, assertLegacyFavoriteRegistry } from '../../scripts/paired-chrome-favorite-icons.mjs';
 
 const retainedIcon = `data:image/png;base64,${FAVORITE_FAVICON_PNG.toString('base64')}`;
@@ -222,3 +222,71 @@ for (const [name, mutate] of [
         assert.throws(() => assertUnchangedExtensionRegistry(extensions(), after, extensions()));
     });
 }
+
+const readerUrl = 'chrome-extension://fixture/options.html';
+const rollover = () => new Error('Execution context was destroyed, most likely because of a navigation.');
+const committed = (extra = {}) => ({ id: 701, windowId: 70, url: readerUrl, pendingUrl: null, status: 'complete',
+    documentUrl: readerUrl, readyState: 'complete', ...extra });
+
+function readerTest(observations, { wait = 3, extraTargets = [], created = { id: 701, windowId: 70 } } = {}) {
+    const calls = { creates: [], observed: [], reads: 0, receipt: {} };
+    const makePage = source => ({ evaluate: async (_callback, url) => {
+        assert.equal(url, readerUrl);
+        calls.reads++;
+        const next = source.length > 1 ? source.shift() : source[0];
+        if (next instanceof Error) throw next;
+        return next;
+    } });
+    const targetFor = page => ({ type: () => 'page', url: () => readerUrl, page: async () => page });
+    const page = makePage(observations);
+    const targets = [targetFor(page), ...extraTargets.map(sequence => targetFor(makePage(sequence)))];
+    const run = () => openFavoriteRestartReader({ api: { evaluate: async (_callback, options) => {
+        calls.creates.push(options); return created;
+    } }, browser: { targets: () => targets }, windowId: 70, url: readerUrl, receipt: calls.receipt,
+    observePage: async p => { calls.observed.push(p); return p; },
+    poll: async (read, accept) => { for (let i = 0; i < wait; i++) if (accept(await read())) return true;
+        throw new Error('Observation deadline'); } });
+    return { calls, run, page };
+}
+
+test('restart reader observes rollover without replaying the native create and rejects same-URL decoys', async () => {
+    const { calls, run, page } = readerTest([rollover(), committed({ status: 'loading' }), committed()], {
+        extraTargets: [[committed({ id: 702 })], [committed({ id: 703, windowId: 72 })]] });
+    assert.equal((await run()).page, page);
+    assert.deepEqual(calls.creates, [{ windowId: 70, url: readerUrl, active: false }]);
+    assert.deepEqual(calls.observed, [page]); assert.equal(calls.receipt.contextRollovers, 1);
+    assert.equal(calls.receipt.observations, 3); assert.equal(calls.receipt.confirmed, true);
+    assert.deepEqual(calls.receipt.native, committed());
+});
+
+test('post-observer context rollover only repeats identity reads, never creates a replacement', async () => {
+    const { calls, run, page } = readerTest([committed(), rollover(), committed(), committed()]);
+    assert.equal((await run()).page, page); assert.equal(calls.creates.length, 1);
+    assert.equal(calls.receipt.contextRollovers, 1); assert.equal(calls.receipt.observations, 2);
+});
+
+for (const [rationale, observation] of [
+    ['different tab in the same window', committed({ id: 700 })],
+    ['different native URL', committed({ url: readerUrl + '?wrong' })],
+    ['different document URL', committed({ documentUrl: readerUrl + '?wrong' })],
+    ['new pending navigation', committed({ pendingUrl: readerUrl + '?leaving' })],
+    ['incomplete document', committed({ readyState: 'interactive' })],
+    ['incomplete native load', committed({ status: 'loading' })],
+    ['recurring rollover', rollover()]
+]) test('restart reader cannot accept ' + rationale, async () => {
+    const { calls, run } = readerTest([observation]);
+    await assert.rejects(run, /Observation deadline/); assert.equal(calls.creates.length, 1);
+    assert.equal(calls.receipt.confirmed, false);
+});
+
+test('exact tab in wrong native window, ambiguous targets, unknown failure, and wrong creation receipt fail closed', async () => {
+    for (const [fixture, pattern] of [
+        [readerTest([committed({ windowId: 99 })]), /another native window/],
+        [readerTest([committed()], { extraTargets: [[committed()]] }), /Ambiguous/],
+        [readerTest([new Error('Target closed')]), /Target closed/],
+        [readerTest([committed()], { created: { id: 701, windowId: 98 } }), /98 !== 70/]
+    ]) {
+        await assert.rejects(fixture.run, pattern);
+        assert.equal(fixture.calls.creates.length, 1); assert.equal(fixture.calls.observed.length, 0);
+    }
+});
