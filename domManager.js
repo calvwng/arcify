@@ -435,6 +435,7 @@ export async function showArchivedTabsPopup(activeSpaceId) {
     archivePopupRenders.set(popup, render);
     const current = () => popup.isConnected && archivePopupRenders.get(popup) === render;
     list.innerHTML = '';
+    popup.querySelector('.archive-search-controls')?.remove();
 
     // --- Archiving Controls ---
     let controls = popup.querySelector('.archiving-controls');
@@ -484,6 +485,50 @@ export async function showArchivedTabsPopup(activeSpaceId) {
     timeContainer.appendChild(timeInput);
     timeContainer.appendChild(hrLabel);
     controls.appendChild(timeContainer);
+
+    // Filter only the current rendered archive rows. The query is never sent
+    // to the worker, persisted or used as an entry identity or restore target.
+    const searchControls = document.createElement('div');
+    searchControls.className = 'archive-search-controls';
+    const searchLabel = document.createElement('label');
+    searchLabel.className = 'archive-search-label';
+    searchLabel.textContent = 'Search archived tabs';
+    const searchInput = document.createElement('input');
+    searchInput.type = 'search';
+    searchInput.className = 'archive-search-input';
+    searchInput.placeholder = 'Title or address';
+    searchInput.autocomplete = 'off';
+    searchInput.spellcheck = false;
+    searchInput.maxLength = 1024;
+    searchInput.disabled = true;
+    searchLabel.appendChild(searchInput);
+    searchControls.appendChild(searchLabel);
+    const searchStatus = document.createElement('p');
+    searchStatus.className = 'archive-search-status';
+    searchStatus.setAttribute('role', 'status');
+    searchStatus.setAttribute('aria-live', 'polite');
+    searchControls.appendChild(searchStatus);
+    popup.insertBefore(searchControls, list);
+    const searchableRows = new Map();
+    function applyArchiveFilter() {
+        if (!current() || !searchInput.isConnected) return;
+        const tokens = searchInput.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+        let visible = 0, total = 0;
+        for (const [item, fields] of searchableRows) {
+            if (!item.isConnected || !list.contains(item)) continue;
+            total++;
+            item.hidden = !tokens.every(token => fields.some(field => field.includes(token)));
+            if (!item.hidden) visible++;
+        }
+        searchInput.disabled = total === 0;
+        searchStatus.textContent = !total ? '' : !visible ? 'No matching archived tabs.'
+            : `Showing ${visible} of ${total} archived ${total === 1 ? 'tab' : 'tabs'}.`;
+    }
+    searchInput.addEventListener('input', applyArchiveFilter);
+    // Enter in a search field is not a restore gesture, even with one match.
+    searchInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); }
+    });
 
     // Event listeners
     toggle.addEventListener('change', async (e) => {
@@ -544,7 +589,7 @@ export async function showArchivedTabsPopup(activeSpaceId) {
             item.dataset.archiveEntryId = archivedTab.entryId;
             item.addEventListener('click', async (e) => {
                 e.stopPropagation();
-                if (restoring || !current() || !item.isConnected || !list.contains(item)) return;
+                if (restoring || !current() || !item.isConnected || !list.contains(item) || item.hidden) return;
                 restoring = true; restoreButton.disabled = true;
                 try {
                     const result = await Utils.restoreArchivedTab(archivedTab, { windowId: currentWindow.id,
@@ -552,6 +597,8 @@ export async function showArchivedTabsPopup(activeSpaceId) {
                     if (!result?.consumed) throw new Error('Reopening could not be confirmed. The entry is retained.');
                     if (!current() || !list.contains(item)) return;
                     item.remove();
+                    searchableRows.delete(item);
+                    applyArchiveFilter();
                     try { archiveView = await Utils.getArchiveView(currentWindow.id); } catch { /* A later click fails safely until refreshed. */ }
                     if (!current()) return;
                     message.textContent = result.warning || (list.children.length === 0 ? 'No archived tabs.' : '');
@@ -568,8 +615,10 @@ export async function showArchivedTabsPopup(activeSpaceId) {
             item.appendChild(details);
             item.appendChild(restoreButton);
             list.appendChild(item);
+            searchableRows.set(item, [archivedTab.name, archivedTab.url].map(value => typeof value === 'string' ? value.toLowerCase() : ''));
         });
     }
+    applyArchiveFilter();
 }
 
 // Toast notification for URL copy success

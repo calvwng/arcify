@@ -1430,6 +1430,21 @@ h3 {
     margin-top: 12px;
 }
 
+/* Archive filtering changes visibility only; hidden exact rows are not
+   keyboard targets even when the ordinary .tab rule sets display. */
+.archived-tabs-list .archived-item[hidden] { display: none !important; }
+.archive-search-controls { display: grid; gap: 4px; margin: 0 0 8px; padding: 0 16px 0 8px; color: inherit; }
+.archived-tabs-popup:not(.visible) .archive-search-controls { display: none; }
+.archive-search-label { display: grid; gap: 4px; font-size: 12px; }
+.archive-search-input {
+    width: 100%; box-sizing: border-box; min-width: 0; padding: 6px 8px;
+    font: inherit; border-radius: 6px; border: 1px solid var(--sidebar-border-color, #b8b8b8);
+    color: var(--theme-panel-text, #262626); background: var(--theme-panel-bg, #fff);
+}
+.archive-search-input:focus-visible { outline: 2px solid var(--accent-color, #2767c9); outline-offset: 1px; }
+.archive-search-input:disabled { opacity: 0.6; }
+.archive-search-status { margin: 0; min-height: 1em; font-size: 11px; color: var(--theme-panel-text, #444); }
+
 .archived-tabs-list {
     overflow-y: scroll;
     scrollbar-width: none;
