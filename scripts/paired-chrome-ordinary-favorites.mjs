@@ -82,6 +82,91 @@ export function assertOrdinaryFavoriteState(state, { favoriteId, tabId, windowId
     return tab;
 }
 
+// Fixture-only read-back. A regular sidebar.html tab is unlike the native
+// side panel: the Space click itself activates an owned content tab and hides
+// this helper. Observing logical selection alone cannot establish that handoff.
+function exactSpaceHandoffInputs(state, { windowId, sidebarTabId, sidebarUrl, spaceId, fixtureBase }) {
+    const { snapshot, tabs, spaces, activeSpaces, sidebar } = state;
+    assert.equal(snapshot.windowId, windowId);
+    assert.equal(sidebar.id, sidebarTabId);
+    assert.equal(sidebar.windowId, windowId);
+    assert.equal(sidebar.url, sidebarUrl);
+    const helper = tabs.filter(tab => tab.id === sidebarTabId);
+    assert.equal(helper.length, 1);
+    assert.equal(helper[0].windowId, windowId);
+    assert.equal(helper[0].url, sidebarUrl);
+    assert.equal(helper[0].pinned, false);
+    assert.equal(helper[0].incognito, false);
+    const nativeActive = tabs.filter(tab => tab.windowId === windowId && tab.active);
+    assert.equal(nativeActive.length, 1, 'Exactly one native tab must be active in the fixture window');
+    const stored = spaces.filter(space => space.id === spaceId);
+    const projected = snapshot.spaces.filter(space => space.id === spaceId);
+    assert.equal(stored.length, 1);
+    assert.equal(projected.length, 1);
+    const bookmarkFolderId = stored[0].bookmarkFolderId;
+    assert.equal(typeof bookmarkFolderId, 'string');
+    assert(bookmarkFolderId.trim().length > 0);
+    assert.equal(bookmarkFolderId, projected[0].bookmarkFolderId);
+    assert.equal(new Set(tabs.map(tab => tab.id)).size, tabs.length, 'Native tab IDs must be unique');
+    assert.equal(new Set(snapshot.tabs.map(tab => tab.id)).size, snapshot.tabs.length, 'Projected tab IDs must be unique');
+    const fixtureOrigin = new URL(fixtureBase);
+    assert(['http:', 'https:'].includes(fixtureOrigin.protocol));
+    // Only loaded pages served by this disposable fixture are content witnesses.
+    // An extension helper or external/pending page cannot qualify, even if a
+    // corrupt/stale membership record happens to call it a content tab.
+    const served = tab => {
+        try { return new URL(tab.url).origin === fixtureOrigin.origin &&
+            tab.status === 'complete' && (!tab.pendingUrl || tab.pendingUrl === tab.url); }
+        catch { return false; }
+    };
+    const storedOwners = tabId => spaces.flatMap(space => [...space.spaceBookmarks, ...space.temporaryTabs]
+        .filter(id => id === tabId).map(() => space.id));
+    const projectedOwners = tabId => snapshot.spaces.flatMap(space => space.tabIds.filter(id => id === tabId).map(() => space.id));
+    const globalIds = new Set(snapshot.favorites.map(favorite => favorite.tabId));
+    const eligible = tabs.filter(tab => {
+        const storedIds = storedOwners(tab.id), projectedIds = projectedOwners(tab.id);
+        const item = snapshot.tabs.find(item => item.id === tab.id);
+        return tab.windowId === windowId && tab.id !== sidebarTabId &&
+            tab.pinned === false && tab.incognito === false && !globalIds.has(tab.id) && served(tab) &&
+            storedIds.length === 1 && storedIds[0] === spaceId && projectedIds.length === 1 && projectedIds[0] === spaceId &&
+            item?.windowId === windowId && item.spaceId === spaceId && item.pinned === false && item.url === tab.url;
+    });
+    const eligibleIds = sorted(eligible.map(tab => tab.id));
+    assert(eligibleIds.length, 'Expected pre-existing eligible content tabs in the destination Space');
+    return { nativeActiveId: nativeActive[0].id, eligibleIds,
+        eligibleContents: eligible.map(({ id, url }) => ({ id, url })).sort((a,b) => a.id - b.id),
+        bookmarkFolderId, activeSpaceId: snapshot.activeSpaceId, sessionSpaceId: activeSpaces[windowId], sidebar };
+}
+
+export function captureOrdinaryFavoriteSpaceHandoff(state, route) {
+    const observed = exactSpaceHandoffInputs(state, route);
+    assert.equal(observed.nativeActiveId, route.sidebarTabId);
+    assert.equal(observed.sidebar.visibility, 'visible');
+    assert.equal(observed.sidebar.focused, true);
+    return observed;
+}
+
+export function assertOrdinaryFavoriteSpaceHandoff(state, route, before) {
+    const observed = exactSpaceHandoffInputs(state, route);
+    assert.equal(observed.activeSpaceId, route.spaceId);
+    assert.equal(observed.sessionSpaceId, route.spaceId);
+    // Destination need not have been the previously inactive logical Space:
+    // even clicking the already-selected Space must finish its native handoff.
+    // Require an actual active ID, independently eligible before AND after.
+    // The remembered-tab choice can change during rendering; do not predict it
+    // from stale lastTab or infer completion from the union of both samples.
+    assert.equal(observed.bookmarkFolderId, before.bookmarkFolderId);
+    assert(before.eligibleIds.includes(observed.nativeActiveId));
+    assert(observed.eligibleIds.includes(observed.nativeActiveId));
+    assert.deepEqual(observed.eligibleContents.find(tab => tab.id === observed.nativeActiveId),
+        before.eligibleContents.find(tab => tab.id === observed.nativeActiveId));
+    assert.equal(state.snapshot.tabs.filter(tab => tab.active && tab.windowId === route.windowId).length, 1);
+    assert(state.snapshot.tabs.some(tab => tab.id === observed.nativeActiveId && tab.windowId === route.windowId && tab.active));
+    assert.equal(observed.sidebar.visibility, 'hidden');
+    assert.equal(observed.sidebar.focused, false);
+    return observed;
+}
+
 /** Browser outcome, independent of whether the input transport returned success. */
 export function assertOnlyNativeFavoriteClosed(before, after, { favoriteId, tabId, windowId, targetId }) {
     assert.deepEqual(sorted(after.tabs.map(tab => tab.id)), sorted(before.tabs.filter(tab => tab.id !== tabId).map(tab => tab.id)),
@@ -560,11 +645,35 @@ export async function exerciseOrdinaryFavorites({ browser, apiPage, spotlightApi
                 evidence.spaceGroupsEnabled = projected;
             }
             for (const spaceId of [fixture.spaces.work, fixture.spaces.personal]) {
+                const route = { windowId, sidebarTabId: sidebar.tab.id, sidebarUrl: sideUrl, fixtureBase: fixture.base, spaceId };
+                const readHandoff = async () => {
+                    const snap = await snapshot(windowId);
+                    const native = await apiPage.evaluate(async () => ({
+                        tabs: await chrome.tabs.query({}), spaces: (await chrome.storage.local.get('spaces')).spaces,
+                        activeSpaces: (await chrome.storage.session.get('activeSpaces')).activeSpaces
+                    }));
+                    const helper = await sidebar.page.evaluate(async () => {
+                        const current = await chrome.tabs.getCurrent();
+                        return { id: current.id, windowId: current.windowId, url: location.href,
+                            visibility: document.visibilityState, focused: document.hasFocus() };
+                    });
+                    return { ...native, snapshot: snap, sidebar: helper };
+                };
+                let beforeHandoff;
                 await ui(sidebar.page, 'Switch Space with real sidebar input', async () => {
+                    beforeHandoff = captureOrdinaryFavoriteSpaceHandoff(await readHandoff(), route);
+                    await checkpoint('space-native-handoff-before-input', { sync, spaceId, observation: beforeHandoff });
                     await clickExactSpaceChip(sidebar.page, spaceId, observation =>
                         checkpoint('space-chip-input', { sync, spaceId, ...observation }));
                 });
-                await poll(() => snapshot(windowId), value => value.activeSpaceId === spaceId, 'selected logical Space');
+                const handoff = await poll(readHandoff,
+                    accepts(value => assertOrdinaryFavoriteSpaceHandoff(value, route, beforeHandoff)),
+                    'selected logical Space and completed native handoff from exact regular sidebar helper');
+                await checkpoint('space-native-handoff-observed', { sync, spaceId,
+                    // Sequential read-backs establish the handoff endpoints; no intervening
+                    // native event history or exact activation cause is claimed.
+                    provenance: 'native, canonical, bridge and document read-backs; no intermediate event chronology',
+                    observation: assertOrdinaryFavoriteSpaceHandoff(handoff, route, beforeHandoff) });
                 const before = await read(favorite.id);
                 await clickFavorite(favorite.id);
                 const after = await poll(() => read(favorite.id), accepts(value => assertOrdinaryFavoriteState(value,
