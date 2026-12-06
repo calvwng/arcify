@@ -756,8 +756,9 @@ async function runHostedOverlayRecovery() {
             reloadSpotlight: async () => (await reloadPairedExtension('spotlight', { preserveForeground: true })).evidence,
             stopSpotlightWorker: async () => {
                 const url = `chrome-extension://${spotlightId}/background.js`;
-                const target = browser.targets().find(target => target.type() === 'service_worker' && target.url() === url); assert(target);
-                const worker = await target.worker(), observations = [];
+                const matching = browser.targets().filter(target => target.type() === 'service_worker' && target.url() === url);
+                assert.equal(matching.length, 1, 'Expected one exact live Spotlight worker handle before stopping');
+                const target = matching[0], worker = await target.worker(), observations = [];
                 await terminateObservedWorker({ worker, url, readTargets,
                     releaseNetwork: async () => {
                         const network = await networkTargets.get(target); assert(network);
@@ -767,7 +768,7 @@ async function runHostedOverlayRecovery() {
                 });
                 // No page/peer/status/worker evaluation after close. The exercise
                 // now performs its final raw absence read and one guarded send.
-                return { observations };
+                return { observations, terminatedTarget: target };
             },
             observeReplacementWorker: target => blockExternalHttps(target),
             verifySidebar: verifyRecoveredOverlaySidebar });

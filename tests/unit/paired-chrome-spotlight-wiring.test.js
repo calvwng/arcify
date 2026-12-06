@@ -108,6 +108,7 @@ function recoveryHarness({ failure, extraHelpers = 0, pendingHelper = false } = 
             assert.equal(options.arcifyOptions, arcifyOptions); assert.equal(options.spotlightId, spotlightId); assert.equal(options.verifySidebar, sidebar);
             assert.equal(await options.reloadSpotlight(), reloadEvidence);
             const stopped = await options.stopSpotlightWorker();
+            assert.equal(stopped.terminatedTarget, workerTarget);
             assert.deepEqual(stopped.observations.map(item => item.phase), ['before-close', 'network-observer-released', 'old-target-gone']);
             assert.equal(stopped.observations[1].networkSessionId, 'exact-network'); assert.deepEqual(stopped.observations[2].matchingTargets, []);
             assert.deepEqual(log.slice(log.indexOf('release-network')), ['release-network', 'worker-close', 'raw-targets']);

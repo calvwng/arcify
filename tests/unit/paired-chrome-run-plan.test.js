@@ -625,7 +625,10 @@ test('setup 0–2 supplies every recovery/action fixture dependency; later cases
 test('shared step gates, recovery/sidebar evidence and final failure handling preserve their reviewed bytes', () => {
     for (const [start, end, expected] of [
         ['async function step(', 'async function internal(', '791e0719836b826f1e9fac58a48514b9cdbb3de25cb9c658c9e854888a930835'],
-        ['async function runHostedOverlayRecovery()', '// Retain the same raw-target', '1b1dc1d20f36ee902e35121291cac88d4b9f3677d227f9083a187c03f7ba2e6c'],
+        // 2026-12-06: re-reviewed cold proof returns its exact stopped handle,
+        // rejects an ambiguous pre-stop cache, and preserves the same network,
+        // source, cleanup and evidence protocol. Other frozen regions are intact.
+        ['async function runHostedOverlayRecovery()', '// Retain the same raw-target', 'df8653e507599e8cea5baf5c874f68cf84a27abd121570793d7b6a22c76bca7e'],
         ['async function verifyRecoveredOverlaySidebar(', 'async function runHostedOverlayRecovery()', '27285659431753430ede7585b4027d73491e1ac1df4e8751fdedbc80f7173556'],
         ['    assert(report.screenshots.length > 0', null, 'b4864b3961076a90186da6bc9885b17c0eb31228514fa487d80daa7e9a46ef5b']
     ]) {
