@@ -67,6 +67,24 @@ The CLI prints only a comparison table on success and a generic error on failure
 
 The #149 and [#162](https://github.com/calvwng/arcify/actions/runs/47589316276/job/145891693899) 38/49 failures occurred *before* this scenario. Offline replay confirms both had one moved, ungrouped tab and no native destination mapping. Neither captured the sealed layout at that point. [The separate diagnostic](https://github.com/calvwng/arcify/pull/170) captures counts only if that particular failure recurs.
 
+## The native grouping gap precedes the confirmed Move
+
+In the first natural failure with [the #170 diagnostic enabled](https://github.com/calvwng/arcify/actions/runs/47616473627/artifacts/15972994578), the real single-tab Move put the *same* tab in the destination Space in Arcify and the authenticated Spotlight snapshot. It still had no native group. The later, separately sampled, sealed v4 ledger had zero ordinary records bound to that window, one non-choice subset, 20 unretired explicit-choice records and 19 retired records. **None of the unretired window-bound records matched both the moved tab’s ID and URL**, not even as an unplaced slot. Fifteen outgoing links led to unretired choices and 13 to retired choices. An edge count does not show which guard ran; none of these counts is a current ownership verdict.
+
+The native readback at the earlier Cancel checkpoint narrows *when* these six original runs diverged:
+
+| Same stage in each recording | First Move timed out: [#162](https://github.com/calvwng/arcify/actions/runs/47589316276/artifacts/15962027443), [#180](https://github.com/calvwng/arcify/actions/runs/47599481228/artifacts/15966436506), [#159](https://github.com/calvwng/arcify/actions/runs/47616473627/artifacts/15972994578) | First Move passed: [#170](https://github.com/calvwng/arcify/actions/runs/47601670379/artifacts/15967468407), [earlier #159](https://github.com/calvwng/arcify/actions/runs/47587618055/artifacts/15961706082), [earlier #142](https://github.com/calvwng/arcify/actions/runs/47579716319/artifacts/15958495671) |
+| --- | --- | --- |
+| At the end of the previous sync-off reload | 0 Space mappings in the target window; 5 of 14 native tabs in existing groups | Same |
+| Next sync-on, before confirming any Move | 0 mappings; neither existing destination tab in any native group | 4 mappings; both existing destination tabs already in their Space’s group |
+| After the confirmed Move | 0 mappings; none of the 3 destination tabs in any native group | 4 mappings; all 3 in the destination group |
+
+A Space mapping is Arcify’s recorded link between a Space and a native group in one window. Zero mappings does **not** mean Chrome had no groups. The two other windows retained their mappings across the positive Move in all six runs. Two of the Move-pass controls failed *later*, at Today creation; they are controls for the first Move, not green full runs. These selected reports do not estimate frequency.
+
+The useful bracket is **between the last sync-off reload and the next sync-on Cancel checkpoint**, not inside the confirmed Move. That interval includes closing the previous fixture, restoring settings, enabling sync, creating new fixture pages and pins, and selecting the source. These data do not identify which event diverged or establish that the historical ledger caused it. The Options status applies to its own window; in the latest #159 run the existing Options tabs belonged to another window. Opening or moving Settings after failure would change the window we are trying to measure. Leave the native acceptance gate and restore safeguards unchanged.
+
+To compare these six SHA-256-allowlisted ZIPs in any order, run `python3 scripts/compare-grouping-move-boundary.py <six-original-zip-paths>`. The script needs no network, browser, or extension, never extracts to disk, and prints aggregate counts only. Use the original authorized artifacts; do not publish raw ZIPs, report JSON, tab URLs or identifiers. If a digest-matching original is unavailable after expiry, this exact comparison cannot be rerun.
+
 ## Repair boundary
 
 - Do not retire the entire mixed cohort because one member closed, disregard newer user choices, globally remove override witnesses, infer ownership from an old epoch, or upgrade an equal-geometry subset to ordinary. The mixed history still covers live members; a later cold startup is a different ownership decision.
