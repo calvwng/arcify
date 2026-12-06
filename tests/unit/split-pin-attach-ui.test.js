@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {parseHTML} from 'linkedom';
 import {createSplitPinAttachUI} from '../../split-pin-attach-ui.js';
+import {createFavoritesStatus} from '../../favorites-status.js';
+import {createGeneralUndoUI} from '../../general-undo-ui.js';
 const settle=()=>new Promise(r=>setImmediate(r));
 function fixture(mutate=async()=>({success:true}), {refresh=async()=>{}} = {}) {
  const {document,window}=parseHTML('<html><body></body></html>');const create=document.createElement.bind(document);
  document.createElement=tag=>{const e=create(tag);if(tag==='dialog'){e.showModal=()=>{};e.close=()=>{};}return e;};
  const calls=[],statuses=[],context={windowId:10,spaceId:'s',bookmarkFolderId:'root'};
- const ui=createSplitPinAttachUI({document,context:()=>context,refresh,showStatus:message=>statuses.push(message),sendRequest:async r=>{calls.push(r);return r.action==='attachCandidates'?{success:true,unlinkToken:'unlink',candidates:[1,2].map(n=>({candidateToken:`token${n}`,entries:[{tabId:n*2,url:'https://same.test',index:n,title:'Same'},{tabId:n*2+1,url:'https://other.test',index:n+1}]}))}:mutate(r);}});
+ const ui=createSplitPinAttachUI({document,context:()=>context,getFeedbackScope:()=>0,refresh,showStatus:message=>statuses.push(message),sendRequest:async r=>{calls.push(r);return r.action==='attachCandidates'?{success:true,unlinkToken:'unlink',candidates:[1,2].map(n=>({candidateToken:`token${n}`,entries:[{tabId:n*2,url:'https://same.test',index:n,title:'Same'},{tabId:n*2+1,url:'https://other.test',index:n+1}]}))}:mutate(r);}});
  return {document,window,calls,statuses,context,ui,button:text=>[...document.querySelectorAll('button')].find(b=>b.textContent===text)};
 }
 test('no default selection; duplicate labels retain exact IDs; explicit frozen token once',async()=>{
@@ -96,3 +98,44 @@ test('unconfirmed request stays a dialog error with no success notice or refresh
  assert.equal(refreshed,0);assert.deepEqual(f.statuses,[]);assert.match(f.document.querySelector('[role=status]').textContent,/Not confirmed/);
  f.button('Cancel').click();assert.equal(f.document.querySelector('dialog'),null);
 });
+
+
+for (const phase of ['request', 'refresh']) {
+  for (const mode of ['newer-undo', 'newer-dismissed', 'route-aba', 'still-current']) {
+    test(`accepted Open new cannot overwrite newer feedback: ${phase} / ${mode}`, async () => {
+      const {document} = parseHTML('<html><body><div id="favoritesDropNotice"><span id="favoritesDropStatus"></span><button id="favoritesDropDismiss"></button></div></body></html>');
+      const create = document.createElement.bind(document);
+      document.createElement = tag => { const el=create(tag); if(tag==='dialog'){el.showModal=()=>{};el.close=()=>{};} return el; };
+      const status = createFavoritesStatus({document});
+      const undoRequests = [], splitRequests = [];
+      const undo = createGeneralUndoUI({document,getWindowId:()=>10,refresh:async()=>{},showStatus:report,
+        sendRequest:async req=>{undoRequests.push(req);return {success:true};}});
+      function report(text) { undo.clear(); return status.show(text); }
+      const route = {windowId:10,spaceId:'s',bookmarkFolderId:'root',bookmarkId:'pin'};
+      let resolveRequest, rejectRefresh, viewGeneration=0;
+      const ui = createSplitPinAttachUI({document,context:()=>route,refresh:async()=>{},showStatus:report,
+        getFeedbackScope:()=>`${viewGeneration}:${status.resultRevision}`,
+        sendRequest:req=>{splitRequests.push(req);return new Promise(resolve=>{resolveRequest=resolve;});}});
+      await ui.open('pin',{route,result:{candidates:[],openNewToken:'once'},current:()=>true,
+        done:()=>new Promise((_,reject)=>{rejectRefresh=reject;})});
+      document.querySelector('[data-action=openNewSplit]').click();
+      if (phase==='refresh') { resolveRequest({success:true}); await settle(); }
+      if (mode.startsWith('newer')) {
+        report('Moved 1 tab to Today.'); undo.offer('newer-token');
+        if(mode==='newer-dismissed') document.getElementById('favoritesDropDismiss').click();
+      } else if (mode==='route-aba') viewGeneration+=2;
+      if (phase==='request') { resolveRequest({success:true}); await settle(); }
+      assert.equal(document.querySelector('dialog'),null);
+      rejectRefresh(Error('delayed sidebar failure'));await settle();
+      assert.deepEqual(splitRequests.map(({action,candidateToken})=>[action,candidateToken]),[['openNew','once']]);
+      const text = document.getElementById('favoritesDropStatus').textContent;
+      if(mode==='still-current') assert.match(text,/accepted.*Check the current tabs/);
+      else if(mode==='newer-undo') {
+        assert.equal(text,'Moved 1 tab to Today.');
+        assert.equal(document.getElementById('generalUndo').hidden,false);
+        document.getElementById('generalUndo').click();await settle();
+        assert.deepEqual(undoRequests,[{type:'undoGeneralAction',token:'newer-token',windowId:10}]);
+      } else assert.equal(text,'');
+    });
+  }
+}

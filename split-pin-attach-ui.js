@@ -1,4 +1,4 @@
-export function createSplitPinAttachUI({document,sendRequest,context,refresh,showStatus}) {
+export function createSplitPinAttachUI({document,sendRequest,context,refresh,showStatus,getFeedbackScope}) {
     let dialog, busy = false;
     const closeDialog = () => { dialog?.close(); dialog?.remove(); dialog = null; };
     const close = () => { if (!busy) closeDialog(); };
@@ -6,7 +6,13 @@ export function createSplitPinAttachUI({document,sendRequest,context,refresh,sho
         if (dialog || busy) return;
         busy = true;
         const captured = review ? {...review.route} : {...context(),bookmarkId};
-        const isCurrent = () => !review || review.current() && ['windowId','spaceId','bookmarkFolderId'].every(k => context()[k] === captured[k]);
+        const sameRoute = () => {
+            const view = context();
+            return ['windowId','spaceId','bookmarkFolderId'].every(k => view[k] === captured[k]);
+        };
+        const isCurrent = () => !review || review.current() && sameRoute();
+        const ownsFeedback = scope => getFeedbackScope() === scope && sameRoute() && (!review || review.current());
+        const openingScope = getFeedbackScope();
         const request = async (action,extra={}) => {
             const r = await sendRequest({type:'splitPinAction',action,...captured,...extra});
             if (!r?.success) throw new Error(r?.error || 'Not confirmed. Close and reopen to review.');
@@ -29,6 +35,12 @@ export function createSplitPinAttachUI({document,sendRequest,context,refresh,sho
             const controls = [];
             const submit = async (action,token) => {
                 if (busy || submitted) return; submitted = true; busy = true; controls.forEach(c => c.disabled = true); confirm.disabled = true;
+                const feedbackScope = getFeedbackScope();
+                const report = message => {
+                    // Another sidebar result may now own the shared message
+                    // and its Undo button, even on the very same Space.
+                    if (ownsFeedback(feedbackScope)) showStatus(message);
+                };
                 let result;
                 try {
                     if (!isCurrent()) throw new Error('The pin or Space changed. Cancel and reopen the saved pin.');
@@ -51,11 +63,11 @@ export function createSplitPinAttachUI({document,sendRequest,context,refresh,sho
                     : 'Link removed; panes kept. The next pin click will check for an existing pair.';
                 try {
                     closeDialog();
-                    if (review) { await review.done(result); return; }
+                    if (review) { await review.done(result, () => ownsFeedback(feedbackScope)); return; }
                     await refresh();
-                    showStatus(message);
+                    report(message);
                 } catch {
-                    showStatus(review
+                    report(review
                         ? action === 'focusExisting'
                             ? 'The request to focus the existing pair was accepted, but the sidebar could not finish updating. Check which tab is focused before trying again. Nothing was retried.'
                             : 'The request to open a new pair was accepted, but the sidebar could not finish updating. Check the current tabs before opening another pair. Nothing was retried.'
@@ -86,7 +98,7 @@ export function createSplitPinAttachUI({document,sendRequest,context,refresh,sho
             }
             const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = 'Cancel'; if (review) cancel.autofocus = true; cancel.addEventListener('click',close); dialog.append(cancel);
             dialog.addEventListener('cancel',e => { e.preventDefault(); close(); }); document.body.append(dialog); dialog.showModal();
-        } catch (error) { showStatus(error.message); }
+        } catch (error) { if (ownsFeedback(openingScope)) showStatus(error.message); }
         finally { busy = false; }
     } };
 }
