@@ -1,0 +1,55 @@
+name: Native sidebar archive setter comparison
+on:
+  pull_request:
+    branches: [fix/issue-sidebar-archive-preferences-directly]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/native-sidebar-archive-write-order-dec06'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Exercise exact native writes from separate extension pages
+        shell: bash
+        env:
+          CI: 'true'
+          BASE: 607fb4ea178e469d26263d19a24f95481f4ddaa0
+          PRODUCT: c83214b2817a5c8423ab47873c008402f262e687
+          QA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$QA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT"
+          test "$(git rev-parse "$PRODUCT^")" = "$BASE"
+          printf '%s\n' '.github/workflows/qa-sidebar-archive-issuance.yml' 'scripts/qa-sidebar-archive-issuance.mjs' | diff - <(git diff --name-only "$PRODUCT" "$QA")
+          test "$(git rev-parse "$PRODUCT^{tree}")" = '87398f03a9e2c703c1ca2c3afa8c85a33e4d196e'
+          test "$(git rev-parse "$BASE^{tree}")" = '7e1d4e61e7bcc064bf6150b624064211cf3567f1'
+          node --check scripts/qa-sidebar-archive-issuance.mjs
+          for arm in base candidate; do
+            ref="$PRODUCT"; if test "$arm" = base; then ref="$BASE"; fi
+            dir="$RUNNER_TEMP/$arm"; git worktree add --detach "$dir" "$ref"
+            cp scripts/qa-sidebar-archive-issuance.mjs "$dir/scripts/qa-sidebar-archive-issuance.mjs"
+            test "$(git hash-object "$dir/scripts/qa-sidebar-archive-issuance.mjs")" = "$(git rev-parse "$QA:scripts/qa-sidebar-archive-issuance.mjs")"
+            ( cd "$dir"; npm ci; npm run build; sha256sum dist/background.js dist/options.js;
+              ARCIFY_SOURCE_SHA="$ref" ARCIFY_RECEIPT="$RUNNER_TEMP/$arm.json" node scripts/qa-sidebar-archive-issuance.mjs "$arm"
+            )
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: sidebar-write-order-comparison
+          path: |
+            ${{ runner.temp }}/base.json
+            ${{ runner.temp }}/candidate.json
+          retention-days: 7
+          if-no-files-found: warn
