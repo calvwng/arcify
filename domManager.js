@@ -469,6 +469,8 @@ export async function showArchivedTabsPopup(activeSpaceId) {
     timeInput.step = '0.25'; // 15 minute increments
     timeInput.value = (archiveTime / 60).toFixed(2); // Convert minutes to hours
     timeInput.className = 'archiving-time-input';
+    timeInput.required = true;
+    timeInput.setAttribute('aria-label', 'Auto-archive interval in hours');
     timeInput.disabled = !archivingEnabled;
     const hrLabel = document.createElement('span');
     hrLabel.textContent = 'hr';
@@ -476,17 +478,36 @@ export async function showArchivedTabsPopup(activeSpaceId) {
     timeContainer.appendChild(hrLabel);
     controls.appendChild(timeContainer);
 
-    // Event listeners
-    toggle.addEventListener('change', async (e) => {
+    const timeError = document.createElement('span');
+    timeError.className = 'archiving-time-error';
+    timeError.id = `archive-interval-error-${crypto.randomUUID()}`;
+    timeError.setAttribute('role', 'status');
+    controls.appendChild(timeError);
+    function clearTimeError() {
+        timeInput.removeAttribute('aria-invalid');
+        timeInput.removeAttribute('aria-describedby');
+        timeError.textContent = '';
+    }
+
+    toggle.addEventListener('change', async () => {
         const enabled = toggle.checked;
         timeInput.disabled = !enabled;
         await Utils.setArchivingEnabled(enabled);
     });
-    timeInput.addEventListener('change', async (e) => {
-        let val = parseFloat(timeInput.value);
-        if (isNaN(val) || val < 0.25) val = 0.25; // Minimum 15 minutes
-        timeInput.value = val.toFixed(2);
-        const minutes = Math.round(val * 60); // Convert hours to minutes
+    timeInput.addEventListener('change', async () => {
+        if (timeInput.disabled || !timeInput.isConnected) return;
+        const hours = Number(timeInput.value);
+        const minutes = hours * 60;
+        // A cleared/partially typed number is not a request to shorten the timer.
+        if (!timeInput.value.trim() || hours < 0.25 || !Number.isInteger(hours * 4) ||
+            !Number.isSafeInteger(minutes) || timeInput.validity?.badInput) {
+            timeInput.setAttribute('aria-invalid', 'true');
+            timeInput.setAttribute('aria-describedby', timeError.id);
+            timeError.textContent = 'Not saved. Enter 0.25 hours or more in 0.25-hour steps.';
+            return;
+        }
+        clearTimeError();
+        timeInput.value = hours.toFixed(2);
         await Utils.setArchiveTime(minutes);
     });
 

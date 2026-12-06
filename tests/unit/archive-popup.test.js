@@ -65,3 +65,53 @@ test('stale sidebar row fallback no longer chooses or reconstructs a first URL m
     assert.match(fallback, /Utils\.getArchiveView\(currentWindow\.id\)/); assert.match(fallback, /Open the archive and choose its entry/);
     assert.doesNotMatch(fallback, /restoreArchivedTab|chrome\.tabs\.create|chrome\.tabs\.update|pinnedTabState/);
 });
+
+test('invalid sidebar archive intervals leave the saved setting alone and expose repair instructions', async () => {
+    const f = fixture(), writes = [];
+    Utils.getSettings = async () => ({ autoArchiveEnabled: true, autoArchiveIdleMinutes: 360 });
+    Utils.setArchiveTime = async value => writes.push(value);
+    await showArchivedTabsPopup('s');
+    const input = f.document.querySelector('.archiving-time-input');
+    for (const value of ['', '0', '0.10', '1.10', '1e308', 'not hours']) {
+        input.value = value;
+        input.dispatchEvent(new f.document.defaultView.Event('change'));
+        assert.deepEqual(writes, [], 'invalid value: ' + value);
+        assert.equal(input.getAttribute('aria-invalid'), 'true');
+        const error = f.document.getElementById(input.getAttribute('aria-describedby'));
+        assert.match(error?.textContent ?? '', /0\.25/);
+    }
+    const toggle = f.document.querySelector('[role="switch"]');
+    Utils.setArchivingEnabled = async () => {};
+    // Toggling must not mark a rejected interval as valid or commit it.
+    for (const enabled of [false, true]) {
+        toggle.checked = enabled;
+        toggle.dispatchEvent(new f.document.defaultView.Event('change'));
+        assert.equal(input.disabled, !enabled);
+        assert.equal(input.getAttribute('aria-invalid'), 'true');
+        assert.deepEqual(writes, []);
+    }
+    for (const [value, minutes] of [['0.25', 15], ['1', 60], ['24', 1440]]) {
+        input.value = value;
+        input.dispatchEvent(new f.document.defaultView.Event('change'));
+        assert.equal(writes.at(-1), minutes);
+        assert.notEqual(input.getAttribute('aria-invalid'), 'true');
+    }
+    assert.deepEqual(writes, [15, 60, 1440]);
+    assert.match(input.getAttribute('aria-label') ?? '', /archiv.*hours/i);
+});
+
+test('a disabled or replaced sidebar archive interval cannot commit an edit', async () => {
+    const f = fixture(), writes = [];
+    Utils.setArchiveTime = async value => writes.push(value);
+    await showArchivedTabsPopup('s');
+    const old = f.document.querySelector('.archiving-time-input');
+    old.value = '1';
+    old.dispatchEvent(new f.document.defaultView.Event('change'));
+    assert.deepEqual(writes, []);
+    // A late event from an old popup must not write after a fresh render.
+    Utils.getSettings = async () => ({ autoArchiveEnabled: true, autoArchiveIdleMinutes: 360 });
+    await showArchivedTabsPopup('s');
+    old.disabled = false;
+    old.dispatchEvent(new f.document.defaultView.Event('change'));
+    assert.deepEqual(writes, []);
+});
