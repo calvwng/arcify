@@ -30,7 +30,7 @@ async function exactPointer(page, selector, type, button = 'left') {
     expect(receipt).toEqual([{trusted:true,exact:true,button:button==='right'?2:0}]);
 }
 
-test('real folder menu copies exact saved web links by mouse and keyboard in displayed order, without mutation or navigation', async()=>{
+test.each(['urls','markdown'])('real folder menu copies exact saved %s by mouse and keyboard in displayed order, without mutation or navigation', async(format)=>{
     const {browser,extensionId}=await launchBrowserWithExtension();
     try {
         const page=await openSidebar(browser,extensionId);await page.bringToFront();
@@ -46,15 +46,21 @@ test('real folder menu copies exact saved web links by mouse and keyboard in dis
             await chrome.storage.sync.set({invertTabOrder:false,syncTabGroups:false});
             const add=(parentId,title,url)=>chrome.bookmarks.create({parentId,title,...(url?{url}:{})});
             const folder=await add(source.bookmarkFolderId,'Copy all fixture');
-            const one='https://arcify-copy-fixture.invalid/one?q=kept#fragment',two='https://arcify-copy-fixture.invalid/two',three='http://arcify-copy-fixture.invalid/three';
-            await add(folder.id,'First',one);const nested=await add(folder.id,'Nested');
-            await add(nested.id,'Other',two);await add(nested.id,'Repeated address',one);
+            const one='https://arcify-copy-fixture.invalid/one(saved)?q=kept&copy;=literal#fragment',two='https://arcify-copy-fixture.invalid/two',three='http://arcify-copy-fixture.invalid/three';
+            await add(folder.id,'First [saved]',one);const nested=await add(folder.id,'Nested');
+            await add(nested.id,'Other',two);await add(nested.id,'Repeated *address*',one);
             await add(nested.id,'Unsupported native page','chrome://settings/');
             await add(folder.id,'Last',three);await add(folder.id,'Empty');
             return {folderId:folder.id,sourceId:source.id,sourceRoot:source.bookmarkFolderId,expected:[one,two,one,three]};
         });
         const header=`.space.active[data-space-id="${fixture.sourceId}"] .folder[data-bookmark-id="${fixture.folderId}"] > .folder-header`;
-        const item='#folder-context-menu [data-action="copyAllFolderLinks"]';
+        const item=format==='markdown'?'#folder-context-menu [data-action="copyAllFolderLinksAsMarkdown"]':'#folder-context-menu [data-action="copyAllFolderLinks"]';
+        const markdownExpected=[
+            String.raw`- [First \[saved\]](<https://arcify-copy-fixture.invalid/one(saved)?q=kept\&copy;=literal#fragment>)`,
+            '- [Other](<https://arcify-copy-fixture.invalid/two>)',
+            String.raw`- [Repeated \*address\*](<https://arcify-copy-fixture.invalid/one(saved)?q=kept\&copy;=literal#fragment>)`,
+            '- [Last](<http://arcify-copy-fixture.invalid/three>)'
+        ];
         const snapshot=()=>page.evaluate(async fixture=>{
             const local=await chrome.storage.local.get(['persistentFavorites','archivedTabs','savedSplitRecipesV1','pinnedTabStatesById','spaces']);
             return {bookmarks:await chrome.bookmarks.getSubTree(fixture.sourceRoot),local,
@@ -86,7 +92,8 @@ test('real folder menu copies exact saved web links by mouse and keyboard in dis
                 await page.keyboard.press('Enter');
                 expect(await page.evaluate(()=>{const r=window.__folderCopyKey;document.removeEventListener('keydown',r.observe,true);delete window.__folderCopyKey;return r.receipt;})).toEqual([{trusted:true,exact:true}]);
             }
-            await page.waitForFunction(()=>document.getElementById('favoritesDropNotice')?.textContent.includes('Copied 4 web links. Skipped 1 unsupported saved item.'),{polling:50});
+            const notice=format==='markdown'?'Copied 4 web links as Markdown. Skipped 1 unsupported saved item.':'Copied 4 web links. Skipped 1 unsupported saved item.';
+            await page.waitForFunction(notice=>document.getElementById('favoritesDropNotice')?.textContent.includes(notice),{polling:50},notice);
             expect(await page.$(item)).toBeNull();
             // Paste into an actual multiline synthetic field through genuine
             // native keyboard input; no clipboardRead permission or mock API.
@@ -96,7 +103,8 @@ test('real folder menu copies exact saved web links by mouse and keyboard in dis
                 window.__folderCopyPaste=[];textarea.addEventListener('paste',e=>window.__folderCopyPaste.push({trusted:e.isTrusted,text:e.clipboardData.getData('text/plain')}));
             });
             await page.focus('#folderCopyProbe');await page.keyboard.down('Control');try{await page.keyboard.press('KeyV');}finally{await page.keyboard.up('Control');}
-            const text=(inverted?[...fixture.expected].reverse():fixture.expected).join('\n');
+            const expected=format==='markdown'?markdownExpected:fixture.expected;
+            const text=(inverted?[...expected].reverse():expected).join('\n');
             expect(await page.$eval('#folderCopyProbe',el=>el.value)).toBe(text);
             expect(await page.evaluate(()=>window.__folderCopyPaste)).toEqual([{trusted:true,text}]);
             const after=await snapshot();expect(after).toEqual(before);

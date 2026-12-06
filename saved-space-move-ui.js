@@ -202,8 +202,10 @@ export async function openSavedFolderContextMenu({ document, element, event, key
             menu.append(control);
         }
         if (allowCreate) item('New Folder', 'newFolder', createFolder);
-        const copyAction = createCopyAction?.(snapshot);
+        const copyAction = createCopyAction?.(snapshot, 'urls');
         if (copyAction) item('Copy All Links', 'copyAllFolderLinks', copyAction, true);
+        const markdownAction = createCopyAction?.(snapshot, 'markdown');
+        if (markdownAction) item('Copy All Links as Markdown', 'copyAllFolderLinksAsMarkdown', markdownAction, true);
         appendSavedMovePicker({ document, menu, actions: createMoveAction(snapshot), close: session.close, active: () => session.active, reposition });
         item('Delete Folder', 'deleteFolder', deleteFolder);
         attached = session.attach(menu);
