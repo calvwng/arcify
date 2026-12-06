@@ -81,6 +81,16 @@ The native readback at the earlier Cancel checkpoint narrows *when* these six or
 
 A Space mapping is Arcify’s recorded link between a Space and a native group in one window. Zero mappings does **not** mean Chrome had no groups. The two other windows retained their mappings across the positive Move in all six runs. Two of the Move-pass controls failed *later*, at Today creation; they are controls for the first Move, not green full runs. These selected reports do not estimate frequency.
 
+The other windows are a useful control **across setup**, not just across the positive Move. The sync-off read had zero recorded mappings in all three normal windows. By the sync-on Cancel check, both other windows had acquired one mapping apiece in every recording. Each pointed to a real native group with the exact members of its mapped Space in native strip order. The number of real, grouped tabs in the affected window differed sharply:
+
+| Affected window, sync-off reload → sync-on Cancel | Early Move timeout (3 recordings) | Move passed (3 recordings) |
+| --- | --- | --- |
+| Native groups | Same three IDs and member sets at both snapshots | Three old IDs absent; four differently numbered mapped groups |
+| Native tabs grouped | 5 of 14 → 5 of 16 | 5 of 14 → 16 of 16 |
+| Seven surviving tabs with the same ID, window and committed URL | Five still in the same group ID; two still ungrouped | All seven in different group assignments; neither formerly ungrouped tab remained ungrouped |
+
+This rules out “no window had been projected by Cancel,” not a transient global delay or any specific worker decision. The target already had three real native groups and no mapping just *before* its prior witnessed reload in all six recordings. The before/after snapshots do not prove uninterrupted native group lifetime, which code wrote a mapping, or who originally created those groups. Do not infer Space ownership from a reused ID or a group’s name.
+
 The useful bracket is **between the last sync-off reload and the next sync-on Cancel checkpoint**, not inside the confirmed Move. That interval includes closing the previous fixture, restoring settings, enabling sync, creating new fixture pages and pins, and selecting the source. These data do not identify which event diverged or establish that the historical ledger caused it. The Options status applies to its own window; in the latest #159 run the existing Options tabs belonged to another window. Opening or moving Settings after failure would change the window we are trying to measure. Leave the native acceptance gate and restore safeguards unchanged.
 
 To compare these six SHA-256-allowlisted ZIPs in any order, run `python3 scripts/compare-grouping-move-boundary.py <six-original-zip-paths>`. The script needs no network, browser, or extension, never extracts to disk, and prints aggregate counts only. Use the original authorized artifacts; do not publish raw ZIPs, report JSON, tab URLs or identifiers. If a digest-matching original is unavailable after expiry, this exact comparison cannot be rerun.

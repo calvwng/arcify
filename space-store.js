@@ -12,6 +12,7 @@ import { moveSpace } from './space-order.js';
 import { isStartupLauncherTab, isStartupLauncherUrl } from './startup-launcher-tab.js';
 import { isPracticeUrl } from './tour-practice.js';
 import { syncSpaceGroups } from './tab-group-sync.js';
+import { beginGroupObservation } from './group-projection-observation.js';
 import { hasNativeSplit, assertNotNativeSplit, assertNativeSplitMembershipPreserved } from './native-split-safety.js';
 import { Utils } from './utils.js';
 import { isProtectedFavorite } from './favorite-safety.js';
@@ -590,6 +591,7 @@ export class SpaceStore {
         catch(error) { if(this.durableLayout || this.layoutWriteFence)this.initialized=false; this.layoutWriteFence=null; throw error; }
     }
     async persistCore({ skipGroupSync = false, beforeWrite = null, savedMove = null, preserveRecoveryQueue = false, explicitLayoutIntentIds = [] } = {}) {
+        const onLayoutPass = beginGroupObservation(this);
         await this.refreshLiveTabs();
         const tabs = this.liveTabs;
         await stageDurableExhaustion(this,[...tabs.values()]);
@@ -733,7 +735,7 @@ export class SpaceStore {
         const pendingLayoutWindows=pendingLayoutWindowIds(this,[...tabs.values()],await explicitTodayEpochs(this));
         try { if (!skipGroupSync) await syncSpaceGroups(this.spaces, this.active, [...tabs.values()].filter(tab => this.isGlobalTab(tab)).map(tab => tab.id), {
             isExcludedTab: tab => this.isTransientTab(tab) || Boolean(this.favoriteStore?.recovery?.protects(tab)), isExcludedWindow: id => this.isTransientWindow(id),
-            isProjectionDeferredWindow: id => pendingLayoutWindows.has(id),
+            isProjectionDeferredWindow: id => pendingLayoutWindows.has(id), onLayoutPass,
             observeTab: tab => this.observeTab(tab), flushObserved: () => this.transientWindows?.flushObservedUnlocked()
         }); }
         catch (error) { console.warn('Tab group sync deferred:', error); }

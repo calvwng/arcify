@@ -24,6 +24,14 @@
 
 **Try it without any personal data:** Save [this synthetic bookmarks HTML](fixtures/arc-migration-rehearsal.html) locally using GitHub's **Download raw file** button. In the scratch profile's bookmark manager, choose **Import bookmarks**, select the downloaded HTML, and find **Sample Migration Space**. On [hosted Linux Chrome 158.0.8127.88](https://github.com/calvwng/arcify/actions/runs/47575024669/job/145846265606), this actual file-picker import retained all five saved links, including two distinct names for the same URL, and the populated folders in order. It omitted **Projects → Empty** before the folder ever reached Arcify. Check the native bookmark tree first; recreate a missing empty folder under its original parent in the **copy**, then check Arcify. Do not reimport repeatedly: that can create duplicates. This was not Windows, Helium, Dia, or a live Arc export.
 
+**Compare the copies offline.** After importing into the scratch profile, use its bookmark manager to **Export bookmarks** to a new HTML file. Do not select or overwrite the source. With Python 3, run this from the Arcify checkout (on Windows use `py -3` instead of `python3`):
+
+```sh
+python3 scripts/compare-bookmark-exports.py source.html scratch-export.html --folder "Sample Migration Space"
+```
+
+Use a folder name that occurs exactly once in each export (it may appear in your shell history). Omit `--folder` to compare both complete trees, including wrappers. The checker never opens links, contacts a service, or changes either file. It compares saved titles, addresses, entry types and sibling order, including repeats and empty folders. It prints counts and the first differing **position**, not private titles or URLs. For the sample, `root/2/2` means the second child of Projects. Exit codes: 0 match, 1 difference, 2 not verified (including ambiguous folders or unsupported input). A match checks only the selected saved-link structure in the two files; it does not verify their provenance, enclosing folders, icons, dates, live tabs, or session state. This accepts common UTF-8 Netscape bookmark HTML, **not** Arc's Markdown export.
+
 **For a by-hand sample:** Put “First” and “Second” at the same URL under one Space, with a nested folder and a third link between them. Add an empty folder, plus a link each under “Favorites” and “Today Tabs”. Pass only if titles, duplicates, parents and sibling order remain intact and no link was opened by discovery. If something differs, stop in the scratch profile; keep the original export and record the first changed path.
 
 ## If comparing Dia instead

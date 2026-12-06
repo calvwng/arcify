@@ -107,6 +107,72 @@ def compare(report):
     require(len({k.rsplit(":", 1)[-1] for k in others(before)}) == 2)
     return move, observe(prior, window, dst), observe(before, window, dst), observe(final, window, dst)
 
+class WindowControl(NamedTuple):
+    other_windows_projected: int
+    old_groups: int
+    retained_group_ids: int
+    identical_group_rosters: int
+    groups_at_cancel: int
+    stable_tabs: int
+    same_grouped: int
+    stayed_ungrouped: int
+
+def check_window_controls(prior, cancel, window):
+    # A mapping only counts as valid when its *physical* group is in the stated
+    # normal window and its actual strip order equals that Space's known members.
+    def index(rows):
+        result = {row["id"]: row for row in rows}
+        require(len(result) == len(rows))
+        return result
+    def inspect(s):
+        windows, groups, tabs, spaces = (index(s[k]) for k in ("windows", "groups", "tabs", "spaces"))
+        normal = {i for i, row in windows.items() if row["type"] == "normal" and row["incognito"] is False}
+        require(len(windows) == len(normal) == 3 and window in normal)
+        used = set()
+        mapped = {w: 0 for w in normal}
+        for k, gid in s["projection"].items():
+            space, owner = k.rsplit(":", 1)
+            win = int(owner)
+            require(owner == str(win) and win in normal and space in spaces and gid in groups and gid not in used)
+            require(groups[gid]["windowId"] == win)
+            ordered = sorted((t for t in tabs.values() if t["windowId"] == win and t["groupId"] == gid),
+                             key=lambda t: t["index"])
+            require(len(ordered) == len({t["index"] for t in ordered}))
+            ids = spaces[space]["spaceBookmarks"] + spaces[space]["temporaryTabs"]
+            expected = [i for i in ids if i in tabs and tabs[i]["windowId"] == win]
+            require(expected and expected == [t["id"] for t in ordered])
+            mapped[win] += 1
+            used.add(gid)
+        local_tabs = {i: t for i, t in tabs.items() if t["windowId"] == window}
+        local_groups = {g: {i for i, t in local_tabs.items() if t["groupId"] == g}
+                        for g, row in groups.items() if row["windowId"] == window}
+        require(all(local_groups.values()))
+        require(all(t["groupId"] == -1 or t["groupId"] in local_groups for t in local_tabs.values()))
+        return mapped, local_groups, local_tabs
+
+    a, ga, ta = inspect(prior)
+    b, gb, tb = inspect(cancel)
+    require(a.keys() == b.keys() and not any(a.values()))
+    other = set(b) - {window}
+    require(all(b[w] == 1 for w in other))
+    stable = {i for i in ta.keys() & tb.keys() if ta[i]["url"] and ta[i]["url"] == tb[i]["url"]
+              and not ta[i]["pendingUrl"] and not tb[i]["pendingUrl"]}
+    common_groups = ga.keys() & gb.keys()
+    return WindowControl(len(other), len(ga), len(common_groups), sum(ga[g] == gb[g] for g in common_groups), len(gb), len(stable),
+                         sum(ta[i]["groupId"] >= 0 and ta[i]["groupId"] == tb[i]["groupId"] for i in stable),
+                         sum(ta[i]["groupId"] == tb[i]["groupId"] == -1 for i in stable))
+
+def window_controls(report):
+    off, on = report["todayMoveSyncOff"], report["todayMoveSyncOn"]
+    window = report["fixture"]["windowA"]
+    before_reload = one(c["before"] for c in off["checkpoints"] if c["phase"] == "before-witnessed-extension-reload")
+    require(not any(k.endswith(f":{window}") for k in before_reload["projection"]))
+    require(len({g["id"] for g in before_reload["groups"] if g["windowId"] == window}) == 3)
+    prior = one(c["after"] for c in off["checkpoints"] if c["phase"] == "witnessed-extension-reload")
+    # Read *before* opening the chooser. No Move or new query is used.
+    first = one(c["before"] for c in on["checkpoints"] if c["phase"] == "destination-choice-cancelled")
+    return check_window_controls(prior, first, window)
+
 def stored_counts(report):
     timeout = report["todayMoveSyncOn"]["moveProjectionTimeout"]
     require(timeout["scope"] == "confirmed-move-projection-timeout" and timeout["atomic"] is False and
@@ -129,10 +195,12 @@ def main(files):
     require(len(files) == len(KNOWN))
     results = {}
     counts = None
+    controls = {}
     for path in files:
         label, report = load(path)
         require(label not in results)
         results[label] = compare(report)
+        controls[label] = window_controls(report)
         if label == "#159 early":
             counts = stored_counts(report)
         del report
@@ -143,6 +211,12 @@ def main(files):
             return f"{s.mappings}; {s.members_grouped}/{s.members_in_destination}/{s.members}"
         print(f"{label:11} {move:12} {prior.mappings}; {prior.grouped}/{prior.tabs}   "
               f"{destination(before)}  ->  {destination(after)}")
+    print("Before the prior sync-off reload, all six affected windows already had 0 mappings and 3 native group IDs.")
+    print("Endpoint controls: other normal windows mapped from zero; target old IDs retained/old IDs, same rosters, groups at Cancel; target tabs grouped/total at Cancel; shared exact tabs unchanged grouped/unchanged ungrouped/total")
+    for label in KNOWN.values():
+        c, cancel = controls[label], results[label][2]
+        print(f"{label:11} {c.other_windows_projected}; {c.retained_group_ids}/{c.old_groups}, {c.identical_group_rosters}, {c.groups_at_cancel}; "
+              f"{cancel.grouped}/{cancel.tabs}; {c.same_grouped}/{c.stayed_ungrouped}/{c.stable_tabs}")
     print("#159 early, separate persisted-layout sample: history (ordinary/subset/explicit/retired); "
           "outgoing edges (unretired/retired); matched slots (source/destination/other/unplaced)")
     print(" / ".join(map(str, counts[:4])), ";", " / ".join(map(str, counts[4:6])), ";", " / ".join(map(str, counts[6:])))
