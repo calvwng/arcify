@@ -306,15 +306,36 @@ export function showTabContextMenu(x, y, tab, isPinned, isBookmarkOnly, tabEleme
             const replaceBookmarkUrlOption = document.createElement('div');
             replaceBookmarkUrlOption.className = 'context-menu-item';
             replaceBookmarkUrlOption.textContent = 'Use Current URL for Pin';
+            replaceBookmarkUrlOption.dataset.action = 'useCurrentUrl';
+            replaceBookmarkUrlOption.setAttribute('role', 'menuitem');
+            replaceBookmarkUrlOption.tabIndex = 0;
+            let replacing = false, keyboardRequest = false;
             replaceBookmarkUrlOption.addEventListener('click', async () => {
-                if (!session.active || !contextMenu.contains(replaceBookmarkUrlOption)) return;
+                if (replacing || !session.active || !contextMenu.contains(replaceBookmarkUrlOption)) return;
+                replacing = true;
+                const fromKeyboard = keyboardRequest;
+                keyboardRequest = false;
                 try {
                     await onReplaceBookmarkUrlWithCurrent(tab, tabElement);
                 } catch (e) {
                     Logger.warn('[ContextMenu] Failed to replace bookmark URL with current URL:', e);
                 } finally {
+                    // Restore only the still-connected menu's exact keyboard
+                    // origin, never a replacement row or a later focus owner.
+                    if (fromKeyboard && session.active && document.activeElement === replaceBookmarkUrlOption && tabElement.isConnected) {
+                        tabElement.focus({ preventScroll: true });
+                    }
                     closeMenu();
                 }
+            });
+            replaceBookmarkUrlOption.addEventListener('keydown', event => {
+                if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey ||
+                    event.shiftKey || !['Enter', ' '].includes(event.key)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (event.repeat || replacing || !session.active || !contextMenu.contains(replaceBookmarkUrlOption)) return;
+                keyboardRequest = true;
+                replaceBookmarkUrlOption.click();
             });
             contextMenu.appendChild(replaceBookmarkUrlOption);
         }

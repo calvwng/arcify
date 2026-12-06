@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { assertTabMenuFixtureEnvironment, serveTabMenuFixture, assertTabMenuCancelled, assertTabMenuClosedTargetGone, assertTabMenuAlias,
-    assertTabMenuSavedEdit, assertTabMenuMuted, assertTabMenuDuplicated, assertTabMenuPinRemoved, watchTabMenuInvalidation, readRenamedTabSearch, openFreshTabMenu } from '../../scripts/paired-chrome-tab-menu.mjs';
+    assertTabMenuSavedEdit, assertUseCurrentUrlMenuAccessibility, assertTabMenuMuted, assertTabMenuDuplicated, assertTabMenuPinRemoved, watchTabMenuInvalidation, readRenamedTabSearch, openFreshTabMenu } from '../../scripts/paired-chrome-tab-menu.mjs';
 
 function aliasSearchHarness({ stale = false, query = 'nonce', twinChanged = false, timeOrigin = 42 } = {}) {
     let visible = false;
@@ -335,5 +335,16 @@ test('duplicate observation failure and teardown failure preserve original error
         if (failure === 'read') assert.equal(retained.observationError.message, 'read failed');
         assert.deepEqual(diagnostic.last.result.assertion, { expected: [1, 2], actual: [2, 1] });
         assert.equal(records.at(-1).phase, 'duplicate-observer-cleanup-failed');
+    }
+});
+
+
+test('keyboard current-URL AX receipt retains strict scalar assertions without native handle functions', () => {
+    const native = { role: 'menuitem', name: 'Use Current URL for Pin', elementHandle: async () => null };
+    assert.throws(() => structuredClone(native), { name: 'DataCloneError' });
+    assert.deepEqual(structuredClone(assertUseCurrentUrlMenuAccessibility(native)), { role: 'menuitem', name: 'Use Current URL for Pin', disabled: null });
+    assert.deepEqual(assertUseCurrentUrlMenuAccessibility({ ...native, disabled: false }), { role: 'menuitem', name: 'Use Current URL for Pin', disabled: false });
+    for (const wrong of [null, { ...native, role: 'button' }, { ...native, name: 'Edit Pinned URL' }, { ...native, disabled: true }]) {
+        assert.throws(() => assertUseCurrentUrlMenuAccessibility(wrong));
     }
 });
