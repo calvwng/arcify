@@ -1756,6 +1756,7 @@ h3 {
 
 .archiving-controls {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     margin-bottom: 12px;
@@ -1834,6 +1835,17 @@ h3 {
     color: var(--sidebar-text-color, #222);
     outline: none;
     transition: border 0.2s;
+}
+
+.archiving-time-error {
+    flex-basis: 100%;
+    font-size: 12px;
+    color: var(--sidebar-text-color, #222);
+}
+
+.archiving-time-input:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 1px;
 }
 
 .archiving-time-input:disabled {

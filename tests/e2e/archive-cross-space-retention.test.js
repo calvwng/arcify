@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { launchBrowserWithExtension, createSpace } from './helpers/extension-helper.js';
+import { launchBrowserWithExtension, createSpace, openSidebar } from './helpers/extension-helper.js';
 
 describe('Exact archive retention across Spaces in a packaged browser', () => {
     let server, browser, url;
@@ -13,6 +13,41 @@ describe('Exact archive retention across Spaces in a packaged browser', () => {
     });
     afterEach(async () => { await browser?.close(); browser = null; });
     afterAll(async () => { if (server) await new Promise(resolve => server.close(resolve)); });
+
+    test('editing the archive timer by keyboard leaves a rejected value unsaved and accepts a quarter hour', async () => {
+        const launch = await launchBrowserWithExtension(); browser = launch.browser;
+        const page = await openSidebar(browser, launch.extensionId);
+        await page.bringToFront();
+        // Establish a known saved value. All subsequent edits use the extension UI.
+        await page.evaluate(() => chrome.storage.sync.set({ autoArchiveEnabled: true, autoArchiveIdleMinutes: 360 }));
+        const archiveButton = '::-p-aria(View archived tabs[role="button"])';
+        await page.waitForSelector(archiveButton, { visible: true });
+        await page.click(archiveButton);
+        const timer = '::-p-aria(Auto-archive interval in hours[role="spinbutton"])';
+        await page.waitForSelector(timer, { visible: true });
+        const saved = () => page.evaluate(async () => (await chrome.storage.sync.get('autoArchiveIdleMinutes')).autoArchiveIdleMinutes);
+        const edit = async value => {
+            await page.focus(timer);
+            await page.keyboard.down('Control'); await page.keyboard.press('a'); await page.keyboard.up('Control');
+            if (value) await page.keyboard.type(value);
+            else await page.keyboard.press('Backspace');
+            await page.keyboard.press('Tab');
+        };
+        expect(await page.$eval(timer, target => Number(target.value))).toBe(6);
+        for (const invalid of ['', '0.1', '1.1']) {
+            await edit(invalid);
+            const feedback = await page.$eval(timer, target => ({
+                invalid: target.getAttribute('aria-invalid'),
+                text: document.getElementById(target.getAttribute('aria-describedby'))?.innerText
+            }));
+            expect(feedback.invalid).toBe('true');
+            expect(feedback.text).toMatch(/not saved/i);
+            expect(await saved()).toBe(360);
+        }
+        await edit('0.25');
+        await page.waitForFunction(async () => (await chrome.storage.sync.get('autoArchiveIdleMinutes')).autoArchiveIdleMinutes === 15);
+        expect(await page.$eval(timer, target => target.getAttribute('aria-invalid'))).toBeNull();
+    });
 
     test('archiving two live tabs with one URL keeps two exact destinations; reopening one leaves its twin intact', async () => {
         const launch = await launchBrowserWithExtension(); browser = launch.browser;
