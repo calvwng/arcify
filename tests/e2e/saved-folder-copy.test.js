@@ -1,4 +1,6 @@
 import { launchBrowserWithExtension, openSidebar } from './helpers/extension-helper.js';
+import { installSpaceCopyMenuEvidence, boundedSpaceCopyDiagnostic } from './helpers/space-copy-menu-evidence.js';
+import { mkdir } from 'node:fs/promises';
 
 // Fresh disposable browser only. The test seeds synthetic native bookmarks;
 // no fixture address is opened and clipboard content never comes from a user.
@@ -161,10 +163,10 @@ test('Space Markdown copies exact same-name inactive chip and active header, nes
                 tabs:(await chrome.tabs.query({})).map(({id,windowId,url,pendingUrl,pinned,active})=>({id,windowId,url,pendingUrl,pinned,active})),
                 selected:document.querySelector('.space.active')?.dataset.spaceId,windowId};
         },fixture);
-        for(const {origin,inverted,keyboard,expected,notice} of [
-            {origin:chip,inverted:false,keyboard:false,expected:[heading,'',one,nested,two,repeat,empty].join('\n'),notice:'Copied 3 saved web links and 2 folders as Markdown. Skipped 1 unsupported saved item.'},
-            {origin:chip,inverted:true,keyboard:true,expected:[heading,'',empty,nested,repeat,two,one].join('\n'),notice:'Copied 3 saved web links and 2 folders as Markdown. Skipped 1 unsupported saved item.'},
-            {origin:header,inverted:false,keyboard:false,expected:['# '+fixture.activeName,'',String.raw`- [Active \[pin\]](<https://arcify-space-copy.invalid/active>)`].join('\n'),notice:'Copied 1 saved web link and 0 folders as Markdown.'}
+        for(const {phase,origin,inverted,keyboard,expected,notice} of [
+            {phase:'inactive-pointer',origin:chip,inverted:false,keyboard:false,expected:[heading,'',one,nested,two,repeat,empty].join('\n'),notice:'Copied 3 saved web links and 2 folders as Markdown. Skipped 1 unsupported saved item.'},
+            {phase:'inactive-keyboard',origin:chip,inverted:true,keyboard:true,expected:[heading,'',empty,nested,repeat,two,one].join('\n'),notice:'Copied 3 saved web links and 2 folders as Markdown. Skipped 1 unsupported saved item.'},
+            {phase:'active-header-pointer',origin:header,inverted:false,keyboard:false,expected:['# '+fixture.activeName,'',String.raw`- [Active \[pin\]](<https://arcify-space-copy.invalid/active>)`].join('\n'),notice:'Copied 1 saved web link and 0 folders as Markdown.'}
         ]){
             await page.evaluate(inverted=>chrome.storage.sync.set({invertTabOrder:inverted}),inverted);
             await page.reload({waitUntil:'domcontentloaded'});await page.bringToFront();
@@ -174,21 +176,48 @@ test('Space Markdown copies exact same-name inactive chip and active header, nes
             },{polling:50},{origin,activeId:fixture.activeId});
             const before=await snapshot();
             expect(before.selected).toBe(fixture.activeId);expect(before.active.activeSpaces[before.windowId]).toBe(fixture.activeId);
-            if(!keyboard){
-                await exactPointer(page,origin,'contextmenu','right');await page.waitForSelector(item,{visible:true});await exactPointer(page,item,'click');
-            }else{
-                await page.focus(origin);await page.keyboard.down('Shift');try{await page.keyboard.press('F10');}finally{await page.keyboard.up('Shift');}
-                await page.waitForSelector(item,{visible:true});
-                await page.keyboard.press('End');await page.keyboard.press('ArrowUp');
-                expect(await page.evaluate(item=>document.activeElement===document.querySelector(item),item)).toBe(true);
-                await page.evaluate(item=>{
-                    const row=document.querySelector(item),receipt=[];
-                    const observe=e=>{if(e.type==='click'||e.key==='Enter')receipt.push({type:e.type,trusted:e.isTrusted,exact:e.target===row});};
-                    document.addEventListener('keydown',observe,true);document.addEventListener('click',observe,true);window.__spaceCopyKey={observe,receipt};
-                },item);
-                await page.keyboard.press('Enter');
-                expect(await page.evaluate(()=>{const r=window.__spaceCopyKey;document.removeEventListener('keydown',r.observe,true);document.removeEventListener('click',r.observe,true);delete window.__spaceCopyKey;return r.receipt;}))
-                    .toEqual([{type:'keydown',trusted:true,exact:true},{type:'click',trusted:true,exact:true}]);
+            // Failure evidence only: old red did not identify which pointer
+            // phase or whether the eligible menu never opened or was retired.
+            let setupProblem;
+            const setup=await boundedSpaceCopyDiagnostic(() => page.evaluate(installSpaceCopyMenuEvidence,origin,Date.now()+200),250,error=>{setupProblem=error.message;});
+            try {
+                if(!keyboard){
+                    await exactPointer(page,origin,'contextmenu','right');await page.waitForSelector(item,{visible:true});await exactPointer(page,item,'click');
+                }else{
+                    await page.focus(origin);await page.keyboard.down('Shift');try{await page.keyboard.press('F10');}finally{await page.keyboard.up('Shift');}
+                    await page.waitForSelector(item,{visible:true});
+                    await page.keyboard.press('End');await page.keyboard.press('ArrowUp');
+                    expect(await page.evaluate(item=>document.activeElement===document.querySelector(item),item)).toBe(true);
+                    await page.evaluate(item=>{
+                        const row=document.querySelector(item),receipt=[];
+                        const observe=e=>{if(e.type==='click'||e.key==='Enter')receipt.push({type:e.type,trusted:e.isTrusted,exact:e.target===row});};
+                        document.addEventListener('keydown',observe,true);document.addEventListener('click',observe,true);window.__spaceCopyKey={observe,receipt};
+                    },item);
+                    await page.keyboard.press('Enter');
+                    expect(await page.evaluate(()=>{const r=window.__spaceCopyKey;document.removeEventListener('keydown',r.observe,true);document.removeEventListener('click',r.observe,true);delete window.__spaceCopyKey;return r.receipt;}))
+                        .toEqual([{type:'keydown',trusted:true,exact:true},{type:'click',trusted:true,exact:true}]);
+                }
+            } catch (error) {
+                // Do not retry input, extend the selector deadline, or change
+                // the product guard. Preserve the original test failure.
+                let receiptProblem, screenshotProblem;
+                const receipt=await boundedSpaceCopyDiagnostic(()=>page.evaluate(async ({targetId,siblingId,activeId})=>{
+                    const evidence=globalThis.__spaceCopyMenuEvidence?.stop();
+                    const {id:windowId}=await chrome.windows.getCurrent();
+                    const {activeSpaces={}}=await chrome.storage.session.get('activeSpaces');
+                    const {spaces=[]}=await chrome.storage.local.get('spaces');
+                    const relevant=spaces.filter(space=>[targetId,siblingId,activeId].includes(space.id)).map(space=>({id:space.id,folderId:space.bookmarkFolderId}));
+                    return {evidence,windowId,storedActiveId:activeSpaces[windowId],relevant};
+                },{targetId:ids.target,siblingId:ids.sibling,activeId:fixture.activeId}),500,error=>{receiptProblem=error.message;});
+                console.error('Space Markdown menu failure',JSON.stringify({phase,setup,setupProblem,receipt,receiptProblem}));
+                await boundedSpaceCopyDiagnostic(async()=>{
+                    await mkdir('tests/e2e/screenshots',{recursive:true});
+                    await page.screenshot({path:`tests/e2e/screenshots/space-copy-${phase}.png`});
+                },750,error=>{screenshotProblem=error.message;});
+                if(screenshotProblem)console.error('Space Markdown failure screenshot unavailable',phase,screenshotProblem);
+                throw error;
+            } finally {
+                await boundedSpaceCopyDiagnostic(()=>page.evaluate(()=>globalThis.__spaceCopyMenuEvidence?.stop()),250);
             }
             await page.waitForFunction(notice=>document.getElementById('favoritesDropNotice')?.textContent.includes(notice),{polling:50},notice);
             expect(await page.$(item)).toBeNull();
