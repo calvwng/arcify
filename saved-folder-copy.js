@@ -4,7 +4,7 @@ const MAX_NODES = 10000, MAX_TEXT_LENGTH = 1024 * 1024, MAX_ANCESTORS = 128;
 const STALE = 'The saved folder could not be confirmed. Reopen its menu. Nothing was copied.';
 const TOO_LARGE = 'This folder is too large to copy at once. Copy a subfolder instead.';
 const isFolder = node => node && typeof node.id === 'string' && node.id && (node.url === undefined || node.url === null);
-const webLink = value => {
+export const isSupportedSavedWebLink = value => {
     if (typeof value !== 'string' || value.length > 16384 || !/^https?:\/\//i.test(value) || /[\s\u0000-\u0020\u007f\\]/.test(value)) return false;
     try {
         const url = new URL(value);
@@ -21,7 +21,7 @@ export function collectSavedFolderLinks(tree, inverted) {
         const node = pending.pop();
         if (++nodes > MAX_NODES) throw new Error(TOO_LARGE);
         if (node.url !== null) {
-            if (!webLink(node.url)) { skipped++; continue; }
+            if (!isSupportedSavedWebLink(node.url)) { skipped++; continue; }
             length += node.url.length + (urls.length ? 1 : 0);
             if (length > MAX_TEXT_LENGTH) throw new Error(TOO_LARGE);
             urls.push(node.url); // Preserve repeats and exact saved spelling.
@@ -70,7 +70,7 @@ export function observeSavedFolderCopy({ bookmarks, storage, document }) {
 
 // Walk only the exact folder's ancestors. Never search another Space for a
 // matching URL or title; the selected Space root must still be unique under Arcify.
-async function verifyOwner(snapshot, entry, { readBookmarks, readRoots }) {
+export async function verifySavedFolderOwner(snapshot, entry, { readBookmarks, readRoots }) {
     const roots = await readRoots();
     if (!Array.isArray(roots)) throw new Error(STALE);
     const exact = roots.filter(node => isFolder(node) && node.title === 'Arcify');
@@ -109,7 +109,7 @@ export function createSavedFolderCopyAction({ readTree, readBookmarks, readRoots
                 const valid = () => normalContext() && foreground() && snapshot.validate() && (!observation || observation.valid());
                 if (!valid()) throw new Error(STALE);
                 observation = observe();
-                const [nodes, inverted] = await Promise.all([readTree(entry.bookmarkId), readInverted(), verifyOwner(snapshot, entry, { readBookmarks, readRoots })]);
+                const [nodes, inverted] = await Promise.all([readTree(entry.bookmarkId), readInverted(), verifySavedFolderOwner(snapshot, entry, { readBookmarks, readRoots })]);
                 if (!valid() || inverted !== snapshot.inverted || !Array.isArray(nodes) || nodes.length !== 1) throw new Error(STALE);
                 const fresh = freezeSavedMoveTree(nodes[0]);
                 if (fresh.id !== entry.bookmarkId || fresh.url !== null || JSON.stringify(fresh) !== JSON.stringify(entry.tree)) throw new Error(STALE);
