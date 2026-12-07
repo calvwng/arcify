@@ -59,7 +59,10 @@ export function createSavedSpaceCopyAction({ getContext, readStoredSpaces, readR
     copy = text => navigator.clipboard.writeText(text), showStatus = () => {} }) {
     return (spaceId, originCurrent = () => true) => {
         const snapshot = descriptor(getContext(), spaceId);
-        if (!snapshot || !ready() || !normalContext()) return null;
+        // A header right-click or keyboard invocation focuses its inline name
+        // editor until the menu takes focus. Capture identity here, but require
+        // full readiness at the explicit command and every pre-write check.
+        if (!snapshot || !normalContext()) return null;
         let consumed = false;
         return async () => {
             if (consumed) return;

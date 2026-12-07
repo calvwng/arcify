@@ -221,6 +221,7 @@ test('Space Markdown copies exact same-name inactive chip and active header, nes
             }
             await page.waitForFunction(notice=>document.getElementById('favoritesDropNotice')?.textContent.includes(notice),{polling:50},notice);
             expect(await page.$(item)).toBeNull();
+            expect(await page.evaluate(origin=>document.activeElement===document.querySelector(origin),origin)).toBe(true);
             await page.evaluate(()=>{
                 const textarea=document.createElement('textarea');textarea.id='spaceCopyProbe';textarea.setAttribute('aria-label','Synthetic Space clipboard probe');
                 Object.assign(textarea.style,{position:'fixed',bottom:'4px',right:'4px',width:'120px',height:'64px',zIndex:'99999'});document.body.append(textarea);

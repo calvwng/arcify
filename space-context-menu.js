@@ -208,14 +208,27 @@ export function createSpaceContextMenu({ document, roots, getSpace, update, newF
         const originCurrent = () => !!trigger?.isConnected && (chip
             ? trigger.dataset.spaceId === spaceId && [...document.querySelectorAll('#spaceSwitcher button[data-space-id]')].filter(row => row.dataset.spaceId === spaceId).length === 1
             : trigger.closest('.space[data-space-id]')?.dataset.spaceId === spaceId && [...document.querySelectorAll('.space[data-space-id]')].filter(row => row.dataset.spaceId === spaceId).length === 1);
-        const copyAction = event.isTrusted === true && originCurrent() ? createCopyAction?.(spaceId, originCurrent) : null;
+        let copyControl;
+        const menuOwned = () => surface === localSurface && !!menuSession?.active && localSurface.isConnected
+            && origin === trigger && targetId === spaceId;
+        const commandCurrent = () => menuOwned() && !!copyControl?.isConnected && localSurface.contains(copyControl) && originCurrent()
+            && localSurface.contains(document.activeElement);
+        const copyAction = event.isTrusted === true && originCurrent() ? createCopyAction?.(spaceId, commandCurrent) : null;
         if (copyAction) {
-            const control = button('Copy saved Space as Markdown', event => {
-                if (event.isTrusted !== true || surface !== localSurface || !menuSession?.active || !control.isConnected
-                    || origin !== trigger || targetId !== spaceId || !originCurrent() || isBusy()) return;
-                close(); // Same exact origin gets focus, without selecting it.
-                void copyAction();
+            let running = false;
+            const control = button('Copy saved Space as Markdown', async event => {
+                if (event.isTrusted !== true || running || !commandCurrent() || isBusy()) return;
+                running = true;
+                // Keep the menu's focus while the exact-copy command checks
+                // readiness. Restoring the editable header first would start a
+                // new editor session. A dismissal invalidates pending reads.
+                try { await copyAction(); }
+                finally {
+                    // Never retire a newer menu or move focus after dismissal.
+                    if (menuOwned()) close(commandCurrent());
+                }
             }, localSurface, 'menuitem');
+            copyControl = control;
             control.dataset.action = 'copySavedSpaceMarkdown';
             localSurface.insertBefore(control, localSurface.lastElementChild.previousElementSibling);
         }

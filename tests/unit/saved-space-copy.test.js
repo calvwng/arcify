@@ -133,11 +133,11 @@ test('shared copy lock refuses concurrent gesture and unknown clipboard receipt 
 });
 
 test('ambiguous metadata and private context hide the command before reads',()=>{
-    for(const mode of ['id','folder','normal','ready','pending']){
+    for(const mode of ['id','folder','normal','pending']){
         const f=fixture();
         if(mode==='id')f.state.context.spaces.push({...f.state.context.spaces[1]});
         if(mode==='folder')f.state.context.spaces[2].bookmarkFolderId='target';
-        if(mode==='normal')f.state.normal=false;if(mode==='ready')f.state.ready=false;if(mode==='pending')f.state.context.pendingActiveSpaceId='same';
+        if(mode==='normal')f.state.normal=false;if(mode==='pending')f.state.context.pendingActiveSpaceId='same';
         assert.equal(f.action(),null);assert.deepEqual(f.reads,[]);
     }
 });
@@ -159,4 +159,20 @@ test('Space and existing folder commands enforce the exact same in-flight clipbo
     const running=f.action()();await tick();assert.equal(f.writes.length,1);
     await command();assert.deepEqual(folderReads,[]);assert.deepEqual(folderWrites,[]);assert.match(folderNotices.at(-1),/still in progress/);
     gate.resolve();await running;await command();assert.deepEqual(folderReads,[]);assert.deepEqual(folderWrites,[]);
+});
+
+
+test('opening a focused inline editor captures identity but never reads or writes until fully ready',async()=>{
+    const f=fixture();f.state.ready=false;
+    const stillBusy=f.action();assert(stillBusy);assert.deepEqual(f.reads,[]);
+    await stillBusy();assert.deepEqual(f.reads,[]);assert.deepEqual(f.writes,[]);assert.match(f.notices.at(-1),/Nothing was copied/);
+    const afterBlur=f.action();assert(afterBlur);f.state.ready=true;
+    await afterBlur();assert.deepEqual(f.writes,[expected]);
+    f.state.ready=false;const changed=f.action();assert(changed);f.state.ready=true;f.state.context.spaces[1].name='Different';
+    await changed();assert.deepEqual(f.writes,[expected]);assert.match(f.notices.at(-1),/Nothing was copied/);
+});
+
+test('readiness becoming false during the exact reread still forbids clipboard writes',async()=>{
+    let f;f=fixture({readTree:async(id,n)=>{if(n===2)f.state.ready=false;return [structuredClone(f.state.tree)];}});
+    const cmd=f.action();await cmd();assert.deepEqual(f.writes,[]);assert.match(f.notices.at(-1),/Nothing was copied/);
 });
