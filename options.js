@@ -3,6 +3,7 @@ import { normalizeColorOverrides, DEFAULT_SPACE_COLORS } from './space-colors.js
 import { mountGroupProjectionStatus } from './group-projection-status-ui.js';
 import { mountRecoveryVisibility } from './recovery-visibility-ui.js';
 import { mountFavoriteRestartDiagnostics } from './favorite-restart-diagnostics-ui.js';
+import { mountSavedLinksInventory } from './saved-links-inventory.js';
 import { setSpaceColorOverrides } from './sidebar-theme.js';
 import './spotlight-bridge-options.js';
 import './sidebar-appearance-options.js';
@@ -288,6 +289,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   mountRecoveryVisibility(document, chrome);
   mountGroupProjectionStatus(document, chrome);
   mountFavoriteRestartDiagnostics(document, chrome);
+  mountSavedLinksInventory(document, chrome);
   setupAdvancedOptions();
   try {
     await restoreOptions();

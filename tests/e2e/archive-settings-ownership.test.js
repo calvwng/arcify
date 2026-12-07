@@ -1,4 +1,5 @@
 import { launchBrowserWithExtension, openOptionsPage, openSidebar } from './helpers/extension-helper.js';
+import { enterArchiveInterval } from './helpers/archive-interval-keyboard.js';
 
 // Both values are initialized only by restoreOptions. The next synchronous
 // continuation installs the save listeners; a placeholder option is not readiness.
@@ -128,7 +129,6 @@ test('sidebar Archive preserves a custom minute value and never shortens it on i
         const popup = '.space.active .archived-tabs-popup.visible';
         const field = popup + ' .archiving-time-input';
         const status = popup + ' .archive-interval-status';
-        const interval = sidebar.locator(field);
         await sidebar.waitForFunction(field => document.querySelector(field)?.value === '7', { polling: 50 }, field);
         const metadata = await sidebar.$eval(field, input => ({
             label: input.getAttribute('aria-label'), description: document.getElementById(input.getAttribute('aria-describedby'))?.className,
@@ -137,8 +137,7 @@ test('sidebar Archive preserves a custom minute value and never shortens it on i
         expect(metadata).toEqual({ label: 'Auto-archive inactivity interval in minutes', description: 'archive-interval-status',
             min: '1', step: '1', required: true });
         for (const draft of ['', '1.5']) {
-            await interval.fill(draft);
-            await sidebar.keyboard.press('Tab');
+            await enterArchiveInterval(sidebar, field, draft);
             await sidebar.waitForFunction((field, status) => document.querySelector(field)?.getAttribute('aria-invalid') === 'true'
                 && /not saved/i.test(document.querySelector(status)?.textContent ?? ''), { polling: 50 }, field, status);
             expect(await stored(sidebar)).toEqual({ autoArchiveEnabled: true, autoArchiveIdleMinutes: 7 });
@@ -148,8 +147,7 @@ test('sidebar Archive preserves a custom minute value and never shortens it on i
         await sidebar.click(popup + ' .archiving-toggle-label');
         await expectStored(sidebar, true, 7);
         expect(await sidebar.$eval(field, input => input.getAttribute('aria-invalid'))).toBe('true');
-        await interval.fill('61');
-        await sidebar.keyboard.press('Tab');
+        await enterArchiveInterval(sidebar, field, '61');
         await expectStored(sidebar, true, 61);
         expect(await sidebar.$eval(status, el => el.textContent)).toBe('');
         await button.click(); await button.click();
