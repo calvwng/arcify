@@ -160,7 +160,7 @@ function originalLittleArcWorkflowBytes(workflow) {
         .replace("      - 'tests/unit/paired-chrome-move-drag-wiring.test.js'\n", '')
         .replace("      - 'docs/move-drag-paired-ci.md'\n", '')
         .replace(dispatchInput, '').replaceAll(`    if: ${legacyGate}\n`, '').replace(/\n$/, '')
-        .replaceAll('c3e4e4d374136e608d447716c0321b32b2aa8cfb', 'c13511fd36d56358156c10336b8961b7ef95d5bc');
+        .replaceAll('c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f', 'c13511fd36d56358156c10336b8961b7ef95d5bc');
     return restored;
 }
 
@@ -211,16 +211,22 @@ test('the additional job gate selects only the exact same-repository PR and leav
     }
 });
 
-test('all paired scopes use the same exact reconciled companion pin and retain actual-event provenance guards', () => {
-    const legacyPin = source.match(/const PINNED_SPOTLIGHT = '([0-9a-f]{40})';/)[1];
+test('standard scopes and isolated Little Arc enforce their own exact companion pins and actual-event provenance', () => {
+    const standardPin = source.match(/const PINNED_SPOTLIGHT = '([0-9a-f]{40})';/)[1];
     const littleArcPin = source.match(/const PINNED_LITTLE_ARC_SPOTLIGHT = '([0-9a-f]{40})';/)?.[1];
     assert(littleArcPin, 'Little Arc must have a reviewed literal full commit ID, never a placeholder or a mutable branch.');
-    assert.equal(littleArcPin, legacyPin);
-    assert.equal(legacyPin, 'c3e4e4d374136e608d447716c0321b32b2aa8cfb');
-    for (const name of legacyJobNames) {
-        assert.equal(jobSource(name).match(/repository: calvwng\/arcify-spotlight\n          ref: (.*)/)?.[1], legacyPin);
-        assert(jobSource(name).includes(littleArcPin));
+    assert.equal(littleArcPin, 'c3e4e4d374136e608d447716c0321b32b2aa8cfb');
+    assert.notEqual(littleArcPin, standardPin);
+    assert.equal(standardPin, 'c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f');
+    const checkoutRefs = [...workflow.matchAll(/repository: calvwng\/arcify-spotlight\n          ref: ([^\n]+)/g)].map(match => match[1]);
+    assert.equal(checkoutRefs.length, 11);
+    assert.equal(checkoutRefs.filter(ref => ref === standardPin).length, 10);
+    assert.equal(checkoutRefs.filter(ref => ref === littleArcPin).length, 1);
+    for (const name of [...legacyJobNames, 'move-drag', 'folder-actions']) {
+        assert.equal(jobSource(name).match(/repository: calvwng\/arcify-spotlight\n          ref: (.*)/)?.[1], standardPin);
+        assert(!jobSource(name).includes(littleArcPin));
     }
+    assert(!littleArcJob.includes(standardPin));
     assert(littleArcJob.includes(`ARCIFY_SPOTLIGHT_HEAD: ${littleArcPin}\n`));
     assert(littleArcJob.includes(`repository: calvwng/arcify-spotlight\n          ref: ${littleArcPin}\n`));
     assert.match(littleArcJob, /ARCIFY_TEST_HEAD: \$\{\{ github\.event_name == 'pull_request' && github\.event\.pull_request\.head\.sha \|\| inputs\.expected_arcify_head \}\}/);
@@ -230,10 +236,10 @@ test('all paired scopes use the same exact reconciled companion pin and retain a
     const guardEnd = source.indexOf('    report.environment.puppeteer = ', guardStart);
     const guard = source.slice(guardStart, guardEnd);
     for (const runMode of ['full', 'favorite-lifecycle', 'native-split', 'appearance-actions', 'recovery-actions',
-        'extended-actions', 'archive-actions', 'archive-reopen', 'little-arc']) {
-        const expected = runMode === 'little-arc' ? littleArcPin : legacyPin;
+        'extended-actions', 'archive-actions', 'archive-reopen', 'move-drag', 'folder-actions', 'little-arc']) {
+        const expected = runMode === 'little-arc' ? littleArcPin : standardPin;
         const context = { assert, report: { runMode, environment: {} }, ROOT: 'main', COMPANION: 'peer',
-            PINNED_SPOTLIGHT: legacyPin, PINNED_LITTLE_ARC_SPOTLIGHT: littleArcPin,
+            PINNED_SPOTLIGHT: standardPin, PINNED_LITTLE_ARC_SPOTLIGHT: littleArcPin,
             process: { env: { ARCIFY_TEST_HEAD: 'a'.repeat(40), GITHUB_SHA: 'a'.repeat(40), ARCIFY_SPOTLIGHT_HEAD: littleArcPin,
                 GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REPOSITORY: 'calvwng/arcify' } },
             readLittleArcAcceptanceContext: (env, actualHead) => validateLittleArcAcceptanceContext(env, {
@@ -243,7 +249,7 @@ test('all paired scopes use the same exact reconciled companion pin and retain a
             head: path => path === 'main' ? 'a'.repeat(40) : expected };
         new vm.Script(guard).runInNewContext(context);
         assert.equal(context.report.environment.expectedSpotlightHead, expected);
-        for (const wrongHead of ['c13511fd36d56358156c10336b8961b7ef95d5bc', '3b0b178f2c11b3add351c430a1e7734f54f25c8f', 'b'.repeat(40)]) {
+        for (const wrongHead of [runMode === 'little-arc' ? standardPin : littleArcPin, 'c13511fd36d56358156c10336b8961b7ef95d5bc', '3b0b178f2c11b3add351c430a1e7734f54f25c8f', 'b'.repeat(40)]) {
             assert.throws(() => new vm.Script(guard).runInNewContext({ ...context,
                 head: path => path === 'main' ? 'a'.repeat(40) : wrongHead }), /reviewed pinned commit/);
         }
