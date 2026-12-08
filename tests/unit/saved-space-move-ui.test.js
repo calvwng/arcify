@@ -368,3 +368,32 @@ test('folder Copy All Links is accessible and requires one genuine click or keyb
         assert.deepEqual(f.calls,[]);assert.equal(m.counts.creates,0);assert.equal(m.counts.deletes,0);
     } finally {m.cleanup();}
 });
+
+test('folder URL copy, Markdown copy and Find coexist as distinct trusted menu choices', async () => {
+    const f=fixture({collapsed:true}),m=await menus(f),calls=[];
+    const options={
+        event:{clientX:10,clientY:20,isTrusted:true},
+        createCopyAction:(snapshot,format)=>async()=>calls.push(['copy',snapshot.entries[0].bookmarkId,format]),
+        createPreviewAction:(snapshot,header)=>async()=>calls.push(['reveal',snapshot.entries[0].bookmarkId,header===f.folder.querySelector('.folder-header')])
+    };
+    const actions=['copyAllFolderLinks','copyAllFolderLinksAsMarkdown','findInSavedFolder'];
+    try {
+        for (const [index,action] of actions.entries()) {
+            await m.folder(options);
+            const menu=f.document.getElementById('folder-context-menu');
+            assert.deepEqual([...menu.querySelectorAll('[role="menuitem"]')].map(item=>item.dataset.action).filter(value=>actions.includes(value)),actions);
+            const item=m.item(action);
+            f.event(item,'click',{isTrusted:false});
+            f.event(item,'keydown',{key:'Enter',isTrusted:false});
+            await settle(); assert.equal(calls.length,index);
+            f.event(item,'keydown',{key:'Enter',isTrusted:true});
+            f.event(item,'click',{isTrusted:true}); // Detached menu cannot replay.
+            await settle(); assert.equal(calls.length,index+1);
+        }
+        assert.deepEqual(calls,[['copy','folder','urls'],['copy','folder','markdown'],['reveal','folder',true]]);
+        await m.folder({...options,event:{clientX:10,clientY:20,isTrusted:false}});
+        assert(m.item(actions[0]));assert(m.item(actions[1]));assert.equal(m.item(actions[2]),null);
+        f.event(f.document,'keydown',{key:'Escape'});
+        assert.deepEqual(f.calls,[]);assert.equal(m.counts.creates,0);assert.equal(m.counts.deletes,0);
+    } finally {m.cleanup();}
+});

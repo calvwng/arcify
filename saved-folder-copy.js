@@ -91,7 +91,7 @@ export function observeSavedFolderCopy({ bookmarks, storage, document, includeSp
 
 // Walk only the exact folder's ancestors. Never search another Space for a
 // matching URL or title; the selected Space root must still be unique under Arcify.
-async function verifyOwner(snapshot, entry, { readBookmarks, readRoots }) {
+export async function verifySavedFolderOwner(snapshot, entry, { readBookmarks, readRoots }) {
     const roots = await readRoots();
     if (!Array.isArray(roots)) throw new Error(STALE);
     const exact = roots.filter(node => isFolder(node) && node.title === 'Arcify');
@@ -141,7 +141,7 @@ export function createSavedFolderCopyAction({ readTree, readBookmarks, readRoots
                 const valid = () => normalContext() && foreground() && snapshot.validate() && (!observation || observation.valid());
                 if (!valid()) throw new Error(STALE);
                 observation = observe();
-                const [nodes, inverted] = await Promise.all([readTree(entry.bookmarkId), readInverted(), verifyOwner(snapshot, entry, { readBookmarks, readRoots })]);
+                const [nodes, inverted] = await Promise.all([readTree(entry.bookmarkId), readInverted(), verifySavedFolderOwner(snapshot, entry, { readBookmarks, readRoots })]);
                 if (!valid() || inverted !== snapshot.inverted || !Array.isArray(nodes) || nodes.length !== 1) throw new Error(STALE);
                 const fresh = freezeSavedMoveTree(nodes[0]);
                 if (fresh.id !== entry.bookmarkId || fresh.url !== null || JSON.stringify(fresh) !== JSON.stringify(entry.tree)) throw new Error(STALE);
