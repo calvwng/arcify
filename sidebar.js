@@ -28,6 +28,7 @@ import { createTodayFolderAction } from './today-folder-ui.js';
 import { createTodaySpaceMoveAction } from './today-space-move-ui.js';
 import { createSavedSpaceMoveAction, captureSavedSelectionMove, captureSavedFolderMove, openSavedFolderContextMenu } from './saved-space-move-ui.js';
 import { createSavedFolderCopyAction, observeSavedFolderCopy, isSavedFolderCopyForeground } from './saved-folder-copy.js';
+import { createSavedFolderPreviewAction, observeSavedFolderPreview } from './saved-folder-preview.js';
 import { createTodaySplitUI } from './today-split-ui.js';
 import { assertNotNativeSplit, hasNativeSplit } from './native-split-safety.js';
 import { createSavedFavoritesUI } from './saved-favorites-ui.js';
@@ -188,6 +189,18 @@ const copySavedFolderLinks = createSavedFolderCopyAction({
     foreground: () => isSavedFolderCopyForeground(document),
     normalContext: () => chrome.extension?.inIncognitoContext === false,
     showStatus: showFavoritesStatus
+});
+const previewSavedFolder = createSavedFolderPreviewAction({
+    ...savedMoveCapture,
+    readRoots: () => chrome.bookmarks.search({ title: 'Arcify' }),
+    readStoredSpaces: async () => (await chrome.storage.local.get('spaces')).spaces,
+    readActiveSpaces: async () => (await chrome.storage.session.get('activeSpaces')).activeSpaces,
+    observe: () => observeSavedFolderPreview({ bookmarks: chrome.bookmarks, storage: chrome.storage, document }),
+    foreground: () => isSavedFolderCopyForeground(document),
+    normalContext: () => chrome.extension?.inIncognitoContext === false,
+    ready: () => sidebarReady && !pendingMutationCount && !pendingSaveCount && !pendingActiveSpaceId
+        && !isDraggingSpace && !isDraggingTab && !isOpeningBookmark,
+    openFolder, showStatus: showFavoritesStatus
 });
 const moveSavedSelection = createSavedSpaceMoveAction({ selection: bookmarkSelection, getContext: favoritesContext,
     readInverted: () => Utils.getInvertTabOrder(),
@@ -3952,7 +3965,7 @@ function setupFolderContextMenu(folderElement, space, item = null) {
         await openSavedFolderContextMenu({ document, element: folderElement, event, keyboard,
             prepareMove: active => captureSavedFolderMove(folderElement, { ...savedMoveCapture,
                 active: () => active() && !pendingActiveSpaceId }),
-            createMoveAction: moveSavedSelection, createCopyAction: copySavedFolderLinks,
+            createMoveAction: moveSavedSelection, createCopyAction: copySavedFolderLinks, createPreviewAction: previewSavedFolder,
             canCreate: async () => {
                 const spaceFolder = await getSpaceBookmarkFolder(space);
                 return folderId && await canCreateFolder(spaceFolder.id, folderId);
