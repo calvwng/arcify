@@ -48,11 +48,12 @@ function unsetProjection(state) {
     return state;
 }
 async function observeTimeout(s, { reads = [s.after], base = fixtureBase, readInputs = () => undefined,
-    deadlineMs, message, beforeThrow, onRetain } = {}) {
-    let polls = 0, nativeReads = 0, storedReads = 0;
+    deadlineMs, message, beforeThrow, onRetain, readDecision } = {}) {
+    let polls = 0, nativeReads = 0, storedReads = 0, decisionReads = 0;
     const retained = [], original = Error(message || 'Timed out waiting for exact identity/order move and settled native projection; last observation: SECRET');
     const args = { before: s.before, request: s.request, base, deadlineMs,
         read: () => reads[nativeReads++], readInputs: () => { storedReads++; return readInputs(); },
+        ...(readDecision ? { readDecision: windowId => { decisionReads++; return readDecision(windowId); } } : {}),
         retain: summary => { retained.push(summary); onRetain?.(); },
         poll: async (read, accepts) => {
             polls++;
@@ -61,7 +62,7 @@ async function observeTimeout(s, { reads = [s.after], base = fixtureBase, readIn
         } };
     let value, failure;
     try { value = await waitForConfirmedTodayMove(args); } catch (error) { failure = error; }
-    return { polls, nativeReads, storedReads, retained, original, value, failure };
+    return { polls, nativeReads, storedReads, decisionReads, retained, original, value, failure };
 }
 
 async function sealedSample(s) {
@@ -569,4 +570,49 @@ test('first Today source requires one exact trusted plain click receipt, not mer
     for(const trace of [[],[valid,valid],[{...valid,trusted:false}],[{...valid,tabId:12}],
         [{...valid,tabId:null}],[{...valid,ctrl:true}],[{...valid,action:'closeTab'}],[{...valid,type:'contextmenu'}],
         [valid,{...valid,type:'keydown',key:'Enter'}]])assert.throws(()=>assertFirstTodaySourceClickTrace(trace,11),/exactly one trusted plain click/);
+});
+
+test('opt-in latest retained decision samples once after original exact failure, not physical success or exact historical causation',async()=>{
+    const s=diagnosticSample();unsetProjection(s.after);
+    const observation={schemaVersion:1,source:'existing-worker-latest-retained-pass',atomic:false,actionCorrelated:false,
+        status:'observed',decision:'deferred',reason:null};
+    let failed=false;
+    const result=await observeTimeout(s,{beforeThrow:()=>{failed=true;},readDecision:id=>{
+        assert(failed);assert.equal(id,s.request.windowId);return {...observation,untrusted:'SECRET'};
+    }});
+    assert.equal(result.failure,result.original);assert.equal(result.decisionReads,1);assert.equal(result.storedReads,1);
+    assert.equal(result.retained[0].runtimeProjectionDecision,'not-observed');
+    assert.deepEqual(result.retained[0].latestRetainedGroupingDecision,observation);
+    assert.doesNotMatch(JSON.stringify(result.retained),/SECRET/);
+});
+
+test('configured diagnostic never probes successful, sync-off, wrong-owner, wrong-fixture, or other failure paths',async()=>{
+    const readDecision=()=>assert.fail('No success/irrelevant worker sample');
+    let s=diagnosticSample(),result=await observeTimeout(s,{reads:[unsetProjection(structuredClone(s.after)),s.after],readDecision});
+    assert.equal(result.value,s.after);assert.equal(result.decisionReads,0);assert.equal(result.storedReads,0);
+    for(const edit of [
+        s=>{s.request.groupSync=false;},
+        s=>{s.after.spaces[1].temporaryTabs.pop();},
+        s=>{s.after.windows[0].incognito=true;},
+    ]){
+        s=diagnosticSample();unsetProjection(s.after);edit(s);
+        result=await observeTimeout(s,{readDecision});assert.equal(result.failure,result.original);
+        assert.equal(result.decisionReads,0);assert.equal(result.storedReads,0);
+    }
+    s=diagnosticSample();unsetProjection(s.after);
+    for(const options of [{base:'http://elsewhere.invalid/today-move/'+'a'.repeat(32)},{message:'Other failure'}]){
+        result=await observeTimeout(s,{...options,readDecision});assert.equal(result.failure,result.original);assert.equal(result.decisionReads,0);
+    }
+});
+
+test('optional reader rejection/malformed/timeout never masks the original failure or loses prior stored-layout receipt',async()=>{
+    const s=diagnosticSample();unsetProjection(s.after);
+    for(const readDecision of [()=>{throw Error('SECRET');},()=>({decision:'https://private.invalid'}),()=>new Promise(()=>{})]){
+        const result=await observeTimeout(s,{readDecision});
+        assert.equal(result.failure,result.original);assert.equal(result.decisionReads,1);assert.equal(result.storedReads,1);assert.equal(result.retained.length,1);
+        assert.equal(result.retained[0].latestRetainedGroupingDecision.decision,'unknown');
+        assert.equal(result.retained[0].latestRetainedGroupingDecision.status,'unavailable');
+        assert(Object.hasOwn(result.retained[0],'storedLayout'));
+        assert.doesNotMatch(JSON.stringify(result.retained),/SECRET|private\.invalid/);
+    }
 });

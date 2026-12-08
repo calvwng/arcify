@@ -406,6 +406,53 @@ function originalTodayOrderDiagnosticCallback(definition) {
     return definition.callback.replace(current, previous);
 }
 
+// Exact inverse of only the independently reviewed diagnostic package path
+// and failure-only case 41 injection. Old callback/case digest literals stay
+// intact; changes elsewhere are not normalized.
+function originalGroupingReceiptCallback(definition) {
+    if (definition.caseIndex === 0) {
+        const current = `        // Diagnostic-only local file provenance, not a live worker probe.
+        if (groupingReceiptDiagnostic) {
+            const actualDiagnosticBuild = await groupingDiagnosticBuildReceipt(distributionFor('arcify'));
+            assert.deepEqual(actualDiagnosticBuild, report.environment.groupingReceiptDiagnosticBuild, 'Diagnostic distribution changed before installation.');
+        }
+        arcifyId = await browser.installExtension(distributionFor('arcify'));
+        spotlightId = await browser.installExtension(distributionFor('spotlight'));`;
+        const previous = `        arcifyId = await browser.installExtension(resolve(ROOT, 'dist'));
+        spotlightId = await browser.installExtension(resolve(COMPANION, 'dist'));`;
+        const registry = "const expected = { ...report.extensions[name], path: distributionFor(name) };";
+        const oldRegistry = "const expected = { ...report.extensions[name], path: resolve(name === 'arcify' ? ROOT : COMPANION, 'dist') };";
+        assert.equal(definition.callback.split(current).length - 1, 1, 'Exact reviewed opt-in build recheck and paired installation required.');
+        assert.equal(definition.callback.split(registry).length - 1, 1, 'Exact reviewed initial registry path required.');
+        return definition.callback.replace(current, previous).replace(registry, oldRegistry);
+    }
+    if (definition.caseIndex === 32) {
+        const current = "expectedExtensions:['arcify','spotlight'].map(name => ({...report.extensions[name],path:distributionFor(name)})),";
+        const previous = "expectedExtensions:['arcify','spotlight'].map(name => ({...report.extensions[name],path:resolve(name === 'arcify' ? ROOT : COMPANION,'dist')})),";
+        assert.equal(definition.callback.split('distributionFor(').length - 1, 1, 'Exactly one reviewed registry path selector.');
+        assert.equal(definition.callback.split(current).length - 1, 1, 'Exact reviewed restart expectation required.');
+        return definition.callback.replace(current, previous);
+    }
+    if (definition.caseIndex === 43) {
+        const line = "        ...(groupingReceiptDiagnostic ? { readDecision: readTodayMoveGroupingReceipt } : {}),\n";
+        // The existing console-only inverse has already removed its exact property.
+        const preceding = "snapshot,bridge,poll,fixture,arcifyId,spotlightId,peerPage:spotlightOptions,groupSync:true,reloadArcify:()=>reloadPairedExtension('arcify'),\n";
+        const following = "        record:async observation => { report.todayOrderSyncOn = observation; await saveReport(); }";
+        assert.equal(definition.callback.split('readDecision:').length - 1, 1, 'Exactly one reviewed failure-only diagnostic callback.');
+        assert.equal(definition.callback.split(preceding + line + following).length - 1, 1, 'Exact reviewed first-creation opt-in, position, group-sync and record sink required.');
+        return definition.callback.replace(preceding + line + following, preceding + following);
+    }
+    if (definition.caseIndex === 41) {
+        const line = "        ...(groupingReceiptDiagnostic ? { readDecision: readTodayMoveGroupingReceipt } : {}),\n";
+        const preceding = "snapshot,poll,fixture,arcifyId,spotlightId,search,groupSync:true,reloadArcify:()=>reloadPairedExtension('arcify'),\n";
+        const following = "        record:async observation => { report.todayMoveSyncOn = observation; await saveReport(); }";
+        assert.equal(definition.callback.split('readDecision:').length - 1, 1, 'Exactly one reviewed failure-only diagnostic callback.');
+        assert.equal(definition.callback.split(preceding + line + following).length - 1, 1, 'Exact reviewed opt-in, position, group-sync and record sink required.');
+        return definition.callback.replace(preceding + line + following, preceding + following);
+    }
+    return definition.callback;
+}
+
 const freshHelperSetup = "        if (report.runMode === 'full') spotlightOptions = await recreateFixtureHelpers({browser,apiPage:arcifyOptions,spotlightId,oldOptions:spotlightOptions,pageForUrl,observePage,poll,\n            record:async evidence=>{report.helperIsolation=structuredClone(evidence);await saveReport();}});\n";
 function originalCallbackBytes(item) {
     if(item.caseIndex===36){
@@ -415,6 +462,7 @@ function originalCallbackBytes(item) {
     // Exact inverse of the two reviewed passive diagnostic properties only.
     // Every original callback byte and all existing digest literals stay guarded.
     item = { ...item, callback: originalTodayOrderDiagnosticCallback(item) };
+    item = { ...item, callback: originalGroupingReceiptCallback(item) };
     return (item.caseIndex === 38 ? originalNativeMenuCallback(item).replace(/^async \(\) => \{\n        await (exerciseTabMenuActions\([\s\S]*?\}\));\n        return exerciseMoveToNewWindow\([\s\S]*?\);\n    \}$/, (_, original) => '() => ' + original.replaceAll('\n            ', '\n        ')) : originalFavoriteLookupBytes(item)).replace('            if (serveSpotlightNavigationFixture(request, response)) return;\n', '')
             .replace('            if (serveSpotlightTabFixture(request, response)) return;\n', '')
             .replace('            if (serveSpotlightSplitFixture(request, response)) return;\n', '')
@@ -447,13 +495,60 @@ for (const caseIndex of [42, 43]) test(`case ${caseIndex} diagnostic inverse doe
         text => text.replace('record:async', 'extraBehavior:()=>chrome.tabs.create({}),record:async'),
         text => text.replace('exerciseTodayCreationOrder', 'skipTodayCreationOrder'),
         text => text.replace(caseIndex === 43 ? 'report.todayOrderSyncOn' : 'report.todayOrderSyncOff', 'report.ignored')
-    ]) assert.notEqual(receipt({ ...original, callback: mutate(original.callback) }), expected);
+    ]) {
+        const changed = { ...original, callback: mutate(original.callback) };
+        if (caseIndex === 43 && (!changed.callback.includes('report.todayOrderSyncOn') || changed.callback.includes('extraBehavior:'))) assert.throws(() => receipt(changed));
+        else assert.notEqual(receipt(changed), expected);
+    }
     const foreign = { ...original, caseIndex: 41 };
-    assert(originalCallbackBytes(foreign).includes('observeGroupConsole:observeTodayOrderConsole,'));
+    assert.throws(() => originalCallbackBytes(foreign), /Exactly one reviewed failure-only diagnostic callback|Exact reviewed opt-in, position, group-sync and record sink required/, 'Foreign case41 cannot hide a creation observer.');
     const baseline = definitions.find(item => item.callback.includes('assert.'));
     assert(baseline); assert.notEqual(receipt({ ...baseline, callback: baseline.callback.replace('assert.', 'ignoredAssertion.') }), receipt(baseline));
 });
 
+test('exact grouping receipt inverse rejects unexpected registry path and case41 diagnostic wiring changes', async () => {
+    const definitions = []; await runOrchestration('full', null, definitions);
+    const install = definitions.find(item => item.caseIndex === 0), restart = definitions.find(item => item.caseIndex === 32), move = definitions.find(item => item.caseIndex === 41);
+    const path = 'path:distributionFor(name)';
+    const line = '        ...(groupingReceiptDiagnostic ? { readDecision: readTodayMoveGroupingReceipt } : {}),\n';
+    for (const callback of [
+        install.callback.replace("browser.installExtension(distributionFor('arcify'))", "browser.installExtension(distributionFor('spotlight'))"),
+        install.callback.replace('assert.deepEqual(actualDiagnosticBuild', 'ignoredAssertion(actualDiagnosticBuild'),
+        install.callback.replace('path: distributionFor(name)', 'path: ordinaryPath'),
+        install.callback.replace('if (groupingReceiptDiagnostic)', 'if (true)')
+    ]) assert.throws(() => originalCallbackBytes({ ...install, callback }));
+    for (const callback of [
+        restart.callback.replace(path, 'path:ordinaryDist'),
+        restart.callback.replace(path, path + ',extra:distributionFor(name)'),
+        restart.callback.replace(path, "path:distributionFor('spotlight')")
+    ]) assert.throws(() => originalCallbackBytes({ ...restart, callback }));
+    for (const callback of [
+        move.callback.replace(line, ''), move.callback.replace(line, line + line),
+        move.callback.replace('readTodayMoveGroupingReceipt', 'unreviewedProbe'),
+        move.callback.replace('groupingReceiptDiagnostic ?', 'true ?'),
+        move.callback.replace('groupSync:true', 'groupSync:false'),
+        move.callback.replace(line, '').replace("        record:async", line + line + "        record:async"),
+        move.callback.replace('report.todayMoveSyncOn', 'report.ignored')
+    ]) assert.throws(() => originalCallbackBytes({ ...move, callback }));
+    const receipt = item => digest({ ...item, callback: originalCallbackBytes(item) });
+    assert.notEqual(receipt({ ...move, callback: move.callback.replace('exerciseTodayMove', 'skipTodayMove') }), receipt(move));
+    assert(originalCallbackBytes({ ...move, caseIndex: 40 }).includes('readDecision: readTodayMoveGroupingReceipt'));
+});
+
+test('exact case43 additive failure-only inverse rejects missing, duplicate, moved or foreign-scoped input', async () => {
+    const definitions = []; await runOrchestration('full', null, definitions);
+    const creation = definitions.find(item => item.caseIndex === 43), off = definitions.find(item => item.caseIndex === 42);
+    const line = '        ...(groupingReceiptDiagnostic ? { readDecision: readTodayMoveGroupingReceipt } : {}),\n';
+    for (const callback of [creation.callback.replace(line, ''), creation.callback.replace(line, line + line),
+        creation.callback.replace('readTodayMoveGroupingReceipt', 'unreviewedProbe'),
+        creation.callback.replace('groupingReceiptDiagnostic ?', 'true ?'),
+        creation.callback.replace(line, '').replace('        record:async', '        record:async' + line),
+        creation.callback.replace('report.todayOrderSyncOn', 'report.ignored')]) {
+        assert.throws(() => originalCallbackBytes({ ...creation, callback }));
+    }
+    const foreign = { ...off, callback: off.callback.replace('        record:async', line + '        record:async') };
+    assert.notEqual(digest(originalCallbackBytes(foreign)), digest(originalCallbackBytes(off)));
+});
 test('existing callbacks retain their reviewed bytes except exact additive routes and peer helper compatibility', async () => {
     const definitions = new Map();
     for (const [mode] of allPlans) {

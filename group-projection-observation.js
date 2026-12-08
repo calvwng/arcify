@@ -15,7 +15,34 @@ export function beginGroupObservation(store) {
     };
 }
 
+// Only in the explicitly opted-in diagnostic package. This does not add a
+// runtime message, read native state, or change what any grouping pass records.
+// It describes the latest retained membership-filter decision, not the current
+// setting, action-level history, or whether Chrome actually made a group.
+export const GROUP_OBSERVATION_FAILURE_READER = '__arcifyGroupingDecisionReceiptV1';
+
+function readGroupObservationForFailure(store, windowId) {
+    const pass = passes.get(store);
+    if (!normalId(windowId) || store.initialized !== true || store.privateWindowIds?.has(windowId)
+        || store.isTransientWindow?.(windowId) || !pass?.windows?.has(windowId)) return 'unknown';
+    return pass.windows.get(windowId) ? 'deferred' : 'not-layout-deferred';
+}
+
+export function installGroupObservationFailureReader(store, target = globalThis) {
+    // No replacement if a diagnostic worker already owns this name. This is
+    // one startup-only registration; the existing Map needs no new writes.
+    if (Object.hasOwn(target, GROUP_OBSERVATION_FAILURE_READER)) return false;
+    try {
+        Object.defineProperty(target, GROUP_OBSERVATION_FAILURE_READER, {
+            value: windowId => readGroupObservationForFailure(store, windowId),
+            configurable: false, enumerable: false, writable: false
+        });
+        return true;
+    } catch { return false; }
+}
+
 export function registerGroupObservation(store, api = chrome) {
+    if (typeof __ARCIFY_GROUPING_RECEIPT_DIAGNOSTIC__ !== 'undefined' && __ARCIFY_GROUPING_RECEIPT_DIAGNOSTIC__ === true) installGroupObservationFailureReader(store);
     const url = api.runtime.getURL('options.html');
     const senderAllowed = s => s?.id === api.runtime.id && s.url === url
         && (s.origin === undefined || s.origin === api.runtime.getURL('').slice(0,-1))

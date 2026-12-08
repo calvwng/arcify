@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readDurableLayout } from '../durable-today-layout.js';
+import { sanitizeGroupingReceipt } from './paired-chrome-grouping-receipt.mjs';
 import { clickBookmarkFixtureRow, finishBookmarkFixture } from './paired-chrome-bookmark-selection.mjs';
 import { readTodaySelection, assertTodaySelection, watchTodayInvalidation } from './paired-chrome-today-selection.mjs';
 import { assertReloadWindowSelection } from './paired-chrome-ordinary-favorites.mjs';
@@ -132,7 +133,7 @@ async function summarizeStoredMoveLayout(input, state, { tabIds, windowId, sourc
     return { status: 'validated', version: layout.version, targetHistory, edgesFromTarget, matchedSlots };
 }
 
-export async function waitForConfirmedTodayMove({ read, poll, before, request, base, readInputs, retain, deadlineMs = 1500 }) {
+export async function waitForConfirmedTodayMove({ read, poll, before, request, base, readInputs, readDecision, retain, deadlineMs = 1500 }) {
     let last;
     try {
         return await poll(read, state => { last = state; try { assertTodayMoved(before, state, request); return true; } catch { return false; } }, projectionLabel);
@@ -152,10 +153,21 @@ export async function waitForConfirmedTodayMove({ read, poll, before, request, b
                 const actual = mapped ? last.tabs.filter(t => t.groupId === groupId).sort((a, b) => a.index - b.index).map(t => t.id) : [];
                 const active = last.tabs.find(t => t.active && t.windowId === windowId);
                 const group = mapped && last.groups.find(g => g.id === groupId && g.windowId === windowId);
+                // Optional diagnostic-only worker read, launched once after
+                // the unchanged failure/identity fence. Its fixed bounded
+                // probe is independent of the existing non-atomic ledger read.
+                let decisionTimer;
+                const decision = typeof readDecision === 'function'
+                    ? Promise.race([
+                        Promise.resolve().then(() => readDecision(windowId)).then(sanitizeGroupingReceipt).catch(() => sanitizeGroupingReceipt(null)),
+                        new Promise(resolve => { decisionTimer = setTimeout(() => resolve(sanitizeGroupingReceipt(null)), 500); })
+                    ]).finally(() => clearTimeout(decisionTimer))
+                    : null;
                 const storedLayout = await Promise.race([
                     Promise.resolve().then(readInputs).then(inputs => summarizeStoredMoveLayout(inputs, last, request)).catch(() => ({ status: 'read-failed' })),
                     new Promise(resolve => { timer = setTimeout(() => resolve({ status: 'read-timeout' }), deadlineMs); })
                 ]);
+                const latestRetainedGroupingDecision = decision ? await decision : null;
                 // Synchronous, in-memory only. The existing failure checkpoint
                 // writes the report, even when the passive read is unavailable.
                 retain({ schemaVersion: 1, scope: 'confirmed-move-projection-timeout', atomic: false,
@@ -163,7 +175,8 @@ export async function waitForConfirmedTodayMove({ read, poll, before, request, b
                     requested: moved.length, requestedGrouped: moved.filter(t => Number.isInteger(t.groupId) && t.groupId >= 0).length,
                     mappedDestination: mapped, requestedInMappedDestination: moved.filter(t => mapped && t.groupId === groupId).length,
                     mappedOrderMatched: mapped ? actual.length === expected.length && expected.every((id, i) => actual[i] === id) : null,
-                    activeDestinationCollapsed: mapped && active?.groupId === groupId && typeof group?.collapsed === 'boolean' ? group.collapsed : null, storedLayout });
+                    activeDestinationCollapsed: mapped && active?.groupId === groupId && typeof group?.collapsed === 'boolean' ? group.collapsed : null, storedLayout,
+                    ...(latestRetainedGroupingDecision ? { latestRetainedGroupingDecision } : {}) });
             }
         } catch { /* Diagnostic failure must not mask the original gate. */ }
         finally { clearTimeout(timer); }
@@ -430,7 +443,7 @@ export function assertTodayMoveReload(before, after, ids) {
 
 /** Native input never foregrounds a sidebar tab or fabricates a user gesture. */
 export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pageForUrl, ui, screenshot, snapshot, poll, fixture,
-    arcifyId, spotlightId, search, reloadArcify, groupSync, record = async () => {} }) {
+    arcifyId, spotlightId, search, reloadArcify, groupSync, readDecision, record = async () => {} }) {
     assert.equal(process.env.GITHUB_ACTIONS, 'true'); assert.equal(process.env.CI, 'true'); assert.notEqual(process.getuid?.(), 0);
     const nonce = randomBytes(16).toString('hex'), windowId = fixture.windowA;
     const representation = await apiPage.evaluate(async () => (await chrome.storage.local.get('todayOrderRepresentation')).todayOrderRepresentation);
@@ -501,7 +514,7 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
                 // Imported lazily: Today Order itself uses the Move cleanup helper.
                 const { readTodayOrderProjectionInputs } = await import('./paired-chrome-today-order.mjs');
                 return apiPage.evaluate(readTodayOrderProjectionInputs, 'sealed-layout-only');
-            }, retain: summary => { evidence.moveProjectionTimeout = summary; } });
+            }, readDecision, retain: summary => { evidence.moveProjectionTimeout = summary; } });
         const proof = assertTodayMoved(before, after, request), trace = await native.page.evaluate(start => globalThis.__todayMoveTrace.slice(start), traceStart);
         assertTodayMoveTrace(trace, { tabIds: ids, contextTabId: ids[0], destinationId: destination.id, multi });
         const nativeEvents = await apiPage.evaluate(() => globalThis.__todayMoveNativeTrace.events); assertTodayMoveNativeQuiet(nativeEvents);

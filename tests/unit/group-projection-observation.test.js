@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture } from './today-recovery-fixture.js';
 import { syncSpaceGroups } from '../../tab-group-sync.js';
-import { beginGroupObservation, registerGroupObservation } from '../../group-projection-observation.js';
+import { beginGroupObservation, registerGroupObservation, installGroupObservationFailureReader, GROUP_OBSERVATION_FAILURE_READER } from '../../group-projection-observation.js';
 
 const event = () => { const callbacks = new Set(); return {addListener:f=>callbacks.add(f),removeListener:f=>callbacks.delete(f),emit:(...args)=>{for(const f of callbacks) f(...args);}}; };
 const url = 'chrome-extension://test/options.html';
@@ -85,4 +85,57 @@ test('reader accepts exact own normal Options tab only and never accepts a calle
     f.hooks.windowAttrs={};f.store.isTransientWindow=id=>id===10;assert.deepEqual(await f.read(),{status:'unavailable'});
     f.store.isTransientWindow=()=>false;f.sources.set(10,{...nativeSource(),windowId:20});assert.deepEqual(await f.read(),{status:'unavailable'});
     f.sources.set(10,{...nativeSource(),pendingUrl:'https://elsewhere.test/'});assert.deepEqual(await f.read(),{status:'unavailable'});
+});
+
+test('opt-in failure reader describes only the existing completed pass without native or store effects',async()=>{
+    const f=setup(), target={};
+    assert.equal(Object.hasOwn(globalThis,GROUP_OBSERVATION_FAILURE_READER),false,'Normal build/registration has no diagnostic reader');
+    assert.equal(installGroupObservationFailureReader(f.store,target),true);
+    const read=target[GROUP_OBSERVATION_FAILURE_READER];
+    assert.deepEqual(Object.getOwnPropertyDescriptor(target,GROUP_OBSERVATION_FAILURE_READER),
+        {value:read,writable:false,enumerable:false,configurable:false});
+    assert.equal(installGroupObservationFailureReader({initialized:true},target),false);
+    assert.equal(read(10),'unknown');
+    await f.project([10]);
+    const before=structuredClone([f.local,f.session,f.sync,f.tabs,f.groups,f.effects]);
+    const oldChrome=globalThis.chrome;
+    // Refuse any native access, and the Store queue may not be invoked.
+    globalThis.chrome=new Proxy({}, {get(){assert.fail('diagnostic reader must not use Chrome APIs');}});
+    f.store.run=()=>assert.fail('diagnostic must not run store');
+    f.store.persist=()=>assert.fail('diagnostic must not persist');
+    f.store.initialize=()=>assert.fail('diagnostic must not initialize');
+    try{
+        assert.equal(read(10),'deferred');
+        assert.equal(read(20),'not-layout-deferred');
+        assert.equal(read(30),'unknown');
+        for(const invalid of [undefined,null,-1,0,NaN,Infinity,'10',10.5,{},[]])assert.equal(read(invalid),'unknown');
+        assert.deepEqual([f.local,f.session,f.sync,f.tabs,f.groups,f.effects],before);
+        assert.equal(read(10),'deferred','Reads never consume or alter the retained pass');
+        f.store.privateWindowIds=new Set([10]);assert.equal(read(10),'unknown');
+        f.store.privateWindowIds.clear();
+        f.store.isTransientWindow=id=>id===10;assert.equal(read(10),'unknown');
+        f.store.isTransientWindow=()=>false;
+        f.store.initialized=false;assert.equal(read(10),'unknown');
+    }finally{globalThis.chrome=oldChrome;}
+});
+
+test('failure reader remains unknown on new incomplete, superseded, observed-setting, and removed-window passes',async()=>{
+    const f=setup(),target={};
+    assert.equal(installGroupObservationFailureReader(f.store,target),true);
+    const read=target[GROUP_OBSERVATION_FAILURE_READER];
+    await f.project([10]);assert.equal(read(10),'deferred');
+    const first=beginGroupObservation(f.store);assert.equal(read(10),'unknown');
+    const second=beginGroupObservation(f.store);first(new Map([[10,true]]));assert.equal(read(10),'unknown');
+    second(new Map([[10,false],[20,true]]));assert.equal(read(10),'not-layout-deferred');assert.equal(read(20),'deferred');
+    f.api.storage.onChanged.emit({syncTabGroups:{oldValue:true,newValue:false}},'sync');
+    assert.equal(read(10),'unknown');assert.equal(read(20),'unknown');
+    const revoked=beginGroupObservation(f.store);
+    f.api.storage.onChanged.emit({syncTabGroups:{oldValue:false,newValue:true}},'sync');revoked(new Map([[10,true]]));
+    assert.equal(read(10),'unknown');
+    const removed=beginGroupObservation(f.store);f.api.windows.onRemoved.emit(10);removed(new Map([[10,true],[20,false]]));
+    assert.equal(read(10),'unknown');assert.equal(read(20),'not-layout-deferred');
+    f.api.windows.onRemoved.emit(20);assert.equal(read(20),'unknown');
+    await f.project([10]);f.hooks.beforeSet=()=>{throw Error('failed checkpoint');};
+    await assert.rejects(f.project([10]),/failed checkpoint/);assert.equal(read(10),'unknown');
+    f.dispose();assert.equal(read(20),'unknown');
 });
