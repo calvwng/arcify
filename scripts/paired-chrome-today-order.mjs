@@ -8,6 +8,7 @@ import { clickFreshResult, locateFreshDragGeometry } from './paired-chrome-ui.mj
 import { readFixturePageIdentity, assertFixturePageObservation, assertReloadFixtureProvenance } from './paired-chrome-reload-fixtures.mjs';
 import { assertReloadWindowSelection } from './paired-chrome-ordinary-favorites.mjs';
 import { waitForTodayMoveHelperCleanup } from './paired-chrome-today-move.mjs';
+import { sanitizeGroupingReceipt } from './paired-chrome-grouping-receipt.mjs';
 
 export const TODAY_ORDER_CASES = Object.freeze([
     'Today creation has independent prospective top and opener order with group sync off',
@@ -120,16 +121,59 @@ export async function observeTodayOrderGroupConsole(existingSession) {
     return { snapshot: () => structuredClone({ ...evidence, sessionDetached: session.detached === true }), close };
 }
 
+// Diagnostic evidence only, never an alternative passing oracle. Require the
+// unchanged stricter disabled-group invariants in memory: all older native
+// groups/order/projections unchanged while a completed, exact fixture source
+// tab is owned/rendered correctly but has no native group. Other failures
+// must not read the worker at all.
+async function readFailedFirstCreationDecision({ phase, before, last, result, error, request, base, readDecision }) {
+    if (typeof readDecision !== 'function' || phase !== 'browser-api-standalone-top'
+        || request?.groupSync !== true || request?.atTop !== true || request?.afterTabId !== null
+        || request?.requireOpener !== false || request?.activate !== false
+        || typeof base !== 'string' || !/^http:\/\/127\.0\.0\.1:[0-9]+\/today-order\/[a-f0-9]{32}$/.test(base)
+        || request.expectedUrl !== `${base}/source` || last?.passed !== false
+        || !error?.message?.startsWith(`Timed out waiting for ${phase}: one exact created identity at its required visible position; last observation: `)
+        || last.assertion?.name !== 'AssertionError') return;
+    const { spaceId, windowId, inverted } = request, after = last.state;
+    let proof;
+    try {
+        assert(Number.isSafeInteger(windowId) && windowId > 0);
+        assert.equal(before.snapshot.windowId, windowId);
+        assert.equal(before.snapshot.activeSpaceId, spaceId);
+        assert.equal(before.activeSpaces[windowId], spaceId);
+        assert.equal(space(before, spaceId).temporaryTabs.length, 0);
+        assert(!Object.hasOwn(after.projection, `${spaceId}:${windowId}`));
+        proof = assertTodayCreated(before, after, { ...request, groupSync: false });
+        assert(Number.isSafeInteger(result?.id) && result.id > 0);
+        assert.equal(proof.tabId, result.id);
+        assert(!before.tabs.some(tab => tab.url === request.expectedUrl));
+        assert.equal(after.tabs.filter(tab => tab.url === request.expectedUrl).length, 1);
+        const created = after.tabs.find(tab => tab.id === proof.tabId);
+        assert.equal(created.groupId, -1); assert.equal(created.splitViewId, -1);
+        assert.equal(created.openerTabId, null); assert.equal(created.active, false);
+        assertTodayNewTabRow(after.newTabRow, { spaceId, inverted, requiredTabId: proof.expectedVisible[0] });
+    } catch { return; }
+    let timer;
+    try {
+        const latestRetainedGroupingDecision = await Promise.race([
+            Promise.resolve().then(() => readDecision(windowId)).then(sanitizeGroupingReceipt).catch(() => sanitizeGroupingReceipt(null)),
+            new Promise(resolve => { timer = setTimeout(() => resolve(sanitizeGroupingReceipt(null)), 500); })
+        ]);
+        return { schemaVersion: 1, scope: 'first-creation-projection-timeout', atomic: false,
+            runtimeProjectionDecision: 'not-observed', exactCreationAndUnchangedNativeGroups: true, latestRetainedGroupingDecision };
+    } finally { clearTimeout(timer); }
+}
+
 export async function observeTodayOrderCreation({ phase, before, read, action, poll, assertCreated, onResult, onObservation,
-    captureInputs, observeConsole, record }) {
+    captureInputs, observeConsole, record, readDecision, decisionRequest, decisionBase }) {
     const attempt = { phase, before: structuredClone(before), source: 'passive-creation-diagnostic', observations: 0 };
-    let consoleObserver;
+    let consoleObserver, result, originalError;
     const emit = async stage => { try { await record(stage, structuredClone(attempt)); } catch (error) { attempt.recordError = diagnosticError(error); } };
     try {
         try { consoleObserver = await observeConsole(); } catch (error) { attempt.consoleUnavailable = diagnosticError(error); }
         attempt.inputsBefore = await passiveCapture(captureInputs);
         await emit('creation-attempt-started');
-        const result = await action(); onResult(result);
+        result = await action(); onResult(result);
         // Reuse the original poll reads: snapshot() may enter the controller.
         // Diagnostics must not add another command that could drive convergence.
         const after = await poll(async () => {
@@ -150,11 +194,23 @@ export async function observeTodayOrderCreation({ phase, before, read, action, p
             }
         }, `${phase}: one exact created identity at its required visible position`);
         attempt.outcome = 'passed'; return after;
-    } catch (error) { attempt.outcome = 'failed'; attempt.error = diagnosticError(error); throw error; }
+    } catch (error) {
+        attempt.outcome = 'failed'; attempt.error = diagnosticError(error); originalError = error;
+        throw error;
+    }
     finally {
         attempt.inputsAfter = await passiveCapture(captureInputs);
         try { consoleObserver?.close(); attempt.console = consoleObserver?.snapshot(); }
         catch (error) { attempt.consoleUnavailable = diagnosticError(error); }
+        // Keep the original failure artifacts first; this later independent
+        // read is non-atomic and cannot describe the historical action.
+        if (attempt.outcome === 'failed' && typeof readDecision === 'function') {
+            try {
+                const receipt = await readFailedFirstCreationDecision({ phase, before: attempt.before, last: attempt.last,
+                    result, error: originalError, request: decisionRequest, base: decisionBase, readDecision });
+                if (receipt) attempt.firstCreationProjectionTimeout = receipt;
+            } catch { /* Evidence cannot mask the original failure. */ }
+        }
         await emit('creation-attempt-finished');
     }
 }
@@ -297,7 +353,7 @@ export async function appendTodayOrderEvidence(evidence, phase, data, record) {
 
 /** Browser is supplied by the approved sandboxed CI runner, never launched here. */
 export async function exerciseTodayCreationOrder({ apiPage, nativeSidebar, pageForUrl, ui, screenshot, snapshot, bridge, poll,
-    fixture, arcifyId, spotlightId, peerPage, reloadArcify, groupSync, observeGroupConsole = () => observeTodayOrderGroupConsole(null), record = async () => {} }) {
+    fixture, arcifyId, spotlightId, peerPage, reloadArcify, groupSync, observeGroupConsole = () => observeTodayOrderGroupConsole(null), readDecision, record = async () => {} }) {
     assert.equal(process.env.GITHUB_ACTIONS, 'true'); assert.equal(process.env.CI, 'true'); assert.notEqual(process.getuid?.(), 0);
     const nonce = randomBytes(16).toString('hex'), windowId = fixture.windowA, base = `${fixture.base}/today-order/${nonce}`;
     const settings = await apiPage.evaluate(() => chrome.storage.sync.get(['syncTabGroups', 'invertTabOrder', 'todayNewTabsAtTop']));
@@ -359,6 +415,8 @@ export async function exerciseTodayCreationOrder({ apiPage, nativeSidebar, pageF
         const after = await observeTodayOrderCreation({ phase, before, read, action, poll,
             captureInputs: () => apiPage.evaluate(readTodayOrderProjectionInputs),
             observeConsole: groupSync ? observeGroupConsole : () => observeTodayOrderGroupConsole(null), record: checkpoint,
+            ...(typeof readDecision === 'function' && groupSync === true && phase === 'browser-api-standalone-top'
+                ? { readDecision, decisionBase: base, decisionRequest: { ...request(), atTop, afterTabId, requireOpener, activate, expectedUrl } } : {}),
             onResult: result => { if (Number.isInteger(result?.id || result?.tabId)) owned.add(result.id || result.tabId); },
             onObservation: state => { for (const tab of state.tabs.filter(tab => !before.tabs.some(old => old.id === tab.id))) owned.add(tab.id); },
             assertCreated: state => assertTodayCreated(before, state, { ...request(), atTop, afterTabId, requireOpener, activate, expectedUrl }) });

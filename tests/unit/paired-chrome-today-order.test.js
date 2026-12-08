@@ -307,6 +307,98 @@ test('action failure still preserves the pre-action evidence and never issues an
     assert.deepEqual(f.records.at(-1).attempt.before, f.args.before); assert.equal(f.records.at(-1).attempt.afterAction, undefined);
 });
 
+const firstSourceBase = 'http://127.0.0.1:43210/today-order/0123456789abcdef0123456789abcdef';
+const firstSourcePhase = 'browser-api-standalone-top';
+const retainedDecision = { schemaVersion: 1, source: 'existing-worker-latest-retained-pass', atomic: false,
+    actionCorrelated: false, status: 'observed', decision: 'deferred', reason: null };
+
+function firstCreationReceiptFixture({ groupSync = true, success = false, phase = firstSourcePhase } = {}) {
+    const f = creationDiagnosticFixture();
+    const before = f.args.before, state = f.states[0];
+    // Empty selected Space; retain old native tabs under a separate owner.
+    for (const snapshot of [before, state]) {
+        snapshot.spaces[0].temporaryTabs = snapshot === before ? [] : [100];
+        snapshot.spaces[1].temporaryTabs = [90, 11, 12, 13];
+        snapshot.groups = [{ id: 71, windowId: 7 }];
+        snapshot.projection = { 'other:7': 71 };
+        snapshot.tabs.filter(tab => tab.windowId === 7 && tab.id !== 100).forEach((tab, index) => { tab.index = index; tab.groupId = 71; });
+        if (snapshot === state) {
+            const created = snapshot.tabs.find(tab => tab.id === 100);
+            Object.assign(created, { url: firstSourceBase + '/source', groupId: success ? 72 : -1, index: 3 });
+            if (success) { snapshot.groups.push({ id: 72, windowId: 7 }); snapshot.projection['work:7'] = 72; }
+        }
+        project(snapshot);
+    }
+    state.newTabRow = { count: 1, buttons: 1, obsolete: 0, activeSpaceId: 'work', rowSpaceId: 'work', tag: 'BUTTON', text: 'New Tab',
+        visible: true, disabled: false, insideSortable: false, draggable: false, immediatelyAfterHeader: true, immediatelyBeforeList: true,
+        inverted: 'false', footerNotices: true, row: { x: 0, y: 30, width: 150, height: 25, bottom: 55 }, header: { y: 0, bottom: 30 },
+        list: { y: 55 }, viewport: { width: 200, height: 100 }, todayIds: [100], visibleTodayIds: [100] };
+    const request = { spaceId: 'work', windowId: 7, inverted: false, groupSync, atTop: true, afterTabId: null,
+        requireOpener: false, activate: false, expectedUrl: firstSourceBase + '/source' };
+    f.args.phase = phase; f.args.decisionRequest = request; f.args.decisionBase = firstSourceBase;
+    f.argDecisionCalls = [];
+    f.args.readDecision = async id => { assert.equal(f.counts.samples, 3); assert.equal(f.counts.closes, 1); f.argDecisionCalls.push(id); return { ...retainedDecision, unexpected: 'not-retained' }; };
+    f.args.assertCreated = snapshot => { f.counts.assertions++; return assertTodayCreated(before, snapshot, request); };
+    f.original = Object.freeze(new Error(`Timed out waiting for ${phase}: one exact created identity at its required visible position; last observation: fixture`));
+    f.args.poll = async (read, accept, label) => { assert.equal(label, `${phase}: one exact created identity at its required visible position`);
+        const snapshot = await read(); if (accept(snapshot)) return snapshot; throw f.original; };
+    return f;
+}
+test('case43 exact terminal first creation diagnostic reads one retained decision, keeps original red and no native/state reread', async () => {
+    const f = firstCreationReceiptFixture();
+    await assert.rejects(observeTodayOrderCreation(f.args), error => error === f.original);
+    assert.deepEqual(f.argDecisionCalls, [7]);
+    assert.deepEqual(f.counts, { actions: 1, reads: 1, samples: 3, closes: 1, assertions: 1 });
+    const ended = f.records.at(-1).attempt;
+    assert.equal(ended.outcome, 'failed'); assert.equal(ended.last.passed, false);
+    assert.deepEqual(ended.firstCreationProjectionTimeout, { schemaVersion: 1, scope: 'first-creation-projection-timeout', atomic: false,
+        runtimeProjectionDecision: 'not-observed', exactCreationAndUnchangedNativeGroups: true, latestRetainedGroupingDecision: retainedDecision });
+});
+test('case43 successful strict grouping and sync-off creation never probe retained decisions', async () => {
+    for (const options of [{ success: true }, { groupSync: false }]) {
+        const f = firstCreationReceiptFixture(options);
+        assert.deepEqual(await observeTodayOrderCreation(f.args), f.states[0]);
+        assert.deepEqual(f.argDecisionCalls, []); assert.equal(f.records.at(-1).attempt.firstCreationProjectionTimeout, undefined);
+        assert.deepEqual(f.counts, { actions: 1, reads: 1, samples: 3, closes: 1, assertions: 1 });
+    }
+});
+for (const [name, change] of Object.entries({
+    wrongPhase: f => { f.args.phase = 'other'; f.args.poll = async (read, accept) => { accept(await read()); throw f.original; }; },
+    wrongBase: f => f.args.decisionBase = 'https://example.test/today-order/0123456789abcdef0123456789abcdef',
+    wrongExpected: f => f.args.decisionRequest.expectedUrl += '-wrong',
+    wrongResult: f => f.args.action = async () => { f.counts.actions++; return { id: 999 }; },
+    wrongWindow: f => f.args.decisionRequest.windowId = 8,
+    nonemptySelected: f => f.args.before.spaces[0].temporaryTabs = [11],
+    wrongOwner: f => f.states[0].snapshot.tabs.find(t => t.id === 100).spaceId = 'other',
+    wrongURL: f => f.states[0].tabs.find(t => t.id === 100).url += '-wrong',
+    notComplete: f => f.states[0].tabs.find(t => t.id === 100).status = 'loading',
+    wrongNativeGroup: f => f.states[0].tabs.find(t => t.id === 100).groupId = 71,
+    malformedMapEntry: f => { for (const snapshot of [f.args.before, f.states[0]]) snapshot.projection['work:7'] = null; },
+    unexpectedOpener: f => f.states[0].tabs.find(t => t.id === 100).openerTabId = 11,
+    unexpectedSplit: f => f.states[0].tabs.find(t => t.id === 100).splitViewId = 72,
+    unexpectedActivation: f => f.states[0].tabs.find(t => t.id === 100).active = true,
+    newGroup: f => f.states[0].groups.push({ id: 73, windowId: 7 }),
+    otherProjection: f => f.states[0].projection['other:7'] = 73,
+    oldNativeReorder: f => f.states[0].tabs.find(t => t.id === 11).index = 4,
+    missingRow: f => f.states[0].newTabRow = null,
+    otherError: f => f.original = Error('unrelated fixture failure'),
+    actionError: f => f.args.action = async () => { throw f.original; },
+    noOptIn: f => delete f.args.readDecision
+})) test(`case43 no worker read for ${name}`, async () => {
+    const f = firstCreationReceiptFixture(); change(f);
+    await assert.rejects(observeTodayOrderCreation(f.args), error => error === f.original);
+    assert.deepEqual(f.argDecisionCalls, []); assert.equal(f.records.at(-1).attempt.firstCreationProjectionTimeout, undefined);
+});
+for (const mode of ['reject', 'malformed', 'timeout']) test(`case43 ${mode} optional reader cannot change the original red`, async () => {
+    const f = firstCreationReceiptFixture(); let calls = 0;
+    f.args.readDecision = async () => { calls++; if (mode === 'reject') throw Error('diagnostic failure');
+        if (mode === 'timeout') return new Promise(() => {}); return { credentials: 'not-retained' }; };
+    await assert.rejects(observeTodayOrderCreation(f.args), error => error === f.original); assert.equal(calls, 1);
+    const retained = f.records.at(-1).attempt.firstCreationProjectionTimeout.latestRetainedGroupingDecision;
+    assert.equal(retained.decision, 'unknown'); assert.equal(retained.status, 'unavailable');
+    assert.equal(retained.atomic, false); assert.equal(retained.actionCorrelated, false);
+    assert(!JSON.stringify(retained).includes('not-retained'));
+});
 test('worker-console capture accepts only fresh exact group warnings, bounds records, and removes its listener', async () => {
     const session = new EventEmitter(), commands = []; session.send = async command => { commands.push(command); return {}; };
     const observer = await observeTodayOrderGroupConsole(session);

@@ -56,8 +56,7 @@ function getExtensionOutput(isDev = false) {
 /**
  * Get Arcify extension build plugins
  */
-function getExtensionPlugins(isDev = false) {
-  const outDir = isDev ? 'dist-dev' : 'dist';
+function getExtensionPlugins(isDev = false, outDir = isDev ? 'dist-dev' : 'dist') {
 
   return [
     // Main extension build plugin
@@ -93,8 +92,9 @@ function getExtensionPlugins(isDev = false) {
  * Create complete Vite configuration for Arcify Chrome Extension
  */
 export function createArcifyConfig(options = {}) {
-  const { isDev = false } = options;
-  const outDir = isDev ? 'dist-dev' : 'dist';
+  const { isDev = false, groupingReceiptDiagnostic = false } = options;
+  if (isDev && groupingReceiptDiagnostic) throw new Error('Grouping receipt diagnostic requires its separate, non-release build.');
+  const outDir = groupingReceiptDiagnostic ? 'dist-grouping-receipt-diagnostic' : isDev ? 'dist-dev' : 'dist';
 
   const config = {
     build: {
@@ -108,7 +108,7 @@ export function createArcifyConfig(options = {}) {
       minify: !isDev,
       sourcemap: isDev
     },
-    plugins: getExtensionPlugins(isDev),
+    plugins: getExtensionPlugins(isDev, outDir),
     server: {
       port: 3000,
       open: false,

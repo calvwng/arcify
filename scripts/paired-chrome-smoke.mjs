@@ -6,6 +6,7 @@ import { captureNativeSplitWindow } from './paired-chrome-native-split-capture.m
 import { exerciseManagementScroll } from './paired-chrome-management-scroll.mjs';
 import { exerciseTodayCreationOrder, serveTodayOrderFixture, observeTodayOrderGroupConsole } from './paired-chrome-today-order.mjs';
 import { exerciseTodayMove, serveTodayMoveFixture } from './paired-chrome-today-move.mjs';
+import { readExistingGroupingReceipt, groupingDiagnosticBuildReceipt, pairedExtensionDistribution } from './paired-chrome-grouping-receipt.mjs';
 import { exerciseSavedMove, serveSavedMoveFixture } from './paired-chrome-saved-move.mjs';
 import { exerciseNativeNewTabRow, recordNewTabRowEvidence } from './paired-chrome-newtab-row.mjs';
 import { exerciseTodaySelection } from './paired-chrome-today-selection.mjs';
@@ -80,13 +81,24 @@ async function observeTodayOrderConsole() {
 }
 // END passive Today-order console adapter
 
+// Called only from the opt-in, already-failed exact Move or creation diagnostic. Reuse
+// cached target/session bookkeeping; never create a worker or debug session.
+function readTodayMoveGroupingReceipt(windowId) {
+    return readExistingGroupingReceipt({ windowId, workerUrl: `chrome-extension://${arcifyId}/background.js`,
+        listTargets: () => browser.targets(), getExistingSession: target => networkTargets.get(target),
+        listAttachedSessions: () => networkSessions });
+}
+
+
 if (process.env.GITHUB_ACTIONS !== 'true' || process.env.CI !== 'true') {
     throw new Error('This browser fixture is restricted to its dedicated GitHub Actions job. Do not run it locally.');
 }
 if (process.getuid?.() === 0) throw new Error('Run as the ordinary runner user; this fixture will not disable the Chrome sandbox for root.');
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const groupingReceiptDiagnostic = process.env.ARCIFY_GROUPING_RECEIPT_DIAGNOSTIC === 'true';
 const COMPANION = resolve(process.argv[2] || resolve(ROOT, '../arcify-spotlight'));
+const distributionFor = name => pairedExtensionDistribution(name, { root: ROOT, companion: COMPANION, diagnosticOnly: groupingReceiptDiagnostic });
 const PINNED_SPOTLIGHT = 'c3e4e4d374136e608d447716c0321b32b2aa8cfb';
 // Every scope qualifies the same reconciled companion; retain scope-specific provenance checks.
 const PINNED_LITTLE_ARC_SPOTLIGHT = 'c3e4e4d374136e608d447716c0321b32b2aa8cfb';
@@ -184,7 +196,12 @@ const report = {
         "Worker termination uses Chrome's documented Puppeteer WebWorker.close API; real raw target destruction and a distinct restarted worker are required. This is not a full browser restart."
     ]
 };
-const OUTPUT = resolve(ROOT, report.runMode === 'folder-actions' ? 'test-results/paired-chrome-folder-actions' : report.runMode === 'move-drag' ? 'test-results/paired-chrome-move-drag' : report.runMode === 'little-arc' ? 'test-results/paired-chrome-little-arc' : report.runMode === 'archive-reopen' ? 'test-results/paired-chrome-archive-reopen' : report.runMode === 'archive-actions' ? 'test-results/paired-chrome-archive-actions' : report.runMode === 'extended-actions' ? 'test-results/paired-chrome-extended-actions' : report.runMode === 'recovery-actions' ? 'test-results/paired-chrome-recovery-actions' : report.runMode === 'appearance-actions' ? 'test-results/paired-chrome-appearance-actions' : report.runMode === 'native-split' ? 'test-results/paired-chrome-native-split' : report.runMode === 'full' ? 'test-results/paired-chrome' : 'test-results/paired-chrome-favorite-lifecycle');
+if (groupingReceiptDiagnostic) {
+    assert.equal(report.runMode, 'full', 'Opt-in grouping receipt is a distinct full diagnostic, not a standard acceptance lane.');
+    report.verification = 'Real Chrome with a distinct opt-in Arcify grouping receipt diagnostic build; NOT normal product acceptance or release.';
+    report.limits.push('Failure-only read of the latest retained grouping membership decision is not atomic, not correlated to the exact Move or creation, and may affect worker scheduling only after the original failure.');
+}
+const OUTPUT = resolve(ROOT, groupingReceiptDiagnostic ? 'test-results/paired-chrome-grouping-receipt-diagnostic' : report.runMode === 'folder-actions' ? 'test-results/paired-chrome-folder-actions' : report.runMode === 'move-drag' ? 'test-results/paired-chrome-move-drag' : report.runMode === 'little-arc' ? 'test-results/paired-chrome-little-arc' : report.runMode === 'archive-reopen' ? 'test-results/paired-chrome-archive-reopen' : report.runMode === 'archive-actions' ? 'test-results/paired-chrome-archive-actions' : report.runMode === 'extended-actions' ? 'test-results/paired-chrome-extended-actions' : report.runMode === 'recovery-actions' ? 'test-results/paired-chrome-recovery-actions' : report.runMode === 'appearance-actions' ? 'test-results/paired-chrome-appearance-actions' : report.runMode === 'native-split' ? 'test-results/paired-chrome-native-split' : report.runMode === 'full' ? 'test-results/paired-chrome' : 'test-results/paired-chrome-favorite-lifecycle');
 let launchOptions, persistentFixture, ordinaryFixture;
 let browser, server, profile, arcifyId, spotlightId, arcifyOptions, spotlightOptions, fixture, sourcePage, sidebarFixture;
 const observedPages = new Set();
@@ -830,7 +847,7 @@ async function reloadPairedExtension(name, { preserveForeground = false } = {}) 
     report.extensionReloads ||= [];
     const evidence = { name, view, preserveForeground, observations: [], registry: [] };
     let onboardingBefore = null;
-    const expected = { ...report.extensions[name], path: resolve(name === 'arcify' ? ROOT : COMPANION, 'dist') };
+    const expected = { ...report.extensions[name], path: distributionFor(name) };
     const readRegistry = async () => (await targetsCdp.send('Extensions.getExtensions')).extensions;
     const recordRegistry = async (phase, extensions) => { evidence.registry.push({ phase, extensions, observedAt: new Date().toISOString() }); await saveReport(); };
     report.extensionReloads.push(evidence);
@@ -913,6 +930,13 @@ try {
     if (process.env.ARCIFY_TEST_HEAD) assert.equal(report.environment.arcifyHead, process.env.ARCIFY_TEST_HEAD);
     report.environment.puppeteer = JSON.parse(await readFile(resolve(ROOT, 'scripts/paired-chrome-runtime/node_modules/puppeteer-core/package.json'), 'utf8')).version;
     assert.equal(report.environment.puppeteer, '25.12.0', 'Paired CI must use its isolated, reviewed browser driver.');
+    if (groupingReceiptDiagnostic) {
+        assert.match(process.env.ARCIFY_TEST_HEAD || '', /^[a-f0-9]{40}$/, 'Require an exact reviewed diagnostic source SHA.');
+        assert.match(process.env.ARCIFY_GROUPING_RECEIPT_BUILD_SHA256 || '', /^[a-f0-9]{64}$/, 'Require a separately recorded diagnostic build receipt.');
+        report.environment.groupingReceiptDiagnosticBuild = await groupingDiagnosticBuildReceipt(distributionFor('arcify'));
+        assert.equal(report.environment.groupingReceiptDiagnosticBuild.sha256, process.env.ARCIFY_GROUPING_RECEIPT_BUILD_SHA256, 'Diagnostic package must match its separately recorded digest.');
+        await saveReport();
+    }
     await step(stepNames[0], async () => {
         validateNamespaceLaunchEnvironment(process.env, process.getuid?.());
         const chromeExecutable = await puppeteer.executablePath('chrome');
@@ -1000,8 +1024,13 @@ try {
             await screenshot(extensionsPage, 'developer-mode-enabled-unmanaged-disposable-profile');
         });
         await extensionsPage.close();
-        arcifyId = await browser.installExtension(resolve(ROOT, 'dist'));
-        spotlightId = await browser.installExtension(resolve(COMPANION, 'dist'));
+        // Diagnostic-only local file provenance, not a live worker probe.
+        if (groupingReceiptDiagnostic) {
+            const actualDiagnosticBuild = await groupingDiagnosticBuildReceipt(distributionFor('arcify'));
+            assert.deepEqual(actualDiagnosticBuild, report.environment.groupingReceiptDiagnosticBuild, 'Diagnostic distribution changed before installation.');
+        }
+        arcifyId = await browser.installExtension(distributionFor('arcify'));
+        spotlightId = await browser.installExtension(distributionFor('spotlight'));
         assert.match(arcifyId, /^[a-p]{32}$/); assert.match(spotlightId, /^[a-p]{32}$/); assert.notEqual(arcifyId, spotlightId);
         report.extensions = {};
         for (const [name, id] of [['arcify', arcifyId], ['spotlight', spotlightId]]) {
@@ -1038,7 +1067,7 @@ try {
         try {
             report.installedExtensions = (await installedSession.send('Extensions.getExtensions')).extensions;
             for (const name of ['arcify', 'spotlight']) {
-                const expected = { ...report.extensions[name], path: resolve(name === 'arcify' ? ROOT : COMPANION, 'dist') };
+                const expected = { ...report.extensions[name], path: distributionFor(name) };
                 assert.equal(findInstalledExtension(report.installedExtensions, expected).enabled, true);
             }
         } finally { await installedSession.detach(); await saveReport(); }
@@ -2420,12 +2449,14 @@ try {
         record:async observation => { report.todayMoveSyncOff = observation; await saveReport(); } }));
     await step(stepNames[41], () => exerciseTodayMove({ apiPage:arcifyOptions,nativeSidebar:nativeTodayMoveSidebar,newTabPage,pageForUrl,ui,screenshot,
         snapshot,poll,fixture,arcifyId,spotlightId,search,groupSync:true,reloadArcify:()=>reloadPairedExtension('arcify'),
+        ...(groupingReceiptDiagnostic ? { readDecision: readTodayMoveGroupingReceipt } : {}),
         record:async observation => { report.todayMoveSyncOn = observation; await saveReport(); } }));
     await step(stepNames[42], () => exerciseTodayCreationOrder({ apiPage:arcifyOptions,nativeSidebar:nativeTodayMoveSidebar,pageForUrl,ui,screenshot,
         snapshot,bridge,poll,fixture,arcifyId,spotlightId,peerPage:spotlightOptions,groupSync:false,observeGroupConsole:observeTodayOrderConsole,reloadArcify:()=>reloadPairedExtension('arcify'),
         record:async observation => { report.todayOrderSyncOff = observation; await saveReport(); } }));
     await step(stepNames[43], () => exerciseTodayCreationOrder({ apiPage:arcifyOptions,nativeSidebar:nativeTodayMoveSidebar,pageForUrl,ui,screenshot,
         snapshot,bridge,poll,fixture,arcifyId,spotlightId,peerPage:spotlightOptions,groupSync:true,observeGroupConsole:observeTodayOrderConsole,reloadArcify:()=>reloadPairedExtension('arcify'),
+        ...(groupingReceiptDiagnostic ? { readDecision: readTodayMoveGroupingReceipt } : {}),
         record:async observation => { report.todayOrderSyncOn = observation; await saveReport(); } }));
     await step(stepNames[44], () => exerciseSavedMove({ apiPage:arcifyOptions,nativeSidebar:nativeTodayMoveSidebar,newTabPage,openSavedPage:openSavedMovePage,pageForUrl,ui,screenshot,
         snapshot,bridge,poll,fixture,arcifyId,spotlightId,search,groupSync:false,reloadArcify:()=>reloadPairedExtension('arcify'),
@@ -2540,7 +2571,7 @@ try {
         const restarted = await exerciseFavoritesBrowserRestart({browser,launchOptions,
             launch:async options => { browser = await puppeteer.launch(structuredClone(options)); return browser; },
             apiPage:arcifyOptions,fixture,arcifyId,spotlightId,
-            expectedExtensions:['arcify','spotlight'].map(name => ({...report.extensions[name],path:resolve(name === 'arcify' ? ROOT : COMPANION,'dist')})),
+            expectedExtensions:['arcify','spotlight'].map(name => ({...report.extensions[name],path:distributionFor(name)})),
             snapshot,observePage,blockExternalHttps,ui,screenshot,poll,ordinaryFixture:ordinaryFixture.restartFixture,
             record:async evidence => { report.favoritesBrowserRestart = evidence; await saveReport(); },
             recordTarget:event => report.targetLifecycle.push(event),
