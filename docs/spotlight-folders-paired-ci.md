@@ -1,6 +1,6 @@
 # Spotlight folder acceptance
 
-The additive `folder-actions` job uses the existing hosted-only sandboxed Chrome runner, a fresh profile, exact Arcify head and the same pinned Spotlight revision as all other jobs. It executes setup cases 0–2 and case 56. It does not replace the full suite or imply overlay, browser restart, or EVOO acceptance.
+The additive `folder-actions` job uses the existing hosted-only sandboxed Chrome runner, a fresh profile, exact Arcify head and the [standard Spotlight pin for that Arcify commit](bridge-validation.md#reading-a-paired-run). The isolated Little Arc job has a separately checked pin. It executes setup cases 0–2 and case 56. It does not replace the full suite or imply overlay, browser restart, or EVOO acceptance.
 
 Case 56 exercises the real Spotlight new-tab document with trusted input and reads native bookmarks back after each action:
 

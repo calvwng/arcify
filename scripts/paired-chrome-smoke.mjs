@@ -87,9 +87,9 @@ if (process.getuid?.() === 0) throw new Error('Run as the ordinary runner user; 
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const COMPANION = resolve(process.argv[2] || resolve(ROOT, '../arcify-spotlight'));
-const PINNED_SPOTLIGHT = 'c3e4e4d374136e608d447716c0321b32b2aa8cfb';
+const PINNED_SPOTLIGHT = 'c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f';
 // Every scope qualifies the same reconciled companion; retain scope-specific provenance checks.
-const PINNED_LITTLE_ARC_SPOTLIGHT = 'c3e4e4d374136e608d447716c0321b32b2aa8cfb';
+const PINNED_LITTLE_ARC_SPOTLIGHT = 'c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f';
 const stepNames = [
     'Sandboxed Chrome startup and exact extension identities',
     'Unpaired rejection and options-UI pairing',
@@ -756,8 +756,9 @@ async function runHostedOverlayRecovery() {
             reloadSpotlight: async () => (await reloadPairedExtension('spotlight', { preserveForeground: true })).evidence,
             stopSpotlightWorker: async () => {
                 const url = `chrome-extension://${spotlightId}/background.js`;
-                const target = browser.targets().find(target => target.type() === 'service_worker' && target.url() === url); assert(target);
-                const worker = await target.worker(), observations = [];
+                const matching = browser.targets().filter(target => target.type() === 'service_worker' && target.url() === url);
+                assert.equal(matching.length, 1, 'Expected one exact live Spotlight worker handle before stopping');
+                const target = matching[0], worker = await target.worker(), observations = [];
                 await terminateObservedWorker({ worker, url, readTargets,
                     releaseNetwork: async () => {
                         const network = await networkTargets.get(target); assert(network);
@@ -767,7 +768,7 @@ async function runHostedOverlayRecovery() {
                 });
                 // No page/peer/status/worker evaluation after close. The exercise
                 // now performs its final raw absence read and one guarded send.
-                return { observations };
+                return { observations, terminatedTarget: target };
             },
             observeReplacementWorker: target => blockExternalHttps(target),
             verifySidebar: verifyRecoveredOverlaySidebar });

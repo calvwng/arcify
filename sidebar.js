@@ -27,8 +27,10 @@ import { createTodayTabSelection } from './today-tab-selection.js';
 import { createTodayFolderAction } from './today-folder-ui.js';
 import { createTodaySpaceMoveAction } from './today-space-move-ui.js';
 import { createSavedSpaceMoveAction, captureSavedSelectionMove, captureSavedFolderMove, openSavedFolderContextMenu } from './saved-space-move-ui.js';
+import { createSavedFolderCopyAction, observeSavedFolderCopy, isSavedFolderCopyForeground } from './saved-folder-copy.js';
+import { createSavedFolderPreviewAction, observeSavedFolderPreview } from './saved-folder-preview.js';
 import { createTodaySplitUI } from './today-split-ui.js';
-import { assertNotNativeSplit } from './native-split-safety.js';
+import { assertNotNativeSplit, hasNativeSplit } from './native-split-safety.js';
 import { createSavedFavoritesUI } from './saved-favorites-ui.js';
 import { resolveFavoritesDrop } from './favorites-drop-target.js';
 import { createFavoritesDropFeedback } from './favorites-drop-feedback.js';
@@ -109,7 +111,9 @@ const invalidateArchiveDisplay = () => { archiveDisplayRevision++; invalidateAct
 let pendingActiveSpaceId = null;
 let pendingSessionRevealSpaceId = null;
 let previousSpaceId = null;
-let isCreatingSpace = false;
+// Each creation owns one pause. Nested submissions must not resume native tab
+// handlers until the last creator has settled, including validation and errors.
+let pendingSpaceCreations = 0;
 let isOpeningBookmark = false;
 let isDraggingTab = false;
 let isDraggingSpace = false;
@@ -178,6 +182,26 @@ const savedMoveCapture = {
     readTree: id => chrome.bookmarks.getSubTree(id),
     readInverted: () => Utils.getInvertTabOrder()
 };
+const copySavedFolderLinks = createSavedFolderCopyAction({
+    ...savedMoveCapture,
+    readRoots: () => chrome.bookmarks.search({ title: 'Arcify' }),
+    observe: () => observeSavedFolderCopy({ bookmarks: chrome.bookmarks, storage: chrome.storage, document }),
+    foreground: () => isSavedFolderCopyForeground(document),
+    normalContext: () => chrome.extension?.inIncognitoContext === false,
+    showStatus: showFavoritesStatus
+});
+const previewSavedFolder = createSavedFolderPreviewAction({
+    ...savedMoveCapture,
+    readRoots: () => chrome.bookmarks.search({ title: 'Arcify' }),
+    readStoredSpaces: async () => (await chrome.storage.local.get('spaces')).spaces,
+    readActiveSpaces: async () => (await chrome.storage.session.get('activeSpaces')).activeSpaces,
+    observe: () => observeSavedFolderPreview({ bookmarks: chrome.bookmarks, storage: chrome.storage, document }),
+    foreground: () => isSavedFolderCopyForeground(document),
+    normalContext: () => chrome.extension?.inIncognitoContext === false,
+    ready: () => sidebarReady && !pendingMutationCount && !pendingSaveCount && !pendingActiveSpaceId
+        && !isDraggingSpace && !isDraggingTab && !isOpeningBookmark,
+    openFolder, showStatus: showFavoritesStatus
+});
 const moveSavedSelection = createSavedSpaceMoveAction({ selection: bookmarkSelection, getContext: favoritesContext,
     readInverted: () => Utils.getInvertTabOrder(),
     sendRequest: message => chrome.runtime.sendMessage(message), showStatus: showFavoritesStatus,
@@ -253,14 +277,14 @@ function scheduleBookmarkRefresh() {
 }
 
 const tabMenuActions = createTabMenuActions({ document,
-    getContext: () => ({ windowId: currentWindow?.id, spaceId: activeSpaceId }),
+    getContext: () => ({ windowId: currentWindow?.id, spaceId: activeSpaceId, pendingActiveSpaceId }),
     sendRequest: message => chrome.runtime.sendMessage(message), showStatus: showFavoritesStatus,
     begin: () => { pendingMutationCount++; },
     end: () => { pendingMutationCount--; refreshCoordinator.schedule(); },
     refresh: async () => { await pendingSpaceSaves; await adoptStoredSpaces(await spaceRequest('get')); await refreshActiveSpaceUI(); }
 });
 
-function actionsForTabRow(tabElement, { selectionCount = 1, muted = false, validate = () => true } = {}) {
+function actionsForTabRow(tabElement, { selectionCount = 1, muted = false, validate = () => true, copySavedUrlExpected = null } = {}) {
     const space = spaces.find(item => item.id === tabElement.closest('.space')?.dataset.spaceId);
     if (!space || !tabElement.isConnected) throw new Error('This row changed. Reopen its menu.');
     const target = { windowId: currentWindow.id, spaceId: space.id, bookmarkFolderId: space.bookmarkFolderId };
@@ -269,11 +293,11 @@ function actionsForTabRow(tabElement, { selectionCount = 1, muted = false, valid
         target.bookmarkId = tabElement.dataset.bookmarkId;
         target.parentId = tabElement.parentElement?.closest('.folder')?.dataset.bookmarkId || space.bookmarkFolderId;
     }
-    const actions = tabMenuActions(target, { selectionCount, muted, validate: () => tabElement.isConnected
+    const actions = tabMenuActions(target, { selectionCount, muted, copySavedUrlExpected, validate: () => tabElement.isConnected
         && (tabElement.dataset.tabId ? Number(tabElement.dataset.tabId) : undefined) === target.tabId
         && tabElement.closest('.space')?.dataset.spaceId === target.spaceId
         && (tabElement.dataset.bookmarkId || undefined) === target.bookmarkId && validate() });
-    if (isSplitPinUrl(tabElement.dataset.url)) { delete actions.editUrl; delete actions.copyLink; delete actions.useCurrentUrl; }
+    if (isSplitPinUrl(tabElement.dataset.url)) { delete actions.editUrl; delete actions.copyLink; delete actions.copySavedUrl; delete actions.useCurrentUrl; }
     return actions;
 }
 
@@ -542,7 +566,7 @@ async function initializeNormalSidebar() {
     await initSidebar();
     archiveIntentConsumer = createArchiveIntentConsumer({ document, getState: () => ({ ready: sidebarReady && !pendingActiveSpaceId,
         revision: archiveDisplayRevision, windowId: currentWindow?.id, spaceId: activeSpaceId, bookmarkFolderId: spaces.find(space => space.id === activeSpaceId)?.bookmarkFolderId }),
-        showPopup: showArchivedTabsPopup, onError: showFavoritesStatus });
+        showPopup: spaceId => showArchivedTabsPopup(spaceId, () => spaces), onError: showFavoritesStatus });
     archiveIntentConsumer.start();
     await updatePinnedFavicons(); // Initial load before taking the tour baseline
     initSidebarTour().catch(error => Logger.error("Tour initialization failed:", error));
@@ -1132,7 +1156,7 @@ function createSpaceElement(space) {
     archiveButton.addEventListener('click', (e) => {
         e.stopPropagation(); // Prevent closing immediately if clicking outside logic exists
         const opening = !popup.classList.contains('visible');
-        if (opening) showArchivedTabsPopup(space.id);
+        if (opening) showArchivedTabsPopup(space.id, () => spaces);
         setArchivePopupOpen(spaceContainer, opening);
     });
 
@@ -1435,7 +1459,7 @@ async function setActiveSpace(spaceId, updateTab = true) {
 async function createSpaceFromInactive(spaceName, tabToMove) {
     if (tabToMove?.id) assertNotNativeSplit(await chrome.tabs.get(tabToMove.id));
     Logger.log(`Creating inactive space "${spaceName}" with tab:`, tabToMove);
-    isCreatingSpace = true;
+    pendingSpaceCreations++;
     try {
         const arcifyFolder = await LocalStorage.getOrCreateArcifyFolder();
         const spaceFolders = await chrome.bookmarks.getChildren(arcifyFolder.id);
@@ -1491,7 +1515,7 @@ async function createSpaceFromInactive(spaceName, tabToMove) {
     } catch (error) {
         Logger.error(`Error creating space from inactive bookmark:`, error);
     } finally {
-        isCreatingSpace = false;
+        pendingSpaceCreations--;
     }
 }
 
@@ -3290,10 +3314,10 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, d
             }
             if (todaySnapshot?.error) { showFavoritesStatus(todaySnapshot.error); return; }
             if (todaySnapshot && !todaySelection.validate(todaySnapshot)) return;
-            let savedMove = null;
+            let savedMove = null, savedSnapshot = null;
             if (pinSnapshot) {
                 try {
-                    const savedSnapshot = await captureSavedSelectionMove(pinSnapshot, { ...savedMoveCapture,
+                    savedSnapshot = await captureSavedSelectionMove(pinSnapshot, { ...savedMoveCapture,
                         active: () => menuSession.active && menuRequest === tabContextMenuRequest && !pendingActiveSpaceId });
                     if (!savedSnapshot) return;
                     savedMove = moveSavedSelection(savedSnapshot);
@@ -3301,9 +3325,21 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, d
             }
             let actions;
             try {
-                let muted = false;
-                if (!isBookmarkOnly) muted = Boolean((await chrome.tabs.get(tab.id)).mutedInfo?.muted);
-                actions = actionsForTabRow(tabElement, { selectionCount: pinSnapshot?.entries.length || todaySnapshot?.entries.length || 1, muted, validate: () => (!todaySnapshot || todaySelection.validate(todaySnapshot)) && (!pinSnapshot || bookmarkSelection.validate(pinSnapshot)) });
+                const live = !isBookmarkOnly ? await chrome.tabs.get(tab.id) : null;
+                if (!isBookmarkOnly && !live) throw new Error('This row changed. Reopen its menu.');
+                const muted = Boolean(live?.mutedInfo?.muted);
+                const saved = savedSnapshot?.entries.length === 1 ? savedSnapshot.entries[0] : null;
+                // Reuse the exact saved bookmark read and native tab already
+                // fetched to prepare the menu, rather than inferring either URL
+                // from a cached binding, active tab, or rendered label.
+                const copySavedUrlExpected = isPinned && !isBookmarkOnly && live && saved &&
+                    saved.bookmarkId === tabElement.dataset.bookmarkId && saved.tabId === live.id &&
+                    live.id === Number(tabElement.dataset.tabId) && live.windowId === currentWindow.id &&
+                    !live.pinned && live.incognito === false && live.status === 'complete' && live.pendingUrl === undefined && !live.discarded &&
+                    !hasNativeSplit(live) && !isStartupLauncherTab(live) &&
+                    !savedFavoritesUI.getSnapshot().favorites.some(favorite => favorite.tabId === live.id)
+                    ? { currentUrl: live.url, savedUrl: saved.url } : null;
+                actions = actionsForTabRow(tabElement, { selectionCount: pinSnapshot?.entries.length || todaySnapshot?.entries.length || 1, muted, copySavedUrlExpected, validate: () => (!todaySnapshot || todaySelection.validate(todaySnapshot)) && (!pinSnapshot || bookmarkSelection.validate(pinSnapshot)) });
             } catch (error) { if (menuSession.active) showFavoritesStatus(error.message); return; }
             if (!menuSession.active || menuRequest !== tabContextMenuRequest || pendingActiveSpaceId) return;
             if (todaySnapshot && !todaySelection.validate(todaySnapshot)) {
@@ -3377,7 +3413,7 @@ async function createNewTab(callback = () => {}) {
 
 async function createNewSpace() {
     Logger.log('Creating new space... Button clicked');
-    isCreatingSpace = true;
+    pendingSpaceCreations++;
     try {
         const spaceNameInput = document.getElementById('newSpaceName');
         const spaceColorSelect = document.getElementById('spaceColor');
@@ -3427,7 +3463,6 @@ async function createNewSpace() {
         await saveSpaces();
         await setActiveSpace(space.id);
 
-        isCreatingSpace = false;
         // Reset the space creation UI and show space switcher
         const addSpaceBtn = document.getElementById('addSpaceBtn');
         const inputContainer = document.getElementById('addSpaceInputContainer');
@@ -3439,6 +3474,8 @@ async function createNewSpace() {
         spaceSwitcher.style.visibility = 'visible';
     } catch (error) {
         Logger.error('Error creating new space:', error);
+    } finally {
+        pendingSpaceCreations--;
     }
 }
 
@@ -3471,7 +3508,7 @@ async function cleanTemporaryTabs(spaceId) {
 }
 
 async function handleTabCreated(tab) {
-    if (!sidebarReady || isCreatingSpace || isOpeningBookmark || tab.pinned || tab.windowId !== currentWindow?.id) return;
+    if (!sidebarReady || pendingSpaceCreations > 0 || isOpeningBookmark || tab.pinned || tab.windowId !== currentWindow?.id) return;
     await pendingSpaceSaves;
     const next = await spaceRequest('get');
     await adoptStoredSpaces(next);
@@ -3694,7 +3731,7 @@ function handleTabActivated(activeInfo) {
     activationSequenceByWindow.set(activeInfo.windowId, activationSequence);
     const previousObservedTabId = observedActivationTabByWindow.get(activeInfo.windowId);
     observedActivationTabByWindow.set(activeInfo.windowId, activeInfo.tabId);
-    if (isCreatingSpace) {
+    if (pendingSpaceCreations > 0) {
         Logger.log('Skipping tab creation handler - space is being created');
         return;
     }
@@ -3928,7 +3965,7 @@ function setupFolderContextMenu(folderElement, space, item = null) {
         await openSavedFolderContextMenu({ document, element: folderElement, event, keyboard,
             prepareMove: active => captureSavedFolderMove(folderElement, { ...savedMoveCapture,
                 active: () => active() && !pendingActiveSpaceId }),
-            createMoveAction: moveSavedSelection,
+            createMoveAction: moveSavedSelection, createCopyAction: copySavedFolderLinks, createPreviewAction: previewSavedFolder,
             canCreate: async () => {
                 const spaceFolder = await getSpaceBookmarkFolder(space);
                 return folderId && await canCreateFolder(spaceFolder.id, folderId);

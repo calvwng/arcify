@@ -3,6 +3,7 @@ import { registerGeneralUndoMessages } from './general-undo.js';
 import { registerSavedSplitMessages } from './saved-splits.js';
 import { registerSelectedTabClose } from './selected-tab-close.js';
 import { registerPeek } from './peek.js';
+import { registerGroupObservation } from './group-projection-observation.js';
 import { registerRecoveryObservation } from './recovery-observation.js';
 import { registerSelectedRecoveryDiagnostics } from './selected-recovery-diagnostics.js';
 import { selectedRecoveryDiagnosticsEnabled } from './recovery-diagnostics-config.js';
@@ -89,6 +90,7 @@ registerFavoriteMessages(favoriteStore);
 registerMoveTabWindowMessages(spaceStore, favoriteStore);
 const spotlightInvalidation = registerSpotlightBridge(spaceStore);
 registerRecoveryObservation(spaceStore, chrome, summarizeRecoveryObservation);
+registerGroupObservation(spaceStore, chrome);
 if (selectedRecoveryDiagnosticsEnabled) registerSelectedRecoveryDiagnostics(spaceStore, chrome);
 registerBookmarkListeners(() => spotlightInvalidation.invalidateAll());
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -267,24 +269,33 @@ function seedUnseenActivity(ids) {
 }
 
 // --- Alarm Creation ---
-async function setupAutoArchiveAlarm() {
-    try {
-        const settings = await Utils.getSettings();
-        if (settings.autoArchiveEnabled && settings.autoArchiveIdleMinutes > 0) {
-            // Create the alarm to fire periodically
-            // Note: Chrome alarms are not exact, they fire *at least* this often.
-            // Minimum period is 1 minute.
-            const period = Math.max(1, settings.autoArchiveIdleMinutes / 2); // Check more frequently than the idle time
-            await chrome.alarms.create(AUTO_ARCHIVE_ALARM_NAME, {
-                periodInMinutes: period
-            });
-        } else {
-            // If disabled, clear any existing alarm
-            await chrome.alarms.clear(AUTO_ARCHIVE_ALARM_NAME);
+// Reconcile only the single named scheduler. A settings event arriving while a
+// prior read or native alarm operation is pending must leave the newest observed
+// configuration in effect, not race a captured older create/clear.
+let alarmRequestRevision = 0;
+let alarmReconcileTail = Promise.resolve();
+function setupAutoArchiveAlarm() {
+    const revision = ++alarmRequestRevision;
+    const reconcile = async () => {
+        try {
+            if (revision !== alarmRequestRevision) return;
+            const settings = await Utils.getSettings();
+            if (revision !== alarmRequestRevision) return;
+            if (settings.autoArchiveEnabled && settings.autoArchiveIdleMinutes > 0) {
+                const period = Math.max(1, settings.autoArchiveIdleMinutes / 2);
+                await chrome.alarms.create(AUTO_ARCHIVE_ALARM_NAME, { periodInMinutes: period });
+            } else {
+                await chrome.alarms.clear(AUTO_ARCHIVE_ALARM_NAME);
+            }
+        } catch (error) {
+            Logger.error("Error setting up auto-archive alarm:", error);
         }
-    } catch (error) {
-        Logger.error("Error setting up auto-archive alarm:", error);
-    }
+    };
+    // Do not delay or replay editor writes, or change the archive-close fence.
+    // Only the worker's own create/clear operations serialize; a later request
+    // rereads current settings after the earlier native operation settles.
+    alarmReconcileTail = alarmReconcileTail.then(reconcile, reconcile);
+    return alarmReconcileTail;
 }
 
 // --- Alarm Listener ---

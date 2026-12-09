@@ -9,10 +9,10 @@ function fixture() {
     window.HTMLElement.prototype.focus = function () { focused = this; };
     const event = (node, type, properties = {}) => { const e = new window.Event(type, { bubbles: true, cancelable: true }); Object.assign(e, properties); node.dispatchEvent(e); return e; };
     const calls = [], statuses = [], copies = []; let context = { windowId: 10, spaceId: 's' }, result = { success: true, title: '<b>Alias</b>', url: 'https://saved.test/', currentUrl: 'https://live.test/', expected: { url: 'https://saved.test/', alias: '' }, muted: false };
-    let begins = 0, ends = 0, refreshes = 0;
+    let begins = 0, ends = 0, refreshes = 0, beforeCopy;
     const actions = createTabMenuActions({ document, getContext: () => context, sendRequest: async request => { calls.push(request); return result; }, showStatus: value => statuses.push(value),
-        begin: () => begins++, end: () => ends++, refresh: async () => { refreshes++; }, copy: async url => copies.push(url) });
-    return { document, event, calls, statuses, copies, actions, setContext(value) { context = value; }, setResult(value) { result = value; }, counts: () => ({ begins, ends, refreshes }) };
+        begin: () => begins++, end: () => ends++, refresh: async () => { refreshes++; }, copy: async url => { await beforeCopy?.(url); copies.push(url); } });
+    return { document, event, calls, statuses, copies, actions, setContext(value) { context = value; }, setResult(value) { result = value; }, setBeforeCopy(callback) { beforeCopy = callback; }, counts: () => ({ begins, ends, refreshes }) };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const target = { windowId: 10, spaceId: 's', bookmarkFolderId: 'root', tabId: 1 };
@@ -118,4 +118,99 @@ test('Move to New Window sends the captured live identity once; closed/multi row
 test('Move to New Window rejects changed selection at dispatch without sending a request',async()=>{
  const f=fixture();let valid=true;const action=f.actions(target,{validate:()=>valid}).moveToNewWindow;valid=false;await action();
  assert.deepEqual(f.calls,[]);assert.match(f.statuses.at(-1),/selection changed/);
+});
+
+const savedTarget = { ...target, bookmarkId: 'pin', parentId: 'folder' };
+const savedCopyExpected = Object.freeze({ currentUrl: 'https://current.test/away?keep#this', savedUrl: 'https://saved.test/archive?q=keep#hash' });
+
+test('Copy Saved URL copies only the worker-confirmed saved address, without replacing Copy Link or refreshing', async () => {
+    const f = fixture();
+    const witness = { ...savedCopyExpected };
+    const actions = f.actions(savedTarget, { copySavedUrlExpected: witness });
+    witness.savedUrl = 'https://obsolete.test/';
+    f.setResult({ success: true, url: savedCopyExpected.savedUrl });
+    await actions.copySavedUrl();
+    assert.deepEqual(f.calls, [{ type: 'tabMenuAction', ...savedTarget, action: 'copySavedUrl', expected: savedCopyExpected }]);
+    assert.deepEqual(f.copies, [savedCopyExpected.savedUrl]);
+    assert.deepEqual(f.statuses, ['Saved URL copied.']);
+    f.setResult({ success: true, url: savedCopyExpected.currentUrl });
+    await actions.copyLink();
+    assert.deepEqual(f.calls[1], { type: 'tabMenuAction', ...savedTarget, action: 'copyLink' });
+    assert.deepEqual(f.copies, [savedCopyExpected.savedUrl, savedCopyExpected.currentUrl]);
+    assert.deepEqual(f.statuses, ['Saved URL copied.', 'Link copied.']);
+    assert.deepEqual(f.counts(), { begins: 2, ends: 2, refreshes: 0 });
+});
+
+test('Copy Saved URL requires one live saved pin and different safe HTTP(S) origin/path; other rows keep Copy Link', () => {
+    const f = fixture();
+    const closed = { ...savedTarget }; delete closed.tabId;
+    for (const [row, options] of [
+        [target, {}], [closed, {}], [savedTarget, { selectionCount: 2 }],
+        [savedTarget, { copySavedUrlExpected: null }],
+        [savedTarget, { copySavedUrlExpected: { savedUrl: savedCopyExpected.savedUrl, currentUrl: 'https://saved.test/archive?unimportant#different' } }],
+        [savedTarget, { copySavedUrlExpected: { savedUrl: 'chrome://settings', currentUrl: savedCopyExpected.currentUrl } }],
+        [savedTarget, { copySavedUrlExpected: { savedUrl: savedCopyExpected.savedUrl, currentUrl: 'file:///tmp/local.html' } }],
+        [savedTarget, { copySavedUrlExpected: { savedUrl: 'https://username:password@saved.test/', currentUrl: savedCopyExpected.currentUrl } }]
+    ]) {
+        const actions = f.actions(row, { copySavedUrlExpected: savedCopyExpected, ...options });
+        assert.equal(actions.copySavedUrl, undefined);
+        assert.equal(typeof actions.copyLink, 'function');
+    }
+    assert.deepEqual(f.calls, []);
+});
+
+test('Copy Saved URL rejects a changed row or context before dispatch', async () => {
+    const f = fixture(); let valid = true;
+    const action = f.actions(savedTarget, { copySavedUrlExpected: savedCopyExpected, validate: () => valid }).copySavedUrl;
+    valid = false; await action();
+    valid = true; f.setContext({ windowId: 10, spaceId: 'other' }); await action();
+    f.setContext({ windowId: 10, spaceId: 's', pendingActiveSpaceId: 'other' }); await action();
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.copies, []);
+    assert(f.statuses.every(message => /could not be confirmed/.test(message)));
+    assert.deepEqual(f.counts(), { begins: 3, ends: 3, refreshes: 0 });
+});
+
+for (const mode of ['replacement', 'window', 'space', 'pending-space', 'wrong-url', 'missing-url', 'denied', 'transport']) {
+    test(`Copy Saved URL leaves the clipboard untouched on ${mode} after dispatch`, async () => {
+        const f = fixture(); let valid = true, release, reject;
+        const action = f.actions(savedTarget, { copySavedUrlExpected: savedCopyExpected, validate: () => valid }).copySavedUrl;
+        f.setResult(new Promise((resolve, fail) => { release = resolve; reject = fail; }));
+        const operation = action();
+        await action(); // an in-flight request cannot dispatch twice
+        if (mode === 'replacement') valid = false;
+        if (mode === 'window') f.setContext({ windowId: 11, spaceId: 's' });
+        if (mode === 'space') f.setContext({ windowId: 10, spaceId: 'other' });
+        if (mode === 'pending-space') f.setContext({ windowId: 10, spaceId: 's', pendingActiveSpaceId: 'other' });
+        const url = mode === 'wrong-url' ? 'https://wrong.test/' : mode === 'missing-url' ? undefined : savedCopyExpected.savedUrl;
+        if (mode === 'transport') reject(new Error('https://private-detail.invalid/'));
+        else release(mode === 'denied' ? { success: false, error: 'https://private-detail.invalid/' } : { success: true, url });
+        await operation;
+        assert.deepEqual(f.calls, [{ type: 'tabMenuAction', ...savedTarget, action: 'copySavedUrl', expected: savedCopyExpected }]);
+        assert.deepEqual(f.copies, []);
+        assert.match(f.statuses.at(-1), /could not be confirmed/);
+        assert.doesNotMatch(f.statuses.at(-1), /https:/);
+        assert.deepEqual(f.counts(), { begins: 1, ends: 1, refreshes: 0 });
+    });
+}
+
+test('Copy Saved URL reports success only after clipboard completion, and never retries clipboard denial', async () => {
+    const f = fixture(); let release;
+    f.setResult({ success: true, url: savedCopyExpected.savedUrl });
+    f.setBeforeCopy(() => new Promise(resolve => { release = resolve; }));
+    const action = f.actions(savedTarget, { copySavedUrlExpected: savedCopyExpected }).copySavedUrl;
+    const operation = action(); await tick();
+    assert.equal(typeof release, 'function');
+    assert.deepEqual(f.statuses, []); assert.deepEqual(f.copies, []);
+    release(); await operation;
+    assert.deepEqual(f.statuses, ['Saved URL copied.']);
+    assert.deepEqual(f.copies, [savedCopyExpected.savedUrl]);
+    let attempts = 0;
+    f.setBeforeCopy(() => { attempts++; throw new Error('https://private-detail.invalid/'); });
+    await action();
+    assert.equal(attempts, 1);
+    assert.deepEqual(f.copies, [savedCopyExpected.savedUrl]);
+    assert.match(f.statuses.at(-1), /could not be copied to the clipboard/);
+    assert.doesNotMatch(f.statuses.at(-1), /https:/);
+    assert.deepEqual(f.counts(), { begins: 2, ends: 2, refreshes: 0 });
 });

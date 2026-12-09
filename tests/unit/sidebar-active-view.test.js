@@ -684,3 +684,62 @@ test('unresolved saved twins remain under Pinned, separate from both exact close
     assert.equal(pinned.querySelectorAll('button.unresolved-saved-pin').length,2);
     await selectSession('alpha');await settled('alpha');
 });
+
+test('a rejected duplicate Space name does not stop the next created Today tab from appearing', async () => {
+    await resetActivationOwners();
+    const input = document.getElementById('newSpaceName');
+    const toggle = document.getElementById('addSpaceBtn');
+    if (!document.getElementById('addSpaceInputContainer').classList.contains('visible')) toggle.click();
+    input.value = storedSpaces.find(s => s.id === 'alpha').name.toUpperCase();
+    input.dispatchEvent(new window.Event('input'));
+    document.getElementById('createSpaceBtn').click();
+    assert.match(document.querySelector('#addSpaceInputContainer .error-popup')?.textContent ?? '', /already exists/);
+    toggle.click();
+    const tab = { id: 92614, windowId: 10, active: false, pinned: false, title: 'After duplicate', url: 'https://fixture.invalid/after-duplicate' };
+    const alpha = storedSpaces.find(s => s.id === 'alpha');
+    tabs.push(tab); alpha.temporaryTabs.push(tab.id);
+    try {
+        await chrome.tabs.onCreated.emit(tab); // Native event alone; no published layout or reload.
+        for (let i = 0; i < 20 && !document.querySelector('.space.active [data-tab-id="92614"]'); i++) await wait(20);
+        assert(document.querySelector('.space.active [data-tab-id="92614"]'), 'New Today tab should render after rejecting a duplicate Space.');
+    } finally {
+        tabs.splice(tabs.indexOf(tab), 1); alpha.temporaryTabs = alpha.temporaryTabs.filter(id => id !== tab.id); await publishSpaces();
+    }
+});
+
+test('an overlapping rejected submission does not resume tab events before an earlier Space creation fails', async () => {
+    const { LocalStorage } = await import('../../localstorage.js');
+    await resetActivationOwners();
+    const original = LocalStorage.getOrCreateSpaceFolder, started = deferred(), release = deferred();
+    const toggle = document.getElementById('addSpaceBtn'), panel = document.getElementById('addSpaceInputContainer');
+    const form = name => {
+        if (!panel.classList.contains('visible')) toggle.click();
+        const input = document.getElementById('newSpaceName');
+        input.value = name; input.dispatchEvent(new window.Event('input'));
+        document.getElementById('createSpaceBtn').click();
+    };
+    LocalStorage.getOrCreateSpaceFolder = async () => {
+        started.resolve(); await release.promise; throw Error('synthetic folder creation did not commit');
+    };
+    const tab = { id: 92615, windowId: 10, active: false, pinned: false, title: 'After failed create', url: 'https://fixture.invalid/after-failure' };
+    const alpha = storedSpaces.find(s => s.id === 'alpha');
+    try {
+        form('Pending synthetic Space'); await started.promise;
+        form(alpha.name.toUpperCase()); toggle.click();
+        tabs.push(tab); alpha.temporaryTabs.push(tab.id);
+        let reads = 0; beforeRead = () => { reads++; };
+        await chrome.tabs.onCreated.emit(tab);
+        assert.equal(reads, 0, 'A rejected nested edit must not release the other in-flight operation.');
+        release.resolve(); await wait(0);
+        await chrome.tabs.onCreated.emit(tab);
+        assert(reads > 0, 'Native tab handling must resume after the last creation rejects.');
+        assert(document.querySelector('.space.active [data-tab-id="92615"]'));
+        await selectTab(2); await settled('beta'); // Activation handling resumes as well.
+    } finally {
+        release.resolve(); beforeRead = null; LocalStorage.getOrCreateSpaceFolder = original;
+        if (tabs.includes(tab)) tabs.splice(tabs.indexOf(tab), 1);
+        alpha.temporaryTabs = alpha.temporaryTabs.filter(id => id !== tab.id);
+        if (panel.classList.contains('visible')) toggle.click();
+        await publishSpaces();
+    }
+});

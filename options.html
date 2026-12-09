@@ -38,6 +38,42 @@
             <a href="installation-onboarding.html?replay=1" target="_blank" rel="noopener" class="options-label">Replay the interactive guide</a>
         </section>
 
+        <section class="options-section" aria-labelledby="shortcutReferenceHeading">
+            <h2 id="shortcutReferenceHeading" class="options-section-title">Keyboard shortcuts</h2>
+            <details id="shortcutReference">
+                <summary>View keyboard reference</summary>
+                <h3>Browser-assigned Arcify shortcuts</h3>
+                <p class="options-description">These are the assignments reported by this browser, not suggested defaults. Edit them in your browser's extension keyboard shortcut settings (for Chromium, usually <code>chrome://extensions/shortcuts</code>). Browser or operating-system shortcuts may take priority.</p>
+                <button type="button" id="shortcutReferenceRefresh" class="appearance-reset">Refresh assignments</button>
+                <p id="shortcutReferenceStatus" class="options-description" role="status" aria-live="polite">Open the reference to read current assignments.</p>
+                <dl id="shortcutAssignments">
+                    <dt>Open or toggle the sidebar (browser action)</dt>
+                    <dd><span data-arcify-command="_execute_action">Not read</span></dd>
+                    <dt>Quick pin or unpin tab (requires the sidebar open in this window)</dt>
+                    <dd><span data-arcify-command="quickPinToggle">Not read</span></dd>
+                    <dt>Next tab in Space</dt>
+                    <dd><span data-arcify-command="NextTabInSpace">Not read</span></dd>
+                    <dt>Previous tab in Space</dt>
+                    <dd><span data-arcify-command="PrevTabInSpace">Not read</span></dd>
+                    <dt>Copy current tab URL</dt>
+                    <dd><span data-arcify-command="copyCurrentUrl">Not read</span></dd>
+                </dl>
+                <h3>Inside the Arcify sidebar</h3>
+                <p class="options-description">These keys require sidebar focus and are not browser-global shortcuts.</p>
+                <dl>
+                    <dt>Focus a Space chip with Tab; Enter or Space</dt><dd>Switch to that Space.</dd>
+                    <dt>Alt+Shift+Left/Right on a Space chip</dt><dd>Reorder by one position.</dd>
+                    <dt>Shift+F10 on a tab row, saved folder header, or Space chip</dt><dd>Open its context menu.</dd>
+                    <dt>Space or Shift+Space on a focused bookmark or Today row</dt><dd>Toggle selection or add a visible range.</dd>
+                    <dt>Ctrl/Cmd-click, Shift-click, Ctrl/Cmd+Shift-click</dt><dd>Toggle, select a range, or add a range of visible rows in one section.</dd>
+                    <dt>Enter on a focused bookmark or Today row</dt><dd>Open or activate that row.</dd>
+                    <dt>Delete on a selected, focused tab row</dt><dd>Close selected live tabs and keep saved pins. Off-selection Delete refuses; Escape clears the selection.</dd>
+                    <dt>Ctrl/Cmd+W</dt><dd>Browser-owned close behavior; does not close an Arcify selection.</dd>
+                </dl>
+                <p class="options-description">Spotlight has its own shortcut and command reference in Spotlight settings. This list does not report the companion extension's assignments.</p>
+            </details>
+        </section>
+
         <section class="options-section" aria-labelledby="startupHeading">
             <h2 id="startupHeading" class="options-section-title">Browser startup</h2>
             <div class="options-setting-item options-setting-toggle">
@@ -70,12 +106,27 @@
             <button type="button" id="recovery-status-refresh" class="appearance-reset">Read recovery status</button>
             <p id="recovery-status-notice" class="options-description" role="status" aria-live="polite">No status read requested.</p>
             <div id="recovery-status-output" aria-label="Recovery observation"></div>
+            <p class="options-description">For Chrome tab groups, see <strong>Check grouping status</strong> under Tabs &amp; spaces.</p>
             <h3>Favorite restart diagnostic</h3>
             <p class="options-description">Read the saved diagnostic from the last captured startup, the checkpoint saved before it, and the latest checkpoint. This is historical, not live status or proof of successful recovery. Only counts, timestamps and stage statuses are shown; no page URLs, titles, identifiers or error details. Nothing is read or copied until you request it.</p>
             <button type="button" id="favorite-restart-diagnostic-read" class="appearance-reset">Read Favorite restart diagnostic</button>
             <button type="button" id="favorite-restart-diagnostic-copy" class="appearance-reset" disabled>Copy diagnostic</button>
             <p id="favorite-restart-diagnostic-notice" class="options-description" role="status" aria-live="polite">No diagnostic read requested.</p>
             <div id="favorite-restart-diagnostic-output" aria-label="Historical Favorite restart diagnostic"></div>
+        </section>
+
+        <section class="options-section" aria-labelledby="savedLinksInventoryHeading">
+            <h2 id="savedLinksInventoryHeading" class="options-section-title">Saved links inventory</h2>
+            <p id="saved-links-description" class="options-description">Choose which categories to include in a local JSON list of saved Favorites, Archive links and saved Split View recipes (web links only). The file contains private titles and URLs, which can include sensitive identifiers and query details. Keep it local. This is not a restorable backup: it excludes browser bookmarks, live tabs, Space and pin placement, settings, session state and separate internal tab, window or storage identifiers. Export bookmarks separately. Unsupported links, including URLs with embedded usernames or passwords, are omitted and counted. Excluded categories are not read or exported. It is a point-in-time inventory: prepare again if you need newer entries. Nothing is read or downloaded until requested.</p>
+            <fieldset aria-describedby="saved-links-description">
+                <legend>Include in inventory</legend>
+                <div><label><input type="checkbox" id="saved-links-include-favorites" checked disabled> Favorites</label></div>
+                <div><label><input type="checkbox" id="saved-links-include-archive" checked disabled> Archive links</label></div>
+                <div><label><input type="checkbox" id="saved-links-include-savedSplits" checked disabled> Saved Split Views</label></div>
+            </fieldset>
+            <button type="button" id="saved-links-prepare" class="appearance-reset" aria-describedby="saved-links-description" disabled>Prepare saved links</button>
+            <button type="button" id="saved-links-download" class="appearance-reset" aria-describedby="saved-links-description" disabled>Download JSON</button>
+            <p id="saved-links-notice" class="options-description" role="status" aria-live="polite">No saved links read requested.</p>
         </section>
 
         <section class="options-section" aria-labelledby="tabsHeading">
@@ -139,6 +190,10 @@
                     <label for="syncTabGroups" class="toggle-label" aria-hidden="true"></label>
                 </div>
             </div>
+            <h3>Chrome tab grouping in this window</h3>
+            <p id="grouping-status-description" class="options-description">An ungrouped Chrome tab does not necessarily mean its Space changed. Open the Arcify sidebar and select the Space to see which tabs it lists. This check reports the last grouping pass in this window; it does not move tabs or start recovery.</p>
+            <button type="button" id="grouping-status-check" class="appearance-reset" aria-describedby="grouping-status-description">Check grouping status</button>
+            <p id="grouping-status-result" class="options-description" role="status" aria-live="polite"></p>
         </section>
 
         <section class="options-section" aria-labelledby="sidebarAppearanceHeading">
@@ -329,5 +384,6 @@
         <span class="toast-message">Settings saved</span>
     </div>
     <script type="module" src="options.js"></script>
+    <script type="module" src="arcify-shortcut-reference.js"></script>
 </body>
 </html>

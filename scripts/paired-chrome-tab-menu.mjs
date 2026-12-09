@@ -53,6 +53,15 @@ export function assertTabMenuAlias(before, after, { tabId, alias, twinId }) {
     assert.equal(after.snapshot.tabs.find(tab => tab.id === twinId)?.title, before.snapshot.tabs.find(tab => tab.id === twinId)?.title, 'A same-URL twin cannot inherit an alias.');
 }
 
+// A Puppeteer AX node can carry an async elementHandle function. Keep only
+// the already-asserted scalar receipt so checkpoint structuredClone is safe.
+export function assertUseCurrentUrlMenuAccessibility(snapshot) {
+    assert.equal(snapshot?.role, 'menuitem');
+    assert.equal(snapshot?.name, 'Use Current URL for Pin');
+    assert.notEqual(snapshot?.disabled, true);
+    return { role: snapshot.role, name: snapshot.name, disabled: typeof snapshot.disabled === 'boolean' ? snapshot.disabled : null };
+}
+
 export function assertTabMenuSavedEdit(before, after, { bookmarkId, field, value, spaceId }) {
     assert(['title', 'url'].includes(field));
     same(before, after, ['tabs', 'spaces', 'favorites', 'activeSpaceId', 'pageStates']);
@@ -492,9 +501,24 @@ export async function exerciseTabMenuActions({ apiPage, nativeSidebar, newTabPag
         await capture('tab-menu-live-pin-url-keeps-away-page'); await checkpoint('live-pin-url', { before: beforeLiveUrl, after: afterLiveUrl });
 
         const clipboardProof = [];
-        for (const [selector, expected] of [[pin(seeded.live.id), `${base}/away`], [pin(seeded.closed.id), `${base}/edited`]]) {
-            await menu(selector); const beforeCopy = await read(); await item('copyLink');
-            await sidebar.page.waitForFunction(() => document.getElementById('favoritesDropNotice')?.textContent.includes('Link copied.'), { polling: 50 });
+        // The first real copy seeds the OS clipboard with a third fixture URL.
+        // Every subsequent assertion must therefore actually change the clipboard.
+        const copyCases = [
+            [row(ordinary.id), 'copyLink', `${base}/ordinary`, 'ordinary-seed'],
+            [pin(seeded.live.id), 'copySavedUrl', `${base}/edited`, 'live-saved'],
+            [pin(seeded.live.id), 'copyLink', `${base}/away`, 'live-current'],
+            [pin(seeded.closed.id), 'copyLink', `${base}/edited`, 'closed-saved']
+        ];
+        for (const [selector, action, expected, name] of copyCases) {
+            await menu(selector); const beforeCopy = await read();
+            assert.equal(findBookmark(beforeCopy, seeded.live.id).url, `${base}/edited`);
+            assert.equal(findBookmark(beforeCopy, seeded.closed.id).url, `${base}/edited`);
+            assert.equal(findTab(beforeCopy, pinTabId).url, `${base}/away`);
+            assert.equal(beforeCopy.bindings[pinTabId]?.bookmarkId, seeded.live.id);
+            if (name !== 'ordinary-seed') assert.notEqual(clipboardProof.at(-1).expected, expected);
+            await item(action);
+            const notice = action === 'copySavedUrl' ? 'Saved URL copied.' : 'Link copied.';
+            await sidebar.page.waitForFunction(text => document.getElementById('favoritesDropNotice')?.textContent.includes(text), { polling: 50 }, notice);
             await openEditor(row(ordinary.id), 'rename');
             await ui(sidebar.page, 'Paste real clipboard using Ctrl+V without clipboard permissions', async () => {
                 const input = await sidebar.page.$('#tabEditValue'); assert(input);
@@ -504,11 +528,51 @@ export async function exerciseTabMenuActions({ apiPage, nativeSidebar, newTabPag
                     assert.equal(await input.evaluate(node => node.value), expected);
                 } finally { await input.dispose(); }
             });
-            await capture(`tab-menu-copy-${clipboardProof.length ? 'closed-saved' : 'live-current'}-url-pasted`);
+            await capture(`tab-menu-copy-${name}-url-pasted`);
             await ui(sidebar.page, 'Cancel clipboard inspection without saving alias', () => sidebar.page.click('#tabEditCancel')); await settled();
-            const afterCopy = await read(); assertTabMenuCancelled(beforeCopy, afterCopy); clipboardProof.push({ expected, before: beforeCopy, after: afterCopy });
+            const afterCopy = await read(); assertTabMenuCancelled(beforeCopy, afterCopy); clipboardProof.push({ action, expected, before: beforeCopy, after: afterCopy });
         }
         await checkpoint('clipboard', { proof: clipboardProof, readPermissionAdded: false });
+
+        // The direct Use Current URL action is the same saved-pin edit writer,
+        // but must be discoverable and executable with an explicit keyboard input.
+        const beforeUseCurrent = await read();
+        assert.equal(findBookmark(beforeUseCurrent, seeded.live.id).url, `${base}/edited`);
+        assert.equal(findTab(beforeUseCurrent, pinTabId).url, `${base}/away`);
+        const keyboardUseCurrent = await ui(sidebar.page, 'Use the current page URL for the exact live pin with keyboard', async () => {
+            const selector = pin(seeded.live.id);
+            await sidebar.page.focus(selector);
+            assert(await sidebar.page.$eval(selector, node => document.activeElement === node));
+            await sidebar.page.keyboard.down('Shift');
+            try { await sidebar.page.keyboard.press('F10'); } finally { await sidebar.page.keyboard.up('Shift'); }
+            await sidebar.page.waitForSelector('#tab-context-menu', { visible: true });
+            const count = await sidebar.page.$$eval('#tab-context-menu [role=menuitem]', nodes => nodes.length);
+            await sidebar.page.keyboard.press('Home');
+            for (let i = 0; i < count; i++) {
+                if (await sidebar.page.evaluate(() => document.activeElement?.dataset.action) === 'useCurrentUrl') break;
+                await sidebar.page.keyboard.press('ArrowDown');
+            }
+            assert.equal(await sidebar.page.evaluate(() => document.activeElement?.dataset.action), 'useCurrentUrl');
+            const target = await sidebar.page.$('#tab-context-menu [data-action="useCurrentUrl"]'); assert(target);
+            try {
+                const accessibility = assertUseCurrentUrlMenuAccessibility(await sidebar.page.accessibility.snapshot({ root: target, interestingOnly: false }));
+                await target.evaluate(node => {
+                    globalThis.__useCurrentUrlKeyReceipt = [];
+                    node.addEventListener('keydown', event => globalThis.__useCurrentUrlKeyReceipt.push({
+                        key: event.key, trusted: event.isTrusted, action: node.dataset.action
+                    }), true);
+                });
+                await sidebar.page.keyboard.press('Enter');
+                return { accessibility, keys: await sidebar.page.evaluate(() => globalThis.__useCurrentUrlKeyReceipt || []) };
+            } finally { await target.dispose(); }
+        });
+        assert.deepEqual(keyboardUseCurrent.keys, [{ key: 'Enter', trusted: true, action: 'useCurrentUrl' }]);
+        await sidebar.page.waitForFunction(() => !document.querySelector('#tab-context-menu'), { polling: 50 });
+        const afterUseCurrent = await awaitProof(beforeUseCurrent, assertTabMenuSavedEdit,
+            { bookmarkId: seeded.live.id, field: 'url', value: `${base}/away`, spaceId: space.id }, 'keyboard Use Current URL changes only saved metadata and keeps the same live document');
+        await sidebar.page.waitForFunction(({ selector, url }) => document.querySelector(selector)?.dataset.pinnedUrl === url,
+            { polling: 50 }, { selector: pin(seeded.live.id), url: `${base}/away` });
+        await checkpoint('keyboard-use-current-url', { before: beforeUseCurrent, after: afterUseCurrent, keyboard: keyboardUseCurrent });
 
         for (const muted of [true, false]) {
             await menu(row(ordinary.id)); const beforeMute = await read();
