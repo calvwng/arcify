@@ -1,4 +1,5 @@
 import { observeMenuOpenInput, finishMenuOpenInputObservation } from './paired-chrome-menu-input.mjs';
+import { beginClosedPinFocusReceipt, finishClosedPinFocusReceipt } from './paired-chrome-closed-pin-focus.mjs';
 /** CI-only real paired Chrome exercise. Importing this module never launches Chrome. */
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
@@ -427,10 +428,27 @@ export async function exerciseTabMenuActions({ apiPage, nativeSidebar, newTabPag
         ]) {
             const before = await read();
             const proof = await ui(sidebar.page, `Open ${action} with keyboard and inspect native accessibility`, async () => {
-                await sidebar.page.focus(editorOrigin);
-                assert(await sidebar.page.$eval(editorOrigin, node => document.activeElement === node));
-                await sidebar.page.keyboard.down('Shift');
-                try { await sidebar.page.keyboard.press('F10'); } finally { await sidebar.page.keyboard.up('Shift'); }
+                let observed = false, equalityPassed = false, failed = false, receipt = null;
+                try { await sidebar.page.evaluate(beginClosedPinFocusReceipt, editorOrigin); observed = true; }
+                catch { receipt = 'receipt-start-failed'; }
+                try {
+                    await sidebar.page.focus(editorOrigin);
+                    assert(await sidebar.page.$eval(editorOrigin, node => document.activeElement === node));
+                    equalityPassed = true;
+                    // Keep the original action sequence contiguous: no receipt
+                    // read, serialization, or report I/O between equality and input.
+                    await sidebar.page.keyboard.down('Shift');
+                    try { await sidebar.page.keyboard.press('F10'); } finally { await sidebar.page.keyboard.up('Shift'); }
+                } catch (error) { failed = true; throw error; }
+                finally {
+                    try { if (observed) receipt = await sidebar.page.evaluate(finishClosedPinFocusReceipt); }
+                    catch { receipt = 'receipt-finish-failed'; }
+                    try {
+                        const data = { action, equalityPassed, failed, receipt };
+                        if (failed) await checkpoint('closed-pin-focus-acquisition', data);
+                        else evidence.checkpoints.push({ phase: 'closed-pin-focus-acquisition', ...data });
+                    } catch { /* Optional evidence cannot replace the original focus assertion. */ }
+                }
                 await sidebar.page.waitForSelector('#tab-context-menu', { visible: true });
                 const count = await sidebar.page.$$eval('#tab-context-menu [role=menuitem]', nodes => nodes.length);
                 await sidebar.page.keyboard.press('Home');
