@@ -27,8 +27,9 @@ import { createTodayTabSelection } from './today-tab-selection.js';
 import { createTodayFolderAction } from './today-folder-ui.js';
 import { createTodaySpaceMoveAction } from './today-space-move-ui.js';
 import { createSavedSpaceMoveAction, captureSavedSelectionMove, captureSavedFolderMove, openSavedFolderContextMenu } from './saved-space-move-ui.js';
-import { createSavedFolderCopyAction, observeSavedFolderCopy, isSavedFolderCopyForeground } from './saved-folder-copy.js';
+import { createSavedFolderCopyAction, observeSavedFolderCopy, isSavedFolderCopyForeground, createSavedCopyLock } from './saved-folder-copy.js';
 import { createSavedFolderPreviewAction, observeSavedFolderPreview } from './saved-folder-preview.js';
+import { createSavedSpaceCopyAction } from './saved-space-copy.js';
 import { createTodaySplitUI } from './today-split-ui.js';
 import { assertNotNativeSplit, hasNativeSplit } from './native-split-safety.js';
 import { createSavedFavoritesUI } from './saved-favorites-ui.js';
@@ -182,7 +183,9 @@ const savedMoveCapture = {
     readTree: id => chrome.bookmarks.getSubTree(id),
     readInverted: () => Utils.getInvertTabOrder()
 };
+const savedCopyLock = createSavedCopyLock();
 const copySavedFolderLinks = createSavedFolderCopyAction({
+    copyLock: savedCopyLock,
     ...savedMoveCapture,
     readRoots: () => chrome.bookmarks.search({ title: 'Arcify' }),
     observe: () => observeSavedFolderCopy({ bookmarks: chrome.bookmarks, storage: chrome.storage, document }),
@@ -201,6 +204,18 @@ const previewSavedFolder = createSavedFolderPreviewAction({
     ready: () => sidebarReady && !pendingMutationCount && !pendingSaveCount && !pendingActiveSpaceId
         && !isDraggingSpace && !isDraggingTab && !isOpeningBookmark,
     openFolder, showStatus: showFavoritesStatus
+});
+const copySavedSpaceMarkdown = createSavedSpaceCopyAction({
+    getContext: favoritesContext, copyLock: savedCopyLock,
+    readStoredSpaces: async () => (await chrome.storage.local.get('spaces')).spaces,
+    readRoots: () => chrome.bookmarks.search({ title: 'Arcify' }),
+    readTree: id => chrome.bookmarks.getSubTree(id), readInverted: () => Utils.getInvertTabOrder(),
+    observe: () => observeSavedFolderCopy({ bookmarks: chrome.bookmarks, storage: chrome.storage, document, includeSpaceIdentity: true }),
+    foreground: () => isSavedFolderCopyForeground(document),
+    normalContext: () => chrome.extension?.inIncognitoContext === false,
+    ready: () => sidebarReady && !pendingMutationCount && !pendingSaveCount && !pendingActiveSpaceId
+        && !isDraggingSpace && !isDraggingTab && !isOpeningBookmark && !editorSessions?.isActive(),
+    showStatus: showFavoritesStatus
 });
 const moveSavedSelection = createSavedSpaceMoveAction({ selection: bookmarkSelection, getContext: favoritesContext,
     readInverted: () => Utils.getInvertTabOrder(),
@@ -1208,7 +1223,7 @@ const spaceContextMenu = createSpaceContextMenu({
     getSpace: id => spaces.find(space => space.id === id),
     update: (spaceId, changes) => mutateSpaceSetting('metadata', { spaceId, changes }),
     newFolder: (spaceId, title) => mutateSpaceSetting('newFolder', { spaceId, title }),
-    remove: deleteSpace,
+    remove: deleteSpace, createCopyAction: copySavedSpaceMarkdown,
     // A newer Space gesture owns the menu, including over a pending Tab lookup.
     onOpen: () => { tabContextMenuRequest++; closeTabContextMenu(); tabMenuActions.cancelEdit(); },
     isBusy: () => isDraggingSpace,

@@ -27,7 +27,7 @@ test('Space detail reader compares resolved theme color while preserving a genui
 });
 
 const geometry = () => ({ rect: { x: 12, y: 30, width: 200, height: 300 }, viewport: { width: 224, height: 600 }, visible: true, focusInside: true });
-const menu = () => ({ ...geometry(), role: 'menu', name: 'Space options: Work', items: SPACE_MENU_ITEMS.map(label => ({ label, role: 'menuitem', tag: 'BUTTON', disabled: false })) });
+const menu = () => ({ ...geometry(), role: 'menu', name: 'Space options: Work', items: SPACE_MENU_ITEMS.map((label,index) => ({ label, action: index === 4 ? 'copySavedSpaceMarkdown' : null, role: 'menuitem', tag: 'BUTTON', disabled: false })) });
 const picker = () => ({ ...geometry(), role: 'dialog', modal: 'true', title: 'Change Space Icon: Work', cancel: 'Cancel', submit: 'Save emoji', input: { label: 'Emoji', maxLength: -1, disabled: false },
     choices: SPACE_PICKER_IDS.map(id => ({ id, label: `Named ${id}`, tag: 'BUTTON', disabled: false, pressed: String(id === 'rocket') })) });
 const projection = () => ({ spaceId: 'work', headerCount: 1, chipCount: 1, headerText: '🚀', headerHidden: false,
@@ -40,8 +40,14 @@ const state = () => ({ spaces: [{ id: 'other', name: 'Other', bookmarkFolderId: 
     bookmarks: [{ id: 'work-folder', children: [{ id: 'nested', children: [{ id: 'link', url: 'https://saved.test' }] }] }] });
 const saved = before => { const after = structuredClone(before); after.spaces[1].icon = 'rocket'; after.registry['work-folder'].icon = 'rocket'; return after; };
 
-test('menu proof requires exactly the five approved actions, names, real focus and bounded layout', () => assertSpaceContextMenu(menu(), 'Work'));
-for (const [name, mutate] of Object.entries({ missingAction: s => s.items.pop(), reordered: s => s.items.reverse(), wrongTarget: s => s.name = 'Space options: Other',
+test('menu proof requires exactly six ordered approved actions, explicit Space Markdown action identity, names, real focus and bounded layout', () => {
+    assert.deepEqual(SPACE_MENU_ITEMS, ['Change Space Icon', 'Rename', 'Theme Color', 'New Folder', 'Copy saved Space as Markdown', 'Delete']);
+    assertSpaceContextMenu(menu(), 'Work');
+});
+for (const [name, mutate] of Object.entries({ missingAction: s => s.items.pop(), missingMarkdown: s => s.items.splice(4,1), extraAction: s => s.items.push({...s.items[4]}),
+    wrongMarkdownAction: s => s.items[4].action = 'copyAllFolderLinksAsMarkdown', missingMarkdownIdentity: s => s.items[4].action = null,
+    unexpectedExistingAction: s => s.items[3].action = 'copySavedSpaceMarkdown', disabledMarkdown: s => s.items[4].disabled = true,
+    reordered: s => s.items.reverse(), wrongTarget: s => s.name = 'Space options: Other',
     hidden: s => s.visible = false, escapedFocus: s => s.focusInside = false, wrongRole: s => s.role = 'list', disabled: s => s.items[0].disabled = true,
     unnamed: s => s.items[1].label = '', wide: s => s.rect.width = 250, offscreen: s => s.rect.y = 550, zeroHeight: s => s.rect.height = 0, invalid: s => s.rect.width = NaN
 })) test(`menu proof rejects ${name}`, () => { const s = menu(); mutate(s); assert.throws(() => assertSpaceContextMenu(s, 'Work')); });

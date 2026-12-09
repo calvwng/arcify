@@ -202,8 +202,10 @@ export async function openSavedFolderContextMenu({ document, element, event, key
             menu.append(control);
         }
         if (allowCreate) item('New Folder', 'newFolder', createFolder);
-        const copyAction = createCopyAction?.(snapshot);
+        const copyAction = createCopyAction?.(snapshot, 'urls');
         if (copyAction) item('Copy All Links', 'copyAllFolderLinks', copyAction, true);
+        const markdownAction = createCopyAction?.(snapshot, 'markdown');
+        if (markdownAction) item('Copy All Links as Markdown', 'copyAllFolderLinksAsMarkdown', markdownAction, true);
         const previewAction = event.isTrusted === true ? createPreviewAction?.(snapshot, focusTarget, beginInteraction) : null;
         if (previewAction) item('Find in saved folder…', 'findInSavedFolder', previewAction, true, 'The saved folder changed. Reopen its menu. No tab was opened.');
         appendSavedMovePicker({ document, menu, actions: createMoveAction(snapshot), close: session.close, active: () => session.active, reposition });

@@ -12,19 +12,38 @@ export const isSupportedSavedWebLink = value => {
     } catch { return false; }
 };
 
+// CommonMark inline links: escape ASCII punctuation in a literal label;
+// use an angle-delimited destination so parentheses remain part of the URL.
+// Escape destination entities and delimiter characters without changing its
+// saved spelling. Keep each item on one line; blank titles have an explicit
+// placeholder, not a fabricated page title.
+export function escapeSavedMarkdownLabel(title, fallback = 'Untitled', sizeError = TOO_LARGE) {
+    const display = title.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, ' ').trim() || fallback;
+    if (display.length > MAX_TEXT_LENGTH) throw new Error(sizeError);
+    return display.replace(/[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/g, '\\$&');
+}
+
+export function formatSavedMarkdownLink(title, url, sizeError = TOO_LARGE) {
+    const label = escapeSavedMarkdownLabel(title, 'Untitled', sizeError);
+    const destination = url.replace(/[&<>]/g, '\\$&');
+    return `- [${label}](<${destination}>)`;
+}
+
 // Input is an already normalized exact bookmark subtree, not the DOM, live
 // tab URLs, or split recipes. Reversal is per parent, as the sidebar renders.
-export function collectSavedFolderLinks(tree, inverted) {
-    const urls = [], pending = [tree];
+export function collectSavedFolderLinks(tree, inverted, format = 'urls') {
+    if (format !== 'urls' && format !== 'markdown') throw new Error(STALE);
+    const lines = [], pending = [tree];
     let nodes = 0, length = 0, skipped = 0;
     while (pending.length) {
         const node = pending.pop();
         if (++nodes > MAX_NODES) throw new Error(TOO_LARGE);
         if (node.url !== null) {
             if (!isSupportedSavedWebLink(node.url)) { skipped++; continue; }
-            length += node.url.length + (urls.length ? 1 : 0);
+            const line = format === 'markdown' ? formatSavedMarkdownLink(node.title, node.url) : node.url;
+            length += line.length + (lines.length ? 1 : 0);
             if (length > MAX_TEXT_LENGTH) throw new Error(TOO_LARGE);
-            urls.push(node.url); // Preserve repeats and exact saved spelling.
+            lines.push(line); // Preserve repeats and exact saved spelling.
         } else {
             if (pending.length + node.children.length + nodes > MAX_NODES) throw new Error(TOO_LARGE);
             // Stack is LIFO. Canonical parent order, optionally reversed, is
@@ -32,7 +51,7 @@ export function collectSavedFolderLinks(tree, inverted) {
             for (const child of inverted ? node.children : [...node.children].reverse()) pending.push(child);
         }
     }
-    return { text: urls.join('\n'), count: urls.length, skipped };
+    return { text: lines.join('\n'), count: lines.length, skipped };
 }
 
 export function isSavedFolderCopyForeground(document) {
@@ -41,7 +60,7 @@ export function isSavedFolderCopyForeground(document) {
 
 // Keep the observed fence through every asynchronous native read and the
 // final pre-clipboard check. Changes are conservative, not guessed by URLs.
-export function observeSavedFolderCopy({ bookmarks, storage, document }) {
+export function observeSavedFolderCopy({ bookmarks, storage, document, includeSpaceIdentity = false }) {
     let invalidated = false;
     const cleanups = [];
     const invalidate = () => { invalidated = true; };
@@ -59,7 +78,9 @@ export function observeSavedFolderCopy({ bookmarks, storage, document }) {
     try {
         for (const event of [bookmarks.onCreated, bookmarks.onRemoved, bookmarks.onMoved, bookmarks.onChanged, bookmarks.onChildrenReordered]) native(event, invalidate);
         native(storage.onChanged, (changes, area) => {
-            if (area === 'sync' && Object.hasOwn(changes || {}, 'invertTabOrder')) invalidate();
+            if (area === 'sync' && Object.hasOwn(changes || {}, 'invertTabOrder')
+                || includeSpaceIdentity && (area === 'local' && Object.hasOwn(changes || {}, 'spaces')
+                    || area === 'session' && Object.hasOwn(changes || {}, 'activeSpaces'))) invalidate();
         });
         listen(document, 'visibilitychange', () => { if (document.visibilityState !== 'visible') invalidate(); });
         listen(document.defaultView, 'blur', invalidate);
@@ -92,18 +113,29 @@ export async function verifySavedFolderOwner(snapshot, entry, { readBookmarks, r
     throw new Error(STALE);
 }
 
+// One in-flight local clipboard request per sidebar, shared by folder and
+// Space copy commands. A competing gesture does not queue or replay.
+export function createSavedCopyLock() {
+    let held = false;
+    return { acquire() {
+        if (held) return null;
+        held = true; let released = false;
+        return () => { if (!released) { released = true; held = false; } };
+    } };
+}
+
 export function createSavedFolderCopyAction({ readTree, readBookmarks, readRoots, readInverted, observe,
-    foreground, normalContext, copy = text => navigator.clipboard.writeText(text), showStatus = () => {} }) {
-    let pending = false;
-    return snapshot => {
+    foreground, normalContext, copyLock = createSavedCopyLock(), copy = text => navigator.clipboard.writeText(text), showStatus = () => {} }) {
+    return (snapshot, format = 'urls') => {
+        if (format !== 'urls' && format !== 'markdown') return null;
         if (!snapshot || snapshot.kind !== 'folder' || snapshot.entries?.length !== 1 || !snapshot.entries[0]?.tree) return null;
         const entry = snapshot.entries[0];
         let consumed = false;
         return async () => {
             if (consumed) return;
             consumed = true;
-            if (pending) { showStatus('Another folder copy is still in progress. Reopen the menu to try again.'); return; }
-            pending = true;
+            const release = copyLock.acquire();
+            if (!release) { showStatus('Another saved-link copy is still in progress. Reopen the menu to try again.'); return; }
             let observation;
             try {
                 const valid = () => normalContext() && foreground() && snapshot.validate() && (!observation || observation.valid());
@@ -113,7 +145,7 @@ export function createSavedFolderCopyAction({ readTree, readBookmarks, readRoots
                 if (!valid() || inverted !== snapshot.inverted || !Array.isArray(nodes) || nodes.length !== 1) throw new Error(STALE);
                 const fresh = freezeSavedMoveTree(nodes[0]);
                 if (fresh.id !== entry.bookmarkId || fresh.url !== null || JSON.stringify(fresh) !== JSON.stringify(entry.tree)) throw new Error(STALE);
-                const result = collectSavedFolderLinks(fresh, inverted);
+                const result = collectSavedFolderLinks(fresh, inverted, format);
                 if (!valid()) throw new Error(STALE);
                 if (!result.count) {
                     showStatus(result.skipped ? `No supported web links in this folder. Skipped ${result.skipped} unsupported saved ${result.skipped === 1 ? 'item' : 'items'}.` : 'No saved links in this folder.');
@@ -123,10 +155,10 @@ export function createSavedFolderCopyAction({ readTree, readBookmarks, readRoots
                 // ancestry, ordering and origin were freshly confirmed.
                 try { await copy(result.text); }
                 catch { showStatus('Could not confirm the clipboard copy. Nothing was retried.'); return; }
-                showStatus(`Copied ${result.count} web ${result.count === 1 ? 'link' : 'links'}.` +
+                showStatus(`Copied ${result.count} web ${result.count === 1 ? 'link' : 'links'}${format === 'markdown' ? ' as Markdown' : ''}.` +
                     (result.skipped ? ` Skipped ${result.skipped} unsupported saved ${result.skipped === 1 ? 'item' : 'items'}.` : ''));
             } catch (error) { showStatus(error?.message === TOO_LARGE ? TOO_LARGE : STALE); }
-            finally { observation?.stop(); pending = false; }
+            finally { try { observation?.stop(); } finally { release(); } }
         };
     };
 }

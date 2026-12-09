@@ -353,17 +353,47 @@ test('stale folder main-menu controls cannot act after dismissal, Back detachmen
 
 test('folder Copy All Links is accessible and requires one genuine click or keyboard action; stale or scripted action is inert', async () => {
     const f=fixture({collapsed:true}),m=await menus(f);const copied=[];
-    const options={createCopyAction:snapshot=>async()=>{copied.push(snapshot.entries[0].bookmarkId);}};
+    const options={createCopyAction:(snapshot,format)=>async()=>{copied.push([snapshot.entries[0].bookmarkId,format]);}};
     try {
         for(const mode of ['mouse','keyboard']) {
-            await m.folder(options);const item=m.item('copyAllFolderLinks');assert(item);assert.equal(item.textContent,'Copy All Links');assert.equal(item.getAttribute('role'),'menuitem');
+            await m.folder(options);const action=mode==='mouse'?'copyAllFolderLinks':'copyAllFolderLinksAsMarkdown';const item=m.item(action);assert(item);assert(m.item('copyAllFolderLinks'));assert(m.item('copyAllFolderLinksAsMarkdown'));assert.equal(item.textContent,mode==='mouse'?'Copy All Links':'Copy All Links as Markdown');assert.equal(item.getAttribute('role'),'menuitem');
             f.event(item,'click',{isTrusted:false});f.event(item,'keydown',{key:'Enter',isTrusted:false});await settle();assert.equal(copied.length,mode==='mouse'?0:1);
             if(mode==='mouse')f.event(item,'click',{isTrusted:true});
             else {f.event(item,'keydown',{key:'Enter',isTrusted:true,repeat:true});f.event(item,'keydown',{key:'Enter',isTrusted:true});}
             f.event(item,'click',{isTrusted:true});await settle();assert.equal(copied.length,mode==='mouse'?1:2);
             assert.equal(f.document.querySelector('#folder-context-menu'),null);
         }
-        await m.folder(options);const stale=m.item('copyAllFolderLinks');f.event(f.document,'keydown',{key:'Escape'});f.event(stale,'click',{isTrusted:true});await settle();assert.deepEqual(copied,['folder','folder']);
+        await m.folder(options);const stale=m.item('copyAllFolderLinks');f.event(f.document,'keydown',{key:'Escape'});f.event(stale,'click',{isTrusted:true});await settle();assert.deepEqual(copied,[['folder','urls'],['folder','markdown']]);
+        await m.folder(options);const staleMarkdown=m.item('copyAllFolderLinksAsMarkdown');f.event(f.document,'keydown',{key:'Escape'});f.event(staleMarkdown,'click',{isTrusted:true});await settle();assert.deepEqual(copied,[['folder','urls'],['folder','markdown']]);
+        assert.deepEqual(f.calls,[]);assert.equal(m.counts.creates,0);assert.equal(m.counts.deletes,0);
+    } finally {m.cleanup();}
+});
+
+test('folder URL copy, Markdown copy and Find coexist as distinct trusted menu choices', async () => {
+    const f=fixture({collapsed:true}),m=await menus(f),calls=[];
+    const options={
+        event:{clientX:10,clientY:20,isTrusted:true},
+        createCopyAction:(snapshot,format)=>async()=>calls.push(['copy',snapshot.entries[0].bookmarkId,format]),
+        createPreviewAction:(snapshot,header)=>async()=>calls.push(['reveal',snapshot.entries[0].bookmarkId,header===f.folder.querySelector('.folder-header')])
+    };
+    const actions=['copyAllFolderLinks','copyAllFolderLinksAsMarkdown','findInSavedFolder'];
+    try {
+        for (const [index,action] of actions.entries()) {
+            await m.folder(options);
+            const menu=f.document.getElementById('folder-context-menu');
+            assert.deepEqual([...menu.querySelectorAll('[role="menuitem"]')].map(item=>item.dataset.action).filter(value=>actions.includes(value)),actions);
+            const item=m.item(action);
+            f.event(item,'click',{isTrusted:false});
+            f.event(item,'keydown',{key:'Enter',isTrusted:false});
+            await settle(); assert.equal(calls.length,index);
+            f.event(item,'keydown',{key:'Enter',isTrusted:true});
+            f.event(item,'click',{isTrusted:true}); // Detached menu cannot replay.
+            await settle(); assert.equal(calls.length,index+1);
+        }
+        assert.deepEqual(calls,[['copy','folder','urls'],['copy','folder','markdown'],['reveal','folder',true]]);
+        await m.folder({...options,event:{clientX:10,clientY:20,isTrusted:false}});
+        assert(m.item(actions[0]));assert(m.item(actions[1]));assert.equal(m.item(actions[2]),null);
+        f.event(f.document,'keydown',{key:'Escape'});
         assert.deepEqual(f.calls,[]);assert.equal(m.counts.creates,0);assert.equal(m.counts.deletes,0);
     } finally {m.cleanup();}
 });

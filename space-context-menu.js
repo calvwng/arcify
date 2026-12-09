@@ -8,7 +8,7 @@ export const spaceDeleteMessage = space => `Delete Space “${space.name}”? Th
 // Shared by header and switcher. Every operation carries the clicked stable ID;
 // opening a menu or editor never selects a Space or changes its order.
 export function createSpaceContextMenu({ document, roots, getSpace, update, newFolder, remove,
-    confirm = message => globalThis.confirm(message), report = () => {}, isBusy = () => false, onOpen = () => {} }) {
+    confirm = message => globalThis.confirm(message), report = () => {}, isBusy = () => false, onOpen = () => {}, createCopyAction }) {
     let surface = null, origin = null, targetId = null, kind = null, menuSession = null;
     function restoreFocus() {
         const fallback = [...document.querySelectorAll('#spaceSwitcher button[data-space-id]')].find(button => button.dataset.spaceId === targetId);
@@ -202,6 +202,36 @@ export function createSpaceContextMenu({ document, roots, getSpace, update, newF
             catch (error) { close(); report(error.message); }
         }, surface, 'menuitem');
         const localSurface = surface;
+        // This read-only clipboard action carries its own immutable clicked
+        // identity, not the controller's later mutable target or another menu.
+        const chip = trigger?.matches('#spaceSwitcher button[data-space-id]');
+        const originCurrent = () => !!trigger?.isConnected && (chip
+            ? trigger.dataset.spaceId === spaceId && [...document.querySelectorAll('#spaceSwitcher button[data-space-id]')].filter(row => row.dataset.spaceId === spaceId).length === 1
+            : trigger.closest('.space[data-space-id]')?.dataset.spaceId === spaceId && [...document.querySelectorAll('.space[data-space-id]')].filter(row => row.dataset.spaceId === spaceId).length === 1);
+        let copyControl;
+        const menuOwned = () => surface === localSurface && !!menuSession?.active && localSurface.isConnected
+            && origin === trigger && targetId === spaceId;
+        const commandCurrent = () => menuOwned() && !!copyControl?.isConnected && localSurface.contains(copyControl) && originCurrent()
+            && localSurface.contains(document.activeElement);
+        const copyAction = event.isTrusted === true && originCurrent() ? createCopyAction?.(spaceId, commandCurrent) : null;
+        if (copyAction) {
+            let running = false;
+            const control = button('Copy saved Space as Markdown', async event => {
+                if (event.isTrusted !== true || running || !commandCurrent() || isBusy()) return;
+                running = true;
+                // Keep the menu's focus while the exact-copy command checks
+                // readiness. Restoring the editable header first would start a
+                // new editor session. A dismissal invalidates pending reads.
+                try { await copyAction(); }
+                finally {
+                    // Never retire a newer menu or move focus after dismissal.
+                    if (menuOwned()) close(commandCurrent());
+                }
+            }, localSurface, 'menuitem');
+            copyControl = control;
+            control.dataset.action = 'copySavedSpaceMarkdown';
+            localSurface.insertBefore(control, localSurface.lastElementChild.previousElementSibling);
+        }
         menuSession = createContextMenuSession(document, { onEscape: restoreFocus });
         menuSession.onClose(() => { if (surface === localSurface) { surface = null; kind = null; } });
         if (!menuSession.attach(localSurface)) return;
