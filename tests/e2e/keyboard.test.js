@@ -795,6 +795,86 @@ describe('Keyboard Shortcuts', () => {
       }
     });
 
+    test('plain Space-switcher navigation focuses chips without switching or reordering', async () => {
+      const chipSelector = '#spaceSwitcher button[data-space-id]';
+      try {
+        // The creation helper returns when the row and durable Space exist,
+        // before createNewSpace finishes activation and closes the drawer.
+        // Never take a keyboard baseline while that activation is still pending.
+        const waitReady = expectedName => sidebarPage.waitForFunction(async name => {
+          const strip = document.getElementById('spaceSwitcher');
+          const chips = [...strip.querySelectorAll('button[data-space-id]')];
+          const active = chips.filter(chip => chip.getAttribute('aria-current') === 'true');
+          const created = name === null ? active :
+            chips.filter(chip => chip.querySelector('.space-switcher-name')?.textContent === name);
+          if (active.length !== 1 || created.length !== 1 || active[0] !== created[0] ||
+            document.getElementById('addSpaceInputContainer').classList.contains('visible') ||
+            document.getElementById('addSpaceBtn').getAttribute('aria-expanded') !== 'false' ||
+            getComputedStyle(strip).visibility !== 'visible') return false;
+          const id = active[0].dataset.spaceId;
+          const owner = await chrome.windows.getCurrent();
+          const { activeSpaces = {} } = await chrome.storage.session.get('activeSpaces');
+          const { spaces = [] } = await chrome.storage.local.get('spaces');
+          return activeSpaces[owner.id] === id &&
+            spaces.some(space => space.id === id && (name === null || space.name === name));
+        }, { polling: 50, timeout: 10000 }, expectedName);
+        let count = await sidebarPage.evaluate(selector => document.querySelectorAll(selector).length, chipSelector);
+        let lastCreatedName = null;
+        while (count < 3) {
+          await sidebarPage.close();
+          lastCreatedName = `Keyboard Navigation ${count}`;
+          sidebarPage = await createSpace(browser, extensionId, lastCreatedName);
+          await sidebarPage.waitForFunction(previous => document.querySelectorAll('#spaceSwitcher button[data-space-id]').length > previous,
+            { polling: 50, timeout: 10000 }, count);
+          await waitReady(lastCreatedName);
+          count = await sidebarPage.evaluate(selector => document.querySelectorAll(selector).length, chipSelector);
+        }
+        await sidebarPage.bringToFront();
+        await waitReady(lastCreatedName);
+        const snapshot = () => sidebarPage.evaluate(async () => {
+          const chips = [...document.querySelectorAll('#spaceSwitcher button[data-space-id]')];
+          const owner = await chrome.windows.getCurrent();
+          const { activeSpaces = {} } = await chrome.storage.session.get('activeSpaces');
+          const { spaces = [] } = await chrome.storage.local.get('spaces');
+          return { order: chips.map(chip => chip.dataset.spaceId),
+            displayedActive: chips.filter(chip => chip.getAttribute('aria-current') === 'true').map(chip => chip.dataset.spaceId),
+            storedActive: activeSpaces[owner.id], storedOrder: spaces.map(space => space.id) };
+        });
+        const before = await snapshot();
+        expect(before.order.length).toBeGreaterThanOrEqual(3);
+        expect(new Set(before.order).size).toBe(before.order.length);
+        const [first, second] = before.order;
+        const last = before.order.at(-1);
+        expect(before.displayedActive).toEqual([before.storedActive]);
+        await sidebarPage.evaluate(() => {
+          const strip = document.getElementById('spaceSwitcher');
+          window.__spaceChipKeyReceipt = [];
+          strip.addEventListener('keydown', event => {
+            window.__spaceChipKeyReceipt.push({ key: event.key, trusted: event.isTrusted, source: event.target.dataset.spaceId });
+          }, true);
+          strip.querySelector('button[data-space-id]').focus();
+        });
+        const sequence = [
+          ['ArrowLeft', first, first], ['ArrowRight', first, second],
+          ['End', second, last], ['ArrowRight', last, last],
+          ['Home', last, first]
+        ];
+        for (const [key, source, destination] of sequence) {
+          await sidebarPage.waitForFunction(id => document.activeElement?.matches('#spaceSwitcher button[data-space-id]') &&
+            document.activeElement.dataset.spaceId === id, { polling: 50, timeout: 3000 }, source);
+          await sidebarPage.keyboard.press(key);
+          await sidebarPage.waitForFunction(id => document.activeElement?.matches('#spaceSwitcher button[data-space-id]') &&
+            document.activeElement.dataset.spaceId === id, { polling: 50, timeout: 3000 }, destination);
+          expect(await snapshot()).toEqual(before);
+        }
+        expect(await sidebarPage.evaluate(() => window.__spaceChipKeyReceipt))
+          .toEqual(sequence.map(([key, source]) => ({ key, source, trusted: true })));
+      } catch (error) {
+        await takeScreenshotOnFailure(sidebarPage, 'space-switcher-focus-navigation-failure');
+        throw error;
+      }
+    }, 120000);
+
     test('should have keyboard-accessible tab close buttons', async () => {
       try {
         logTestStep('Testing tab close button keyboard accessibility...');
