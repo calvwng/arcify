@@ -508,21 +508,47 @@ export async function showArchivedTabsPopup(activeSpaceId, getSpaces = () => [])
     toggleLabel.appendChild(document.createTextNode('Auto-archive inactive tabs'));
     controls.appendChild(toggleLabel);
 
-    // Archive time input (styled) - display in hours, store in minutes
+    // Keep the exact stored unit across both editors. A draft (especially an
+    // emptied field) is not permission to shorten the cleanup interval.
     const timeContainer = document.createElement('div');
     timeContainer.className = 'archiving-time-container';
     const timeInput = document.createElement('input');
     timeInput.type = 'number';
-    timeInput.min = '0.25'; // 15 minutes minimum
-    timeInput.step = '0.25'; // 15 minute increments
-    timeInput.value = (archiveTime / 60).toFixed(2); // Convert minutes to hours
+    timeInput.min = '1';
+    timeInput.step = '1';
+    timeInput.required = true;
+    timeInput.value = String(archiveTime ?? '');
     timeInput.className = 'archiving-time-input';
+    timeInput.setAttribute('aria-label', 'Auto-archive inactivity interval in minutes');
     timeInput.disabled = !archivingEnabled;
-    const hrLabel = document.createElement('span');
-    hrLabel.textContent = 'hr';
+    const controlsId = crypto.randomUUID();
+    const suggestions = document.createElement('datalist');
+    suggestions.id = 'archive-minute-presets-' + controlsId;
+    for (const [minutes, label] of [[60, '1 hour'], [360, '6 hours'], [720, '12 hours'], [1440, '1 day'],
+        [4320, '3 days'], [10080, '1 week'], [43200, '30 days']]) {
+        const option = document.createElement('option');
+        option.value = String(minutes);
+        option.label = label;
+        suggestions.appendChild(option);
+    }
+    timeInput.setAttribute('list', suggestions.id);
+    const unit = document.createElement('span');
+    unit.textContent = 'min';
     timeContainer.appendChild(timeInput);
-    timeContainer.appendChild(hrLabel);
+    timeContainer.appendChild(unit);
+    timeContainer.appendChild(suggestions);
     controls.appendChild(timeContainer);
+    const status = document.createElement('div');
+    status.className = 'archive-interval-status';
+    status.id = 'archive-minute-status-' + controlsId;
+    status.setAttribute('role', 'status');
+    timeInput.setAttribute('aria-describedby', status.id);
+    controls.appendChild(status);
+    let intervalAttempt = 0;
+    const clearIntervalStatus = () => {
+        status.textContent = '';
+        timeInput.removeAttribute('aria-invalid');
+    };
 
     // Filter only the current rendered archive rows. The query is never sent
     // to the worker, persisted or used as an entry identity or restore target.
@@ -575,13 +601,29 @@ export async function showArchivedTabsPopup(activeSpaceId, getSpaces = () => [])
         timeInput.disabled = !enabled;
         await Utils.setArchivingEnabled(enabled);
     });
-    timeInput.addEventListener('change', async (e) => {
-        if (!current()) return;
-        let val = parseFloat(timeInput.value);
-        if (isNaN(val) || val < 0.25) val = 0.25; // Minimum 15 minutes
-        timeInput.value = val.toFixed(2);
-        const minutes = Math.round(val * 60); // Convert hours to minutes
-        await Utils.setArchiveTime(minutes);
+    // Typing alone cannot clear the last committed feedback: a draft that
+    // returns to its focus-start value may never produce a native change event.
+    timeInput.addEventListener('change', async () => {
+        if (!current() || timeInput.disabled) return;
+        const attempt = ++intervalAttempt;
+        const raw = timeInput.value;
+        const minutes = Number(raw);
+        if (!/^\d+$/.test(raw) || !Number.isSafeInteger(minutes) || minutes < 1) {
+            timeInput.setAttribute('aria-invalid', 'true');
+            status.textContent = 'Enter whole minutes (at least 1). Edit not saved.';
+            return;
+        }
+        clearIntervalStatus();
+        timeInput.value = String(minutes);
+        try {
+            // Issue immediately; waiting behind an older completion would let
+            // this edit overwrite a newer commit in another Options document.
+            await Utils.setArchiveTime(minutes);
+        } catch {
+            if (current() && attempt === intervalAttempt) {
+                status.textContent = 'Could not confirm interval. Reopen Archive to check.';
+            }
+        }
     });
 
     // --- End Archiving Controls ---
