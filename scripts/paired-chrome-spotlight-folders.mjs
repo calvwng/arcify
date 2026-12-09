@@ -299,7 +299,7 @@ export async function exerciseSpotlightFolders({ apiPage, newTabPage, ui, screen
         await record(evidence);
     };
     const option = async value => {
-        await ui(apiPage, 'Set isolated folder fixture native group sync', async () => { if (await apiPage.$eval('#syncTabGroups', node => node.checked) !== value) await apiPage.click('label.toggle-label[for="syncTabGroups"]'); });
+        await ui(apiPage, 'Set isolated folder fixture native group sync', async () => { await apiPage.waitForSelector('#syncTabGroups:not([disabled])'); if (await apiPage.$eval('#syncTabGroups', node => node.checked) !== value) await apiPage.click('label.toggle-label[for="syncTabGroups"]'); });
         await poll(() => apiPage.evaluate(() => chrome.storage.sync.get('syncTabGroups')), state => Boolean(state.syncTabGroups) === value, 'folder group sync setting');
     };
     const children = id => apiPage.evaluate(id => chrome.bookmarks.getChildren(id), id);

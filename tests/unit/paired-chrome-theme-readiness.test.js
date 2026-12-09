@@ -1,11 +1,11 @@
 // Pure mocked fixture scheduling tests. Never launches a browser.
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
 import assert from 'node:assert/strict';
 import { readSourceText } from '../source-text.js';
+import { mountGroupSyncPreference } from '../../group-sync-options.js';
 import { appearanceSaveComplete, waitForAppearanceControlSaved, setAppearanceControl, assertAppearanceSelectTrace } from '../../scripts/paired-chrome-sidebar-appearance.mjs';
 import { chooseThemeMode, assertThemeModeKeyboardTrace, themeSelectionTab, assertThemeSelectionComplete, selectThemeFixtureSpace, pollThemeConservation,
-    THEME_LEGACY_SYNC_KEYS, restoreThemeLegacySync, captureThemeSettingsSamples } from '../../scripts/paired-chrome-space-theme.mjs';
+    assertThemeGroupSyncSave, assertThemeGroupSyncMirror, restoreThemeGroupSync, captureThemeSettingsSamples } from '../../scripts/paired-chrome-space-theme.mjs';
 
 const expected = { spaceId: 'work', windowId: 1, extensionId: 'fixture', tabId: 3 };
 function selection(selected = 'work') {
@@ -78,29 +78,76 @@ test('save wait observes the actual UI queue and final exact value, not an earli
         assert.equal(polls, 3); assert.equal(receipt.stored.spaceHeaderSize, 16);
     } finally { Object.assign(globalThis, previous); }
 });
-function syncFixture() {
-    const original = { syncTabGroups: false, untouched: { secret: 'retained' } };
-    let current = { ...original, ...Object.fromEntries(THEME_LEGACY_SYNC_KEYS.map(key => [key, key === 'syncTabGroups' ? false : `fixture-${key}`])) };
-    const calls = [], receipt = { wrote: true, trace: [{ type: 'change', trusted: true }], sync: structuredClone(current) };
+function syncFixture(sparse=false, archivePresent=false) {
+    const original = { ...(sparse?{}:{syncTabGroups:false}), ...(archivePresent?{autoArchiveEnabled:false,autoArchiveIdleMinutes:1440}:{}), untouched: { remark: 'retained' } };
+    let current = { ...original, syncTabGroups:true };
+    const calls = [], receipt = { before:false,enabled:true,beforeSync:structuredClone(original),
+        wrote: true, trace: [{ type: 'change', trusted: true, checked:true }], sync: structuredClone(current) };
     return { original, receipt, calls, get current() { return current; }, api: { storage: { sync: {
         get: async () => structuredClone(current), set: async changes => { calls.push(['set', changes]); Object.assign(current, changes); },
-        remove: async keys => { calls.push(['remove', keys]); for (const key of keys) delete current[key]; }
+        remove: async keys => { calls.push(['remove', keys]); for (const key of [keys].flat()) delete current[key]; }
     } } } };
 }
-test('legacy cleanup restores exact original key presence and preserves every unowned key', async () => {
-    const prior = globalThis.chrome, f = syncFixture(); globalThis.chrome = f.api;
-    try { await restoreThemeLegacySync({ evaluate: (fn, args) => fn(args) }, f.original, f.receipt);
-        assert.deepEqual(f.current, f.original); assert.deepEqual(f.calls[0], ['set', { syncTabGroups: false }]);
-        assert.deepEqual(f.calls[1][1].slice().sort(), ['defaultSpaceName', 'startupLauncherEnabled', 'startupPromptEnabled',
-            'ordinaryFavoriteTabs', 'invertTabOrder', 'todayNewTabsAtTop', 'showAllOpenTabsInCollapsedFolders',
-            'colorOverrides', 'debugLoggingEnabled'].sort());
-        assert(!f.calls[1][1].includes('untouched'));
-    } finally { globalThis.chrome = prior; }
+test('Group Sync cleanup restores exact original value/presence and no unrelated key', async () => {
+    for(const sparse of [false,true]) for(const archivePresent of [false,true]){
+        const prior = globalThis.chrome, f = syncFixture(sparse,archivePresent); globalThis.chrome = f.api;
+        try { await restoreThemeGroupSync({ evaluate: (fn, args) => fn(args) }, f.original, f.receipt);
+            assert.deepEqual(f.current, f.original);
+            assert.deepEqual(f.calls,sparse?[['remove','syncTabGroups']]:[['set',{syncTabGroups:false}]]);
+        } finally { globalThis.chrome = prior; }
+    }
 });
-test('legacy cleanup refuses an unowned concurrent change without overwriting or removing anything', async () => {
+test('Group Sync cleanup refuses an unowned concurrent change without writing anything', async () => {
     const prior = globalThis.chrome, f = syncFixture(); globalThis.chrome = f.api; f.current.defaultSpaceName = 'new external value';
-    try { await assert.rejects(restoreThemeLegacySync({ evaluate: (fn, args) => fn(args) }, f.original, f.receipt), /unowned sync change/); assert.deepEqual(f.calls, []); }
+    try { await assert.rejects(restoreThemeGroupSync({ evaluate: (fn, args) => fn(args) }, f.original, f.receipt), /unowned sync change/); assert.deepEqual(f.calls, []); }
     finally { globalThis.chrome = prior; }
+});
+test('Group Sync cleanup refuses an unowned Archive preference change without touching any key', async () => {
+    const prior=globalThis.chrome,f=syncFixture(false,true);globalThis.chrome=f.api;
+    f.current.autoArchiveIdleMinutes=2880;
+    try {
+        await assert.rejects(restoreThemeGroupSync({evaluate:(fn,args)=>fn(args)},f.original,f.receipt),/unowned sync change/);
+        assert.deepEqual(f.calls,[]);
+        assert.equal(f.current.autoArchiveIdleMinutes,2880);
+    } finally { globalThis.chrome=prior; }
+});
+test('Group Sync receipt cannot claim or erase unrelated legacy form even if current matches the receipt', async () => {
+    const prior=globalThis.chrome,f=syncFixture();globalThis.chrome=f.api;
+    f.receipt.sync.defaultSpaceName=f.current.defaultSpaceName='new';
+    try {
+        assert.throws(()=>assertThemeGroupSyncSave(f.receipt),/only its own/);
+        await assert.rejects(restoreThemeGroupSync({evaluate:(fn,args)=>fn(args)},f.original,f.receipt),/only its own/);
+        assert.deepEqual(f.calls,[]);
+    }finally{globalThis.chrome=prior;}
+});
+test('native Group Sync mirror requires the same already-open Options document and exact old/new settings',()=>{
+    const {receipt}=syncFixture(),identity={id:9,windowId:4,url:'chrome-extension://fixture/options.html',documentStart:12345};
+    const before={identity,ready:true,checked:false,stored:false},after={identity:{...identity},ready:true,checked:true,stored:true};
+    assert.equal(assertThemeGroupSyncMirror(before,after,receipt).observedChange,true);
+    for(const mutate of [x=>x.identity.id++,x=>x.identity.windowId++,x=>x.identity.url='chrome-extension://fixture/other.html',
+        x=>x.identity.documentStart++,x=>x.ready=false,x=>x.checked=false,x=>x.stored=false]){
+        const bad=structuredClone(after);mutate(bad);assert.throws(()=>assertThemeGroupSyncMirror(before,bad,receipt));
+    }
+    assert.throws(()=>assertThemeGroupSyncMirror({...before,checked:true},after,receipt));
+    const noop={...receipt,before:true,wrote:false};
+    assert.equal(assertThemeGroupSyncMirror(after,after,noop).observedChange,false);
+});
+test('Group Sync receipt requires exactly one trusted change with the requested checked value',()=>{
+    const f=syncFixture();assertThemeGroupSyncSave(f.receipt);
+    for(const trace of [[],[{type:'change',trusted:false,checked:true}],[{type:'change',trusted:true,checked:false}],
+        [{type:'change',trusted:true,checked:true},{type:'change',trusted:true,checked:true}],
+        [{type:'change',trusted:true,value:'on'}]]){
+        assert.throws(()=>assertThemeGroupSyncSave({...f.receipt,trace}));
+    }
+});
+test('Group Sync cleanup refuses an otherwise valid receipt with unrelated changes from original',async()=>{
+    const prior=globalThis.chrome,f=syncFixture();globalThis.chrome=f.api;
+    f.receipt.beforeSync.defaultSpaceName=f.receipt.sync.defaultSpaceName=f.current.defaultSpaceName='new';
+    try{
+        assertThemeGroupSyncSave(f.receipt);
+        await assert.rejects(restoreThemeGroupSync({evaluate:(fn,args)=>fn(args)},f.original,f.receipt),/No unrelated setting/);
+        assert.deepEqual(f.calls,[]);
+    }finally{globalThis.chrome=prior;}
 });
 test('narrow Settings captures every required sample after genuine wheel input with full visibility assertions', async () => {
     const calls = [], y = new Map([['#themeMode', 20], ['#favoriteTileSizeValue', 950]]);
@@ -200,31 +247,29 @@ test('a no-op request cannot hide keys still consumed outside the page', async (
     });
 });
 
-// Exercise the real form serializer, rather than synthesizing its writes from
-// THEME_LEGACY_SYNC_KEYS: that circular fixture hid new options keys from cleanup.
-test('theme cleanup restores sparse sync after the actual Settings form save', async () => {
-    const original = { syncTabGroups: false, unrelatedSavedSetting: 'keep me' };
-    let current = structuredClone(original);
-    const api = { storage: { sync: {
+// Exercise the actual Group Sync controller, not a mock allowlist or
+// synthetic all-form write. Sparse original key presence remains observable.
+test('theme cleanup restores sparse sync after the actual explicit Group Sync handler', async () => {
+    const original = { unrelatedSavedSetting: 'keep me' };
+    let current = structuredClone(original), change, storedListener;
+    const api = { storage: { onChanged:{
+        addListener(fn){storedListener=fn;},removeListener(fn){if(storedListener===fn)storedListener=undefined;}
+    },sync: {
         get: async () => structuredClone(current),
-        set: async patch => Object.assign(current, structuredClone(patch)),
-        remove: async keys => { for (const key of keys) delete current[key]; }
-    } }, runtime: { sendMessage: async () => ({ success: true }) } };
-    const context = { DEFAULT_SPACE_COLORS: {}, setSpaceColorOverrides() {},
-        document: { getElementById: id => id === 'syncTabGroups' ? { checked: true } : null, addEventListener() {} },
-        Utils: { getTodayOrderInverted: async () => false },
-        Logger: { log() {}, error(error) { throw error; } }, chrome: api };
-    const source = readSourceText(new URL('../../options.js', import.meta.url)).replace(/^import .*;\s*$/gm, '');
-    runInNewContext(source, context);
-    await context.saveOptions();
-    assert.equal(current.syncTabGroups, true);
-    assert(!Object.hasOwn(current, 'autoArchiveEnabled'));
-    assert(!Object.hasOwn(current, 'autoArchiveIdleMinutes'));
-    const receipt = { wrote: true, trace: [{ type: 'change', trusted: true }], sync: structuredClone(current) };
-    const previous = globalThis.chrome;
-    globalThis.chrome = api;
-    try {
-        await restoreThemeLegacySync({ evaluate: (fn, args) => fn(args) }, original, receipt);
-        assert.deepEqual(current, original);
-    } finally { globalThis.chrome = previous; }
+        set: async patch => {const oldValue=current.syncTabGroups;Object.assign(current, structuredClone(patch));
+            if(Object.hasOwn(patch,'syncTabGroups'))storedListener?.({syncTabGroups:{oldValue,newValue:patch.syncTabGroups}},'sync');},
+        remove: async keys => { for (const key of [keys].flat()) delete current[key]; }
+    } } };
+    const control={checked:false,disabled:true,addEventListener(type,fn){if(type==='change')change=fn;},removeEventListener(){change=undefined;}};
+    const document={getElementById:id=>id==='syncTabGroups'?control:null};
+    const mounted=mountGroupSyncPreference(document,api);
+    await mounted.ready;assert.equal(control.checked,false);assert.equal(control.disabled,false);
+    control.checked=true;await change();
+    assert.deepEqual(current,{...original,syncTabGroups:true});
+    const receipt={before:false,enabled:true,beforeSync:original,wrote:true,trace:[{type:'change',trusted:true,checked:true}],sync:structuredClone(current)};
+    const previous=globalThis.chrome;globalThis.chrome=api;
+    try{
+        await restoreThemeGroupSync({evaluate:(fn,args)=>fn(args)},original,receipt);
+        assert.deepEqual(current,original);
+    }finally{globalThis.chrome=previous;mounted.dispose();}
 });

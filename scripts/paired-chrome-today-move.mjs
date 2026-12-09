@@ -445,7 +445,7 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
     const evidence = { nonce, groupSync, inverted, nativePanel: true, checkpoints: [] };
     const checkpoint = async (phase, data) => { evidence.checkpoints.push({ phase, ...data }); await record(structuredClone(evidence)); };
     const option = async (key, value) => {
-        await ui(apiPage, `Set ${key} for Today Move`, async () => { if (await apiPage.$eval(`#${key}`, node => node.checked) !== value) await apiPage.click(`label.toggle-label[for="${key}"]`); });
+        await ui(apiPage, `Set ${key} for Today Move`, async () => { if (key === 'syncTabGroups') await apiPage.waitForSelector('#syncTabGroups:not([disabled])'); if (await apiPage.$eval(`#${key}`, node => node.checked) !== value) await apiPage.click(`label.toggle-label[for="${key}"]`); });
         await poll(() => apiPage.evaluate(key => chrome.storage.sync.get(key), key), data => (key === 'syncTabGroups' ? Boolean(data[key]) : data[key] !== false) === value, `${key} persisted`);
     };
     const read = async () => {

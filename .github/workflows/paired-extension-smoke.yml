@@ -113,6 +113,8 @@ on:
       - 'scripts/paired-chrome-sidebar.mjs'
       - 'scripts/paired-chrome-sidebar-appearance.mjs'
       - 'scripts/paired-chrome-space-theme.mjs'
+      - 'group-sync-options.js'
+      - 'tests/unit/group-sync-options.test.js'
       - 'scripts/paired-chrome-spotlight-appearance.mjs'
       - 'tests/unit/paired-chrome-space-theme.test.js'
       - 'tests/unit/paired-chrome-spotlight-appearance.test.js'

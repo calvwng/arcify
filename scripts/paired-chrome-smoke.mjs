@@ -1266,7 +1266,7 @@ try {
     await step(stepNames[9], async () => {
         const order = (await snapshot()).spaces.map(space => space.id);
         await arcifyOptions.reload({ waitUntil: 'domcontentloaded' });
-        await arcifyOptions.waitForSelector('#syncTabGroups');
+        await arcifyOptions.waitForSelector('#syncTabGroups:not([disabled])');
         assert.equal(await arcifyOptions.$eval('#syncTabGroups', element => element.checked), false);
         await clickUI(arcifyOptions, 'label.toggle-label[for="syncTabGroups"]');
         await poll(() => Promise.all([tab(fixture.sourceA), tab(fixture.sourceB), tab(fixture.alpha)]), tabs => tabs.every(tab => tab.groupId >= 0), 'one-way group projection');

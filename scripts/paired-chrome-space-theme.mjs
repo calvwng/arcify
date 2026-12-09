@@ -143,7 +143,8 @@ export function assertThemeReload(before, after) {
 export function installThemeInputTrace(selector) {
     globalThis.__spaceThemeInput?.dispose();
     const events = [], listen = event => {
-        if (event.target.matches?.(selector)) events.push({ type: event.type, trusted: event.isTrusted, key: event.key || null, value: event.target.value });
+        if (event.target.matches?.(selector)) events.push({ type: event.type, trusted: event.isTrusted, key: event.key || null, value: event.target.value,
+            ...(selector==='#syncTabGroups'?{checked:event.target.checked}:{}) });
     };
     for (const name of ['keydown', 'beforeinput', 'input', 'change']) document.addEventListener(name, listen, true);
     globalThis.__spaceThemeInput = { events, dispose() { for (const name of ['keydown', 'beforeinput', 'input', 'change']) document.removeEventListener(name, listen, true); } };
@@ -267,61 +268,92 @@ export function assertThemeHeaderSaved(before, after, { spaceId, changes }) {
     assert.deepEqual(after, expected, 'Header evidence may edit only exact UUID icon/name metadata and the matching bookmark/native group title.');
 }
 
-// The legacy checkbox saves this complete form, even in a previously sparse profile.
-export const THEME_LEGACY_SYNC_KEYS = ['defaultSpaceName', 'startupLauncherEnabled', 'startupPromptEnabled',
-    'ordinaryFavoriteTabs', 'syncTabGroups', 'invertTabOrder', 'todayNewTabsAtTop', 'showAllOpenTabsInCollapsedFolders', 'colorOverrides', 'debugLoggingEnabled'];
-
-/** Passive receipt for the genuine legacy save, including a new toast mutation. */
-export function installThemeLegacySaveObservation() {
-    globalThis.__themeLegacySave?.dispose();
+// Observe the genuinely dispatched individual Group Sync save. No other
+// synchronized preference is owned by the theme fixture's checkbox action.
+export function installThemeGroupSyncSaveObservation() {
+    globalThis.__themeGroupSyncSave?.dispose();
     const toast = document.querySelector('#saveToast');
     if (!toast) throw Error('The real Settings save toast must exist.');
     const observation = { updates: 0, dispose() { observer.disconnect(); } };
     const observer = new MutationObserver(() => { observation.updates++; });
     observer.observe(toast, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class'] });
-    globalThis.__themeLegacySave = observation;
+    globalThis.__themeGroupSyncSave = observation;
+}
+
+export function assertThemeGroupSyncSave(receipt) {
+    assert(receipt?.wrote && typeof receipt.before==='boolean' && typeof receipt.enabled==='boolean');
+    assert.notEqual(receipt.before,receipt.enabled);
+    assert.equal(Boolean(receipt.beforeSync.syncTabGroups),receipt.before);
+    const changes=receipt.trace.filter(event=>event.type==='change');
+    assert.equal(changes.length,1,'One native checkbox change must own this setting.');
+    assert(receipt.trace.every(event=>event.trusted));
+    assert.equal(changes[0].checked,receipt.enabled,'Trusted change must observe the exact requested checked value.');
+    assert.deepEqual(receipt.sync,{...receipt.beforeSync,syncTabGroups:receipt.enabled},
+        'Group Sync input may write only its own explicit setting.');
 }
 
 /** Real Settings checkbox input. Caller foregrounds this ordinary Settings tab. */
 export async function setThemeGroupSync(page, enabled) {
     assert.equal(typeof enabled, 'boolean');
-    await page.waitForSelector('#syncTabGroups');
+    await page.waitForSelector('#syncTabGroups:not([disabled])');
     await page.waitForFunction(() => Boolean(document.querySelector('#defaultSpaceName')?.value), { polling: 50 });
     const before = await page.$eval('#syncTabGroups', node => node.checked);
+    const beforeSync = await page.evaluate(() => chrome.storage.sync.get(null));
+    assert.equal(Boolean(beforeSync.syncTabGroups),before,'The visible switch must agree with the actual shared setting before input.');
     let trace = [];
     if (before !== enabled) {
         await page.evaluate(installThemeInputTrace, '#syncTabGroups');
-        await page.evaluate(installThemeLegacySaveObservation);
+        await page.evaluate(installThemeGroupSyncSaveObservation);
         await page.click('label.toggle-label[for="syncTabGroups"]');
         trace = await page.evaluate(() => globalThis.__spaceThemeInput.events);
         assert(trace.length && trace.every(event => event.trusted));
         assert(trace.some(event => event.type === 'change'), 'Group sync uses the real checkbox change.');
-        await page.waitForFunction(() => globalThis.__themeLegacySave?.updates > 0 &&
+        await page.waitForFunction(() => globalThis.__themeGroupSyncSave?.updates > 0 &&
             document.querySelector('#saveToast.show .toast-message')?.textContent === 'Settings saved', { polling: 50 });
     }
     assert.equal(await page.$eval('#syncTabGroups', node => node.checked), enabled);
     const sync = await page.evaluate(() => chrome.storage.sync.get(null));
-    assert.equal(sync.syncTabGroups, enabled);
-    return { before, enabled, trace, sync, wrote: before !== enabled };
+    const receipt = { before, enabled, beforeSync, trace, sync, wrote: before !== enabled };
+    if(receipt.wrote)assertThemeGroupSyncSave(receipt);
+    else assert.deepEqual(sync,beforeSync,'A no-op observation must not change sync storage.');
+    return receipt;
 }
 
-/** Cleanup only: undo exactly the keys written by the observed fixture form save. */
-export async function restoreThemeLegacySync(apiPage, original, receipt) {
-    assert(receipt?.wrote && receipt.trace.some(event => event.type === 'change' && event.trusted));
+// Read only an already-open ordinary Settings document, not a replacement.
+export async function readThemeGroupSyncMirror(){
+    const control=document.getElementById('syncTabGroups'),tab=await chrome.tabs.getCurrent();
+    if(location.href!==chrome.runtime.getURL('options.html')||tab?.url!==location.href||tab.incognito!==false
+        ||!Number.isSafeInteger(tab.id)||tab.id<=0||!Number.isSafeInteger(tab.windowId)||tab.windowId<=0)
+        throw Error('Expected an exact ordinary Settings document for Group Sync observation.');
+    return {identity:{id:tab.id,windowId:tab.windowId,url:tab.url,documentStart:performance.timeOrigin},
+        ready:Boolean(control&&!control.disabled),checked:control?.checked??null,
+        stored:Boolean((await chrome.storage.sync.get('syncTabGroups')).syncTabGroups)};
+}
+export function assertThemeGroupSyncMirror(before,after,receipt){
+    assert(before?.ready&&after?.ready);
+    assert(Number.isFinite(before.identity?.documentStart)&&before.identity.documentStart>0);
+    assert.deepEqual(after.identity,before.identity,'Mirror must be the same open Settings tab and document, not a reload.');
+    assert.equal(before.checked,receipt.before);assert.equal(before.stored,receipt.before);
+    assert.equal(after.checked,receipt.enabled);assert.equal(after.stored,receipt.enabled);
+    return {before,after,observedChange:receipt.wrote};
+}
+
+/** Cleanup only: restore exact original presence/value of the one observed key. */
+export async function restoreThemeGroupSync(apiPage, original, receipt) {
+    assertThemeGroupSyncSave(receipt);
     const current = await apiPage.evaluate(() => chrome.storage.sync.get(null));
     assert.deepEqual(current, receipt.sync, 'Refuse cleanup after an unowned sync change.');
-    const set = {}, remove = [];
-    for (const key of THEME_LEGACY_SYNC_KEYS) {
-        assert(Object.hasOwn(receipt.sync, key), `Observed form save is missing ${key}.`);
-        if (Object.hasOwn(original, key)) set[key] = original[key]; else remove.push(key);
-    }
-    await apiPage.evaluate(async ({ expected, set, remove }) => {
+    const withoutGroup = ({syncTabGroups,...settings})=>settings;
+    assert.deepEqual(withoutGroup(current),withoutGroup(original),'No unrelated setting belongs to the Group Sync fixture cleanup.');
+    const present=Object.hasOwn(original,'syncTabGroups'),value=original.syncTabGroups;
+    await apiPage.evaluate(async ({ expected, present, value }) => {
         const live = await chrome.storage.sync.get(null);
         const canonical = value => JSON.stringify(Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))));
         if (canonical(live) !== canonical(expected)) throw Error('Sync changed before exact fixture restoration.');
-        if (Object.keys(set).length) await chrome.storage.sync.set(set);
-        if (remove.length) await chrome.storage.sync.remove(remove);
-    }, { expected: current, set, remove });
+        if(present&&live.syncTabGroups!==value)await chrome.storage.sync.set({syncTabGroups:value});
+        else if(!present&&Object.hasOwn(live,'syncTabGroups'))await chrome.storage.sync.remove('syncTabGroups');
+    }, { expected: current, present, value });
+    assert.deepEqual(await apiPage.evaluate(()=>chrome.storage.sync.get(null)),original,'Group Sync cleanup must restore every original key and exact value.');
 }
 
 export function assertThemeFixtureRestored(before, after, spaceId) {
@@ -355,7 +387,7 @@ export async function restoreThemeLastTabs(apiPage, originalSpaces) {
 /** Explicit fixture cleanup only; never used to make an acceptance assertion pass. */
 export async function restoreThemeNativeFixture(apiPage, original) {
     await apiPage.evaluate(async ({ groups, tabs, projection }) => {
-        if ((await chrome.storage.sync.get('syncTabGroups')).syncTabGroups !== false) throw Error('Disable sync through Settings before native fixture cleanup.');
+        if (Boolean((await chrome.storage.sync.get('syncTabGroups')).syncTabGroups)) throw Error('Disable sync through Settings before native fixture cleanup.');
         const liveGroups = await chrome.tabGroups.query({}), liveTabs = await chrome.tabs.query({});
         for (const group of groups) if (!liveGroups.some(item => item.id === group.id && item.windowId === group.windowId)) throw Error(`Original native group disappeared: ${group.id}`);
         for (const tab of tabs) if (!liveTabs.some(item => item.id === tab.id && item.windowId === tab.windowId && item.url === tab.url && item.pinned === tab.pinned)) throw Error(`Original native tab identity changed: ${tab.id}`);
@@ -560,10 +592,27 @@ export async function exerciseSpaceTheme({ apiPage, nativeSidebar, newTabPage, u
     };
     const selection = async () => ({ rendered: await native.page.evaluate(readNativeSidebarRender), authoritative: await snapshot(windowId), state: await read(),
         activeRows: await native.page.$$eval('.space.active .tab.active[data-tab-id]', nodes => nodes.map(node => Number(node.dataset.tabId))) });
-    const setSync = async (page, enabled) => {
+    const setSync = async (page, enabled, { requireMirror=false }={}) => {
+        // Observe another already-open normal Settings document before the
+        // one real input, without activating it or creating a new observer tab.
+        const mirror=page===apiPage?settings?.page:apiPage;
+        if(requireMirror)assert(mirror&&!mirror.isClosed(),'Main Group Sync proof requires the other existing Settings document.');
+        let beforeMirror=null;
+        if(mirror&&!mirror.isClosed())beforeMirror=await poll(()=>mirror.evaluate(readThemeGroupSyncMirror),
+            value=>value.ready&&value.checked===value.stored,'existing mirror begins with its actual shared setting');
         const receipt = await setThemeGroupSync(page, enabled);
         if (receipt.wrote) lastSyncSave = receipt;
-        await checkpoint('legacy-sync-save', { receipt });
+        let mirrorObservation=null;
+        if(beforeMirror){
+            const after=await poll(async()=>{
+                assert(!mirror.isClosed(),'Existing Group Sync mirror disappeared during input.');
+                const value=await mirror.evaluate(readThemeGroupSyncMirror);
+                assert.deepEqual(value.identity,beforeMirror.identity,'Existing Group Sync mirror document changed.');
+                return value;
+            },value=>value.ready&&value.checked===enabled&&value.stored===enabled,'same open Settings document observes the shared Group Sync value');
+            mirrorObservation=assertThemeGroupSyncMirror(beforeMirror,after,receipt);
+        }
+        await checkpoint('group-sync-save', { receipt, mirror:mirrorObservation });
         return receipt;
     };
     const setMode = async mode => {
@@ -625,7 +674,7 @@ export async function exerciseSpaceTheme({ apiPage, nativeSidebar, newTabPage, u
         await poll(() => apiPage.evaluate(ids => chrome.tabs.query({}).then(tabs => tabs.filter(tab => ids.includes(tab.id)).map(tab => ({ id: tab.id, status: tab.status }))), ownedTabs), tabs => tabs.length === ownedTabs.length && tabs.every(tab => tab.status === 'complete'), 'owned fixture pages finish loading before theme baselines');
         // Explicit test setup: native compatibility must use a real target group,
         // even when the preceding case left projection disabled.
-        await ui(settings.page, 'Enable native group sync for exact theme fixture Space', () => setSync(settings.page, true));
+        await ui(settings.page, 'Enable native group sync for exact theme fixture Space', () => setSync(settings.page, true,{requireMirror:true}));
         const projected = await poll(read, state => accepted(value => assertThemeNativeProjection(value, { spaceId: target.id, windowId }), state), 'real target-window native group and owned members');
         await checkpoint('native-projection-required', { projection: assertThemeNativeProjection(projected, { spaceId: target.id, windowId }) });
         await selectTarget();
@@ -795,7 +844,7 @@ export async function exerciseSpaceTheme({ apiPage, nativeSidebar, newTabPage, u
             async () => { // Exact-owned fixture cleanup, not acceptance input or broad storage replacement.
                 const cleanup = await newTabPage(`chrome-extension://${arcifyId}/options.html`, windowId); ownedTabs.push(cleanup.tab.id);
                 await ui(cleanup.page, 'Pause native sync while removing exact owned theme fixture data', () => setSync(cleanup.page, false));
-                await poll(() => cleanup.page.evaluate(() => chrome.storage.sync.get('syncTabGroups')), data => data.syncTabGroups === false, 'cleanup sync is disabled');
+                await poll(() => cleanup.page.evaluate(() => chrome.storage.sync.get('syncTabGroups')), data => !Boolean(data.syncTabGroups), 'cleanup sync is disabled');
                 for (const favoriteId of ownedFavorites) await requestScopedFavorite(cleanup.page, windowId, 'remove', { favoriteId });
                 await ui(cleanup.page, 'Restore prior profile appearance mode and header size', async () => { await chooseThemeMode(cleanup.page, original.appearance?.themeMode || 'system'); await setAppearanceControl(cleanup.page, 'spaceHeaderSize', original.appearance?.spaceHeaderSize || 16); });
                 await poll(() => cleanup.page.evaluate(() => chrome.storage.local.get('sidebarAppearance')), data => data.sidebarAppearance?.themeMode === (original.appearance?.themeMode || 'system') && data.sidebarAppearance?.spaceHeaderSize === (original.appearance?.spaceHeaderSize || 16), 'cleanup appearance writes finish before closing the owned page');
@@ -807,7 +856,7 @@ export async function exerciseSpaceTheme({ apiPage, nativeSidebar, newTabPage, u
             async () => { if (beforeFixture) {
                 await restoreThemeNativeFixture(apiPage, beforeFixture);
                 await ui(apiPage, 'Restore original native group sync setting', async () => { await apiPage.reload({ waitUntil: 'domcontentloaded' }); await setSync(apiPage, beforeFixture.sync.syncTabGroups === true); });
-                if (lastSyncSave) await restoreThemeLegacySync(apiPage, beforeFixture.sync, lastSyncSave);
+                if (lastSyncSave) await restoreThemeGroupSync(apiPage, beforeFixture.sync, lastSyncSave);
                 // Restore focus after the explicit settings/cleanup operations.
                 await apiPage.evaluate(async ({ activeTabs, focusedWindowId }) => { for (const id of activeTabs) await chrome.tabs.update(id, { active: true }); if (focusedWindowId !== undefined) await chrome.windows.update(focusedWindowId, { focused: true }); }, original);
                 await restoreThemeLastTabs(apiPage, beforeFixture.spaces);
