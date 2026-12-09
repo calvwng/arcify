@@ -161,7 +161,7 @@ function originalLittleArcWorkflowBytes(workflow) {
         .replace("      - 'tests/unit/paired-chrome-move-drag-wiring.test.js'\n", '')
         .replace("      - 'docs/move-drag-paired-ci.md'\n", '')
         .replace(dispatchInput, '').replaceAll(`    if: ${legacyGate}\n`, '').replace(/\n$/, '')
-        .replaceAll('c3e4e4d374136e608d447716c0321b32b2aa8cfb', 'c13511fd36d56358156c10336b8961b7ef95d5bc');
+        .replaceAll('c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f', 'c13511fd36d56358156c10336b8961b7ef95d5bc');
     return restored;
 }
 
@@ -217,7 +217,7 @@ test('all paired scopes use the same exact reconciled companion pin and retain a
     const littleArcPin = source.match(/const PINNED_LITTLE_ARC_SPOTLIGHT = '([0-9a-f]{40})';/)?.[1];
     assert(littleArcPin, 'Little Arc must have a reviewed literal full commit ID, never a placeholder or a mutable branch.');
     assert.equal(littleArcPin, legacyPin);
-    assert.equal(legacyPin, 'c3e4e4d374136e608d447716c0321b32b2aa8cfb');
+    assert.equal(legacyPin, 'c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f');
     for (const name of legacyJobNames) {
         assert.equal(jobSource(name).match(/repository: calvwng\/arcify-spotlight\n          ref: (.*)/)?.[1], legacyPin);
         assert(jobSource(name).includes(littleArcPin));

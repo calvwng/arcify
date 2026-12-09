@@ -204,7 +204,7 @@ function actualOptionsEditor(f){
     const document={...eventTarget(),getElementById:id=>elements[id],querySelectorAll:selector=>selector==='.color-reset-btn'?[reset]:[],
         createElement:()=>({}),documentElement:{dataset:{},style:{}},defaultView:view};
     const context={document,chrome:{...f.api,runtime:{sendMessage:async()=>({success:true})}},mountGroupSyncPreference,
-        mountStartupPromptDiagnostic(){},mountRecoveryVisibility(){},mountGroupProjectionStatus(){},mountFavoriteRestartDiagnostics(){},
+        mountStartupPromptDiagnostic(){},mountRecoveryVisibility(){},mountGroupProjectionStatus(){},mountFavoriteRestartDiagnostics(){},mountSavedLinksInventory(){},
         Utils:{getTodayOrderInverted:async()=>{await hooks.legacyRead?.();return false;},getSettings:async()=>{
             const snapshot={defaultSpaceName:'Home',autoArchiveIdleMinutes:360,...structuredClone(f.values)};
             await hooks.settingsRead?.();return snapshot;

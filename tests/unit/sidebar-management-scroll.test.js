@@ -23,15 +23,19 @@ Object.defineProperty(window.HTMLSelectElement.prototype, 'value', {
     set(value) { for (const option of this.querySelectorAll('option')) option.toggleAttribute('selected', option.value === value); }
 });
 function contentRows(content) { return [...(content?.querySelectorAll('.tab') || [])]; }
-const scrollWrites = [];
+const scrollWrites = [], scrollWriteObservers = new Set();
 Object.defineProperties(window.HTMLElement.prototype, {
     scrollHeight: { get() { return contentRows(this).length * 30; } },
     clientHeight: { get() { return 210; } },
     scrollTop: {
         get() { return Math.min(this._scrollTop || 0, Math.max(0, this.scrollHeight - this.clientHeight)); },
         set(value) {
+            const before = this.scrollTop;
             this._scrollTop = Math.max(0, Math.min(value, Math.max(0, this.scrollHeight - this.clientHeight)));
-            if (this.matches('.space.active .space-content')) scrollWrites.push(this._scrollTop);
+            if (this.matches('.space.active .space-content')) {
+                scrollWrites.push(this._scrollTop);
+                for (const observe of scrollWriteObservers) observe(this,before,this.scrollTop);
+            }
         }
     }
 });
@@ -69,7 +73,7 @@ const area = (state, areaName) => ({ async get(keys) {
     const oldValue = structuredClone(state[key]); delete state[key];
     await onChanged.emit({ [key]: { oldValue } }, areaName);
 } });
-let beforeTree, beforeRemove, sessionEcho;
+let beforeTree, beforeQuery, beforeRemove, sessionEcho;
 const metadataRequests = [];
 Object.assign(globalThis, { window, document, Event: window.Event, Node: window.Node,
     localStorage: { getItem() { return null; }, setItem() {} },
@@ -105,7 +109,7 @@ globalThis.chrome = {
     storage: { onChanged, local: area(local, 'local'), sync: area({ invertTabOrder: false }, 'sync'), session: area(session, 'session') },
     windows: { getCurrent(_options, callback) { callback?.({ id: 10 }); return Promise.resolve({ id: 10 }); } },
     tabs: { ...Object.fromEntries(['onActivated', 'onCreated', 'onUpdated', 'onRemoved', 'onAttached', 'onDetached', 'onMoved'].map(name => [name, listeners()])),
-        async query(query) { return structuredClone(tabs.filter(tab => (!query.windowId || tab.windowId === query.windowId) && (!query.active || tab.active))); },
+        async query(query) { if(beforeQuery)await beforeQuery(query); return structuredClone(tabs.filter(tab => (!query.windowId || tab.windowId === query.windowId) && (!query.active || tab.active))); },
         async get(id) { return structuredClone(tabs.find(tab => tab.id === id)); },
         async remove(id) { tabs.splice(tabs.findIndex(tab => tab.id === id), 1); await beforeRemove?.(id); await chrome.tabs.onRemoved.emit(id, { windowId: 10 }); },
         async update(id, properties) { Object.assign(tabs.find(tab => tab.id === id), properties); return this.get(id); }
@@ -114,7 +118,7 @@ globalThis.chrome = {
         ...Object.fromEntries(['onMoved', 'onRemoved', 'onChanged'].map(name => [name, listeners()])),
         async get(id) { return structuredClone([...folders, ...bookmarks].filter(node => node.id === id)); },
         async search({ title }) { return structuredClone(folders.filter(node => node.title === title)); },
-        async getChildren(id) { await beforeTree?.(); return structuredClone([...folders, ...bookmarks].filter(node => node.parentId === id)); },
+        async getChildren(id) { await beforeTree?.(id); return structuredClone([...folders, ...bookmarks].filter(node => node.parentId === id)); },
         async remove(id) {
             const [node] = bookmarks.splice(bookmarks.findIndex(node => node.id === id), 1);
             await chrome.bookmarks.onRemoved.emit(id, { parentId: node.parentId, node });
@@ -399,20 +403,85 @@ test(`external route admission ${mode} only reveals with current authority and o
         await wait(240);
     }
 });
-for(const mode of ['latest known B after revoke','direct Space click with session echo'])
+// Observe consequences of the real route rather than assume a fixed sleep
+// is enough to finish the asynchronous bookmark read, fragment commit and
+// zero-delay active-row reveal. Deadlines below report missing evidence.
+const signal = () => { let resolve; const promise=new Promise(r=>{resolve=r;});return {promise,resolve}; };
+async function milestone(work,label) {
+    let timer;
+    try {
+        return await Promise.race([work,new Promise((_,reject)=>{
+            timer=setTimeout(()=>reject(new Error('Did not observe '+label)),3500);
+        })]);
+    } finally { clearTimeout(timer); }
+}
+function watchDom(predicate) {
+    const seen=signal(),check=()=>{if(predicate())seen.resolve();};
+    const observer=new window.MutationObserver(check);
+    observer.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
+    check();
+    return {promise:seen.promise,stop:()=>observer.disconnect()};
+}
+function watchExactReveal(spaceId,tabId) {
+    const seen=signal(),receipts=[];
+    const observe=(viewport,before,after)=>{
+        if(viewport.closest('.space')?.dataset.spaceId!==spaceId || before===after)return;
+        const target=viewport.querySelector(`.tab[data-tab-id="${tabId}"].active`);
+        if(!target)return;
+        const delta=after-before,rect=target.getBoundingClientRect(),view=viewport.getBoundingClientRect();
+        const wasOutside=rect.top+delta<view.top || rect.bottom+delta>view.bottom;
+        // A scroll write is not itself a reveal: the exact active row must
+        // move from outside to fully inside this destination viewport.
+        if(wasOutside && rect.top>=view.top && rect.bottom<=view.bottom){
+            const receipt={spaceId,tabId,before,after};receipts.push(receipt);seen.resolve(receipt);
+        }
+    };
+    scrollWriteObservers.add(observe);
+    return {promise:seen.promise,receipts,stop:()=>scrollWriteObservers.delete(observe)};
+}
+const taskTurn=()=>new Promise(resolve=>setTimeout(resolve,0));
+
+for(const mode of ['latest known B after revoke','direct Space click with session echo','latest known B after revoke with a held destination read'])
 test(`${mode} reveals the exact B-owned offscreen row once`,async()=>{
     await activate(1);
     const prior=structuredClone(storedSpaces),binding=local.pinnedTabStatesById[1],oldSelection=structuredClone(session.activeSpaces);
     const extras=Array.from({length:24},(_,i)=>({id:300+i,windowId:10,active:false,pinned:false,title:'Beta '+i,url:'https://beta.test/'+i}));
+    const reveal=watchExactReveal('beta',1);
+    const cleanups=[reveal.stop]; let releaseTree,releaseQuery;
     folders.push({id:'q',title:'Beta',parentId:'root'}); tabs.push(...extras);
     try {
+        // Negative observer control: reveal the old Alpha-owned row by a
+        // manual scroll; a successful observation must name Beta instead.
+        const alpha=content(),previousScroll=alpha.scrollTop,oldRow=live(1);
+        assert(oldRow?.classList.contains('active'));
+        alpha.scrollTop=700;
+        assert(oldRow.getBoundingClientRect().bottom<alpha.getBoundingClientRect().top);
+        alpha.scrollTop=0;
+        assert(oldRow.getBoundingClientRect().top>=alpha.getBoundingClientRect().top &&
+            oldRow.getBoundingClientRect().bottom<=alpha.getBoundingClientRect().bottom);
+        assert.equal(reveal.receipts.length,0);
+        alpha.scrollTop=previousScroll;
+
         delete local.pinnedTabStatesById[1];
         storedSpaces[0].spaceBookmarks=storedSpaces[0].spaceBookmarks.filter(id=>id!==1);
         storedSpaces.push({id:'beta',name:'Beta',color:'blue',bookmarkFolderId:'q',lastTab:1,spaceBookmarks:[],temporaryTabs:[...extras.map(t=>t.id),1]});
+        const prepared=watchDom(()=>document.querySelector('.space.active')?.dataset.spaceId==='alpha' &&
+            document.querySelector('#spaceSwitcher button[data-space-id="beta"]') && !live(1));
+        cleanups.push(prepared.stop);
         await onChanged.emit({spaces:{newValue:structuredClone(storedSpaces)}},'local');
-        await wait(240);
+        await milestone(prepared.promise,'the exact Alpha membership change and Beta chip');
+        prepared.stop();
         assert.equal(document.querySelector('.space.active').dataset.spaceId,'alpha');
-        if(mode==='latest known B after revoke'){
+
+        let heldRead;
+        if(mode.includes('held destination')){
+            heldRead=signal();releaseTree=signal();
+            beforeTree=async id=>{
+                if(id!=='q')return;
+                beforeTree=null;heldRead.resolve();await releaseTree.promise;
+            };
+        }
+        if(mode.startsWith('latest known B after revoke')){
             await onChanged.emit({activeSpaces:{oldValue:{10:'alpha'},newValue:{10:'beta'}}},'session');
             await onChanged.emit({activeSpaces:{oldValue:{10:'beta'},newValue:{}}},'session');
             await onChanged.emit({activeSpaces:{oldValue:{},newValue:{10:'beta'}}},'session');
@@ -422,25 +491,59 @@ test(`${mode} reveals the exact B-owned offscreen row once`,async()=>{
             const chip=document.querySelector('#spaceSwitcher button[data-space-id="beta"]');
             assert(chip);chip.dispatchEvent(new window.Event('click',{bubbles:true}));
         }
-        await wait(320);
+        if(heldRead){
+            await milestone(heldRead.promise,'the exact destination bookmark-tree read');
+            assert.equal(reveal.receipts.length,0,'a pending read or logical selection is not a reveal');
+            releaseTree.resolve();
+        }
+        const observed=await milestone(reveal.promise,'the exact offscreen Beta-owned row becoming visible');
+        assert.equal(observed.tabId,1);assert.equal(observed.spaceId,'beta');
+        assert.equal(reveal.receipts.length,1);
         assert.equal(document.querySelector('.space.active').dataset.spaceId,'beta');
         assert(live(1), 'the final exactly owned active row is mounted');
         assert(live(1).getBoundingClientRect().bottom <= content().clientHeight, 'genuine navigation reveals the offscreen active tab');
+
         content().scrollTop=120;
+        assert(live(1).getBoundingClientRect().top>content().clientHeight);
+        const trace=scrollWrites.length,passiveTitle='Observed passive Beta repaint';
+        // Make the passive onMoved repaint itself observable by changing what
+        // the next native read returns. No title event or activation is sent.
+        extras[0].title=passiveTitle;
+        const afterPaint=signal();releaseQuery=signal();
+        beforeQuery=async query=>{
+            if(query?.active && query.currentWindow && live(extras[0].id)?.querySelector('.tab-title-display')?.textContent===passiveTitle){
+                beforeQuery=null;afterPaint.resolve();await releaseQuery.promise;
+            }
+        };
         const unchangedRoute={oldValue:{10:'beta',20:'other-A'},newValue:{10:'beta',20:'other-B'}};
         await onChanged.emit({activeSpaces:unchangedRoute},'session');
         await chrome.tabs.onMoved.emit(300,{windowId:10,fromIndex:1,toIndex:2});
-        await wait(240);
+        await milestone(afterPaint.promise,'the passive repaint and its post-fragment native active query');
+        assert.equal(content().scrollTop,120);
+        releaseQuery.resolve();
+        // Complete the already observed render and its scheduled reveal-task
+        // boundary, not an arbitrary duration for a repaint that may not run.
+        await taskTurn();await taskTurn();
         assert.equal(content().scrollTop,120,'unrelated storage and a later passive repaint may not reuse a consumed reveal');
+        assert(live(1).getBoundingClientRect().top>content().clientHeight);
+        assert.equal(reveal.receipts.length,1,'the route produces exactly one visible reveal');
+        assert(scrollWrites.slice(trace).every(top=>top===120),'no transient passive scroll jump');
     } finally{
+        beforeTree=null;beforeQuery=null;releaseTree?.resolve();releaseQuery?.resolve();
+        cleanups.forEach(stop=>stop());
         sessionEcho=false;session.activeSpaces=oldSelection;
         storedSpaces=prior;
         local.pinnedTabStatesById[1]=binding;
         tabs.splice(tabs.length-extras.length,extras.length);
         folders.pop();
-        await onChanged.emit({activeSpaces:{oldValue:{10:'beta'},newValue:{10:'alpha'}}},'session');
-        await onChanged.emit({spaces:{newValue:structuredClone(storedSpaces)}},'local');
-        await wait(240);
+        const restored=watchDom(()=>document.querySelector('.space.active')?.dataset.spaceId==='alpha' &&
+            !document.querySelector('#spaceSwitcher button[data-space-id="beta"]') && live(1)?.classList.contains('active'));
+        try{
+            await onChanged.emit({activeSpaces:{oldValue:{10:'beta'},newValue:{10:'alpha'}}},'session');
+            await onChanged.emit({spaces:{newValue:structuredClone(storedSpaces)}},'local');
+            await milestone(restored.promise,'the original Alpha state after cleanup');
+            await taskTurn();await taskTurn();
+        }finally{restored.stop();}
     }
 });
 

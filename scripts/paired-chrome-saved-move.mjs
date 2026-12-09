@@ -266,6 +266,13 @@ export function assertSavedMoveTrace(events, { bookmarkIds, destinationId, folde
     }
     if (bookmarkIds.length > 1) assert.deepEqual(events.filter(event => event.type === 'click' && event.ctrl && event.bookmarkId).map(event => event.bookmarkId), bookmarkIds);
 }
+export function assertSavedFolderCopyTrace(events, { bookmarkId, expected, clipboard }) {
+    assert(events.every(event => event.trusted), 'Copied-folder input must be genuine.');
+    const contexts = events.filter(event => event.type === 'contextmenu');
+    assert.equal(contexts.length, 1); assert.equal(contexts[0].bookmarkId, bookmarkId); assert.equal(contexts[0].folder, true);
+    assert.equal(events.filter(event => event.type === 'click' && event.action === 'copyAllFolderLinks').length, 1);
+    assert.deepEqual(clipboard, { value: expected, events: [{ trusted: true, text: expected }] }, 'Require genuine multiline clipboard paste, not a synthetic value.');
+}
 export function installSavedMoveBookmarkTrace() {
     globalThis.__savedMoveBookmarks = [];
     for (const [name, type] of [['onCreated', 'created'], ['onRemoved', 'removed'], ['onChanged', 'changed'], ['onMoved', 'moved']])
@@ -424,6 +431,38 @@ export async function exerciseSavedMove({ apiPage, nativeSidebar, newTabPage, op
             `.space.active[data-space-id="${source.id}"] .tab[data-bookmark-id="${pins.active.id}"][data-tab-id="${copies.active[0]}"]`, [],
             observation => checkpoint('saved-activation-click', { observation })));
         await poll(read, state => state.tabs.find(tab => tab.id === copies.active[0])?.active && state.tabs.find(tab => tab.id === copies.active[1])?.active && state.activeSpaceId === source.id, 'both exact saved linked copies active in their own windows');
+        // A copy of the saved folder is read-only on the same authenticated
+        // native sidebar. Clipboard inspection uses actual paste while keeping
+        // the current content tab and fixture bookmarks untouched.
+        const beforeCopy = await read(), copyTraceStart = await native.page.evaluate(() => globalThis.__savedMoveTrace.length);
+        await apiPage.evaluate(() => { globalThis.__savedMoveBookmarks.length = 0; globalThis.__todayMoveNativeTrace.events.length = 0; });
+        await input('Open exact saved folder Copy All Links menu', () => rightClickSavedMoveRow(native.page, pins.folder.id, true,
+            observation => checkpoint('saved-folder-copy-context-input', observation)));
+        const copyItem = '#folder-context-menu [data-action="copyAllFolderLinks"]';
+        await input('Copy the exact saved folder links once', () => clickFreshResult(timeout => native.page.waitForSelector(copyItem, { visible: true, timeout }),
+            observation => checkpoint('saved-folder-copy-menu-input', observation)));
+        await native.page.waitForFunction(() => document.getElementById('favoritesDropNotice')?.textContent.includes('Copied 3 web links.'), { polling: 50 });
+        const clipboard = await input('Paste actual multiline copied links to a disposable probe', async () => {
+            await native.page.evaluate(() => {
+                const field = document.createElement('textarea'); field.id = 'pairedFolderCopyProbe'; field.setAttribute('aria-label', 'Synthetic saved folder paste probe');
+                Object.assign(field.style, { position: 'fixed', bottom: '4px', right: '4px', width: '120px', height: '60px', zIndex: '99999' });
+                document.body.append(field); globalThis.__pairedFolderCopyPaste = [];
+                field.addEventListener('paste', event => globalThis.__pairedFolderCopyPaste.push({ trusted: event.isTrusted, text: event.clipboardData.getData('text/plain') }));
+            });
+            try {
+                await native.page.focus('#pairedFolderCopyProbe'); await native.page.keyboard.down('Control');
+                try { await native.page.keyboard.press('KeyV'); } finally { await native.page.keyboard.up('Control'); }
+                return await native.page.evaluate(() => ({ value: document.getElementById('pairedFolderCopyProbe').value, events: globalThis.__pairedFolderCopyPaste }));
+            } finally { await native.page.evaluate(() => { document.getElementById('pairedFolderCopyProbe')?.remove(); delete globalThis.__pairedFolderCopyPaste; }); }
+        });
+        const copiedExpected = [pins['nested-first'].url, pins['nested-closed'].url, pins['nested-last'].url];
+        if (inverted) copiedExpected.reverse();
+        const copyTrace = await native.page.evaluate(start => globalThis.__savedMoveTrace.slice(start), copyTraceStart);
+        assertSavedFolderCopyTrace(copyTrace, { bookmarkId: pins.folder.id, expected: copiedExpected.join('\n'), clipboard });
+        const afterCopy = await read(); assertSavedMoveUnchanged(beforeCopy, afterCopy);
+        const copyBookmarkEvents = await apiPage.evaluate(() => globalThis.__savedMoveBookmarks), copyNativeEvents = await apiPage.evaluate(() => globalThis.__todayMoveNativeTrace.events);
+        assert.deepEqual(copyBookmarkEvents, []); assertTodayMoveNativeQuiet(copyNativeEvents);
+        await checkpoint('saved-folder-copy', { before: beforeCopy, after: afterCopy, trace: copyTrace, clipboard, bookmarkEvents: copyBookmarkEvents, nativeEvents: copyNativeEvents });
         const beforeCancel = await read(); await picker(pins.closed.id);
         await input('Back from saved destination chooser', () => native.page.click(`${savedMoveMenu(false)} [data-action="backToTabMenu"]`));
         await native.page.waitForSelector(savedMoveAction(false), { visible: true }); await clear(); assertSavedMoveUnchanged(beforeCancel, await read());

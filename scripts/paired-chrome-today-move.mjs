@@ -192,6 +192,13 @@ export function assertTodayMoveTrace(events, { tabIds, contextTabId, destination
     assert(events.every(event => event.trusted), 'Synthetic input cannot satisfy the positive Move evidence.');
 }
 
+// The measured point and mouse attempt cannot alone prove which row actually
+// received the native click. The existing passive trace supplies that receipt.
+export function assertFirstTodaySourceClickTrace(events, tabId) {
+    assert.deepEqual(events, [{ type: 'click', trusted: true, tabId, action: null, spaceId: null, ctrl: false, key: null }],
+        'First Today activation needs exactly one trusted plain click on the intended row');
+}
+
 export function installTodayMoveTrace() {
     globalThis.__todayMoveTrace = [];
     for (const type of ['click', 'contextmenu', 'keydown']) document.addEventListener(type, event => {
@@ -249,6 +256,139 @@ export async function waitForTodayMoveSpaceSelection({ read, poll, spaceId, wind
         const identity = JSON.stringify({ rendered: nativeSidebarRenderIdentity(rendered), target });
         const stable = identity === previous; previous = identity; return stable;
     }, 'authoritative and native rendered Space selection with a stable exact Space chip before input');
+}
+
+// Fixture-only readiness for the first Today activation after a native Space
+// selection. The original selected-chip poll did not prove the target row
+// survived the ensuing renderer replacement.
+export const todayMoveSourceSelector = (spaceId, tabId) =>
+    '#spacesList > .space.active[data-space-id=' + JSON.stringify(spaceId) + '] [data-tab-type="temporary"] .tab[data-tab-id=' + JSON.stringify(String(tabId)) + ']';
+
+export function readTodayMoveSourceGeometry(source, { selector, point }) {
+    const probe = globalThis.__todayMoveSourceIdentity ||= { nodes: new WeakMap(), sequence: 0 };
+    const describe = node => {
+        if (!node) return null;
+        if (!probe.nodes.has(node)) probe.nodes.set(node, ++probe.sequence);
+        const style = getComputedStyle(node);
+        return { nodeId: probe.nodes.get(node), tabId: node.dataset.tabId ?? null,
+            row: node.classList.contains('tab'), bookmarkId: node.dataset.bookmarkId ?? null,
+            connected: node.isConnected, spaceId: node.closest('.space')?.dataset.spaceId ?? null,
+            section: node.closest('[data-tab-type]')?.dataset.tabType ?? null,
+            display: style.display, visibility: style.visibility, opacity: style.opacity, pointerEvents: style.pointerEvents,
+            rects: [...node.getClientRects()].map(({ x, y, width, height }) => ({ x, y, width, height })) };
+    };
+    const matches = [...document.querySelectorAll(selector)], hit = point ? document.elementFromPoint(point.x, point.y) : null;
+    return { visibility: document.visibilityState,
+        activeSpaces: [...document.querySelectorAll('#spacesList > .space.active')].map(node => node.dataset.spaceId),
+        source: describe(source), current: describe(matches[0]), count: matches.length,
+        sourceIsCurrent: matches.length === 1 && source === matches[0],
+        ...(point ? { point, pointHitsCurrent: matches.length === 1 && (hit === matches[0] || matches[0].contains(hit)) } : {}) };
+}
+function exactTodaySource(row, tabId) {
+    return row?.row === true && row.tabId === String(tabId) && row.bookmarkId === null;
+}
+function visibleTodaySource(row) {
+    return row?.connected === true && row.display !== 'none' && row.visibility === 'visible' &&
+        Number(row.opacity) > 0 && row.pointerEvents !== 'none' && row.rects.some(rect =>
+            [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) && rect.width >= 1 && rect.height >= 1);
+}
+function currentTodaySource(state, { spaceId, tabId }) {
+    return state?.visibility === 'visible' && state.activeSpaces?.length === 1 && state.activeSpaces[0] === spaceId &&
+        state.count === 1 && exactTodaySource(state.current, tabId) && visibleTodaySource(state.current) &&
+        Number.isSafeInteger(state.current.nodeId) && state.current.nodeId > 0 && state.current.spaceId === spaceId && state.current.section === 'temporary';
+}
+function exactTodaySourceAuthority(snapshot, { spaceId, tabId, windowId }) {
+    if (snapshot?.windowId !== windowId || snapshot.activeSpaceId !== spaceId ||
+        !Array.isArray(snapshot.spaces) || !Array.isArray(snapshot.tabs) ||
+        snapshot.spaces.some(space => !Array.isArray(space?.temporaryTabIds) || !Array.isArray(space?.pinnedTabIds))) return false;
+    const spaces = snapshot.spaces.filter(space => space.id === spaceId);
+    const owners = snapshot.spaces.filter(space => space.temporaryTabIds?.includes(tabId) || space.pinnedTabIds?.includes(tabId));
+    const tabs = snapshot.tabs.filter(tab => tab.id === tabId);
+    return spaces.length === 1 && owners.length === 1 && owners[0] === spaces[0] &&
+        spaces[0].temporaryTabIds.filter(id => id === tabId).length === 1 && !spaces[0].pinnedTabIds.includes(tabId) &&
+        tabs.length === 1 && tabs[0].windowId === windowId && tabs[0].spaceId === spaceId && tabs[0].pinned === false;
+}
+export async function waitForTodayMoveSourceReady({ read, poll, spaceId, tabId, windowId, extensionId }) {
+    const scope = { spaceId, tabId, windowId };
+    let previous = null;
+    return poll(read, state => {
+        const { snapshot, rendered, target } = state;
+        const ready = exactTodaySourceAuthority(snapshot, scope) && nativeSidebarRenderReady(rendered, extensionId) &&
+            rendered.selectedSpaces[0] === spaceId && currentTodaySource(target, scope);
+        if (!ready) { previous = null; return false; }
+        const identity = JSON.stringify({ rendered: nativeSidebarRenderIdentity(rendered), target: target.current });
+        const stable = previous === identity; previous = identity; return stable;
+    }, 'authoritative selected source and stable exact first Today row before input');
+}
+const PRE_INPUT_TODAY_SCROLL = /^Error: Node is detached from document\n    at CdpElementHandle\.assertConnectedElement \(([^)\n]*\/puppeteer-core\/lib\/puppeteer)\/api\/ElementHandle\.js:\d+:\d+\)\n    at async CdpElementHandle\.scrollIntoView \(\1\/cdp\/ElementHandle\.js:\d+:\d+\)\n    at async CdpElementHandle\.<anonymous> \(\1\/api\/ElementHandle\.js:\d+:\d+\)(?:\n|$)/;
+
+// Like the separately reviewed Space-chip readiness fence, use one fresh
+// lookup ONLY with affirmative old detached + unique current exact target.
+// This correction is limited to the observed first-row scroll failure.
+export async function clickExactTodayMoveSourceRow(page, scope, readAuthority, record = async () => {}) {
+    const { spaceId, tabId, windowId } = scope;
+    assert.equal(typeof spaceId, 'string'); assert(spaceId.length > 0);
+    assert(Number.isSafeInteger(tabId) && tabId > 0 && Number.isInteger(windowId));
+    const selector = todayMoveSourceSelector(spaceId, tabId);
+    const evidence = { ...scope, selector, observations: [], mouseClickAttempts: 0 };
+    let element;
+    const observe = async (phase, point) => {
+        const state = await element.evaluate(readTodayMoveSourceGeometry, { selector, point });
+        evidence.observations.push({ phase, ...state }); return state;
+    };
+    const detachedWithReplacement = state => exactTodaySource(state.source, tabId) &&
+        state.source.connected === false && state.sourceIsCurrent === false && currentTodaySource(state, scope);
+    const assertAuthority = async () => assert(exactTodaySourceAuthority(await readAuthority(), scope),
+        'First Today activation requires the same authoritative source and exact tab');
+    try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+            await assertAuthority();
+            // Readiness already used the original poll budget. No new wait
+            // budget is introduced for lookup or the one fresh acquisition.
+            element = await page.$(selector);
+            assert(element, 'Exact first Today row must exist before input');
+            const before = await observe('before-measurement');
+            if (attempt === 0 && detachedWithReplacement(before)) {
+                evidence.observations.at(-1).reacquisition = 'detached-before-measurement';
+                await element.dispose(); element = null; continue;
+            }
+            assert(currentTodaySource(before, scope) && before.sourceIsCurrent && exactTodaySource(before.source, tabId) && visibleTodaySource(before.source),
+                'Exact first Today row must be uniquely connected and visible before input');
+            try { await element.scrollIntoView(); }
+            catch (error) {
+                const stack = typeof error.stack === 'string' ? error.stack : '';
+                if (error.message !== 'Node is detached from document' || !PRE_INPUT_TODAY_SCROLL.test(stack) ||
+                    /Input\.dispatch|Mouse\.click|mouse\.click|CdpMouse/.test(stack)) throw error;
+                let after;
+                try { after = await observe('scroll-failed'); }
+                catch (observationError) {
+                    evidence.observations.push({ phase: 'scroll-failed-observation-unavailable',
+                        preInputVerified: true, error: { message: error.message, stack }, observationError: observationError.message });
+                    throw error;
+                }
+                evidence.observations.at(-1).error = { message: error.message, stack };
+                evidence.observations.at(-1).preInputVerified = true;
+                if (attempt !== 0 || !detachedWithReplacement(after)) throw error;
+                evidence.observations.at(-1).reacquisition = 'detached-after-pre-input-scroll-failure';
+                await element.dispose(); element = null; continue;
+            }
+            const point = await element.clickablePoint(); // Any point failure is fatal; no retry.
+            assert(Number.isFinite(point.x) && Number.isFinite(point.y), 'Today row click needs finite coordinates');
+            await assertAuthority();
+            const measured = await observe('before-input', point);
+            assert(currentTodaySource(measured, scope) && measured.sourceIsCurrent && measured.pointHitsCurrent,
+                'Measured exact first Today row changed before input');
+            evidence.mouseClickAttempts++;
+            await page.mouse.click(point.x, point.y);
+            evidence.status = 'clicked'; return evidence;
+        }
+        throw new Error('First Today row readiness ended without input');
+    } catch (error) {
+        evidence.status = 'failed'; evidence.error = error.message; throw error;
+    } finally {
+        try { await record(structuredClone(evidence)); }
+        finally { await element?.dispose(); }
+    }
 }
 
 export function assertTodayMoveHelperClosed(state, closedHelper) {
@@ -393,9 +533,18 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
         const searchSurface = await spotlight.page.evaluate(watchTodayInvalidation, { windowId, peerId: arcifyId });
         native = await nativeSidebar(); await native.page.evaluate(installTodayMoveTrace); await apiPage.evaluate(installTodayMoveNativeTrace);
         await input('Choose source Space for native Move', () => native.page.click(`#spaceSwitcher button[data-space-id="${source.id}"]`));
-        await poll(() => native.page.evaluate(readNativeSidebarRender), state => state.selectedSpaces[0] === source.id, 'native source Space rendered');
+        const sourceScope = { spaceId: source.id, tabId: seed[0], windowId };
+        const sourceReady = await waitForTodayMoveSourceReady({ ...sourceScope, extensionId: arcifyId, poll,
+            read: async () => ({ snapshot: await snapshot(windowId), rendered: await native.page.evaluate(readNativeSidebarRender),
+                target: await native.page.evaluate(readTodayMoveSourceGeometry, null, { selector: todayMoveSourceSelector(source.id, seed[0]) }) }) });
+        await checkpoint('first-source-row-ready', { sourceReady });
+        const firstSourceTraceStart = await native.page.evaluate(() => globalThis.__todayMoveTrace.length);
         // This is a real native panel click, so the content tab remains active while its menu is used.
-        await input('Activate the exact Today source page', () => native.page.click(todayRow(seed[0])));
+        await input('Activate the exact Today source page', () => clickExactTodayMoveSourceRow(native.page, sourceScope,
+            () => snapshot(windowId), observation => checkpoint('first-source-row-click', { observation })));
+        const firstSourceTrace = await native.page.evaluate(start => globalThis.__todayMoveTrace.slice(start), firstSourceTraceStart);
+        await checkpoint('first-source-row-trusted-receipt', { trace: firstSourceTrace });
+        assertFirstTodaySourceClickTrace(firstSourceTrace, seed[0]);
         await poll(read, state => state.tabs.find(tab => tab.id === seed[0])?.active && state.activeSpaceId === source.id, 'exact source content tab active');
         const beforeCancel = await read(); await picker(seed[0]);
         await input('Back from destination chooser', () => native.page.click('#tab-context-menu [data-action="backToTabMenu"]'));

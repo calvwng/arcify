@@ -78,8 +78,8 @@ test('save wait observes the actual UI queue and final exact value, not an earli
         assert.equal(polls, 3); assert.equal(receipt.stored.spaceHeaderSize, 16);
     } finally { Object.assign(globalThis, previous); }
 });
-function syncFixture(sparse=false) {
-    const original = { ...(sparse?{}:{syncTabGroups:false}), untouched: { remark: 'retained' } };
+function syncFixture(sparse=false, archivePresent=false) {
+    const original = { ...(sparse?{}:{syncTabGroups:false}), ...(archivePresent?{autoArchiveEnabled:false,autoArchiveIdleMinutes:1440}:{}), untouched: { remark: 'retained' } };
     let current = { ...original, syncTabGroups:true };
     const calls = [], receipt = { before:false,enabled:true,beforeSync:structuredClone(original),
         wrote: true, trace: [{ type: 'change', trusted: true, checked:true }], sync: structuredClone(current) };
@@ -89,8 +89,8 @@ function syncFixture(sparse=false) {
     } } } };
 }
 test('Group Sync cleanup restores exact original value/presence and no unrelated key', async () => {
-    for(const sparse of [false,true]){
-        const prior = globalThis.chrome, f = syncFixture(sparse); globalThis.chrome = f.api;
+    for(const sparse of [false,true]) for(const archivePresent of [false,true]){
+        const prior = globalThis.chrome, f = syncFixture(sparse,archivePresent); globalThis.chrome = f.api;
         try { await restoreThemeGroupSync({ evaluate: (fn, args) => fn(args) }, f.original, f.receipt);
             assert.deepEqual(f.current, f.original);
             assert.deepEqual(f.calls,sparse?[['remove','syncTabGroups']]:[['set',{syncTabGroups:false}]]);
@@ -101,6 +101,15 @@ test('Group Sync cleanup refuses an unowned concurrent change without writing an
     const prior = globalThis.chrome, f = syncFixture(); globalThis.chrome = f.api; f.current.defaultSpaceName = 'new external value';
     try { await assert.rejects(restoreThemeGroupSync({ evaluate: (fn, args) => fn(args) }, f.original, f.receipt), /unowned sync change/); assert.deepEqual(f.calls, []); }
     finally { globalThis.chrome = prior; }
+});
+test('Group Sync cleanup refuses an unowned Archive preference change without touching any key', async () => {
+    const prior=globalThis.chrome,f=syncFixture(false,true);globalThis.chrome=f.api;
+    f.current.autoArchiveIdleMinutes=2880;
+    try {
+        await assert.rejects(restoreThemeGroupSync({evaluate:(fn,args)=>fn(args)},f.original,f.receipt),/unowned sync change/);
+        assert.deepEqual(f.calls,[]);
+        assert.equal(f.current.autoArchiveIdleMinutes,2880);
+    } finally { globalThis.chrome=prior; }
 });
 test('Group Sync receipt cannot claim or erase unrelated legacy form even if current matches the receipt', async () => {
     const prior=globalThis.chrome,f=syncFixture();globalThis.chrome=f.api;
