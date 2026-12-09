@@ -70,3 +70,37 @@ state and must not be committed. Its owned browser closes in `finally`, reportin
 exit status. It never attaches to an existing browser or uses a user profile.
 This causal reproduction complements, but does not replace, the complete hosted
 paired Chrome acceptance matrix or manual Helium verification.
+
+## Passive paired Chrome observation: seven-slot fixture
+
+In the ordinary full paired smoke only, `report.json.firstLayoutTransition`
+records at most one observation of the known localhost fixture. It begins after
+two real bookmark opens have bound the distinct duplicate pin identities. Its
+old record must also contain all five expected placed fixture URLs; an earlier
+similarly sized record is not a match. The observer uses the already-open Arcify
+Settings document, is reinstalled around existing Arcify reloads, and stops
+after the group-sync-on Today Move case or on failure. It neither performs a
+browser action nor changes a product, fixture, or pass/fail assertion.
+
+- `observed`: the Settings page received the same storage change's old and new
+  layout values for the transition from an ordinary record to a context subset.
+  Evidence about the saved pin prefix uses only snapshot and stamp values that
+  were actually included in that write. A matching ledger digest is not full
+  semantic validation. Native inventory and the local continuity receipt are
+  separate, later reads; neither proves worker receipt or a restore decision.
+- `bracketed-only`: reads of the same salted fixture geometry straddling the
+  existing extension reload show ordinary then subset at an advancing revision.
+  Only the before/after inventories and whether their binding epochs agree are
+  reported. Neither the transition event nor its stamp or validated ledger seal
+  was observed. The comparison keys are discarded.
+- `not-observed` / `unavailable`: no conclusion. Options documents can disappear
+  on reload, storage events may omit unchanged values, and sampling is bounded.
+  `receiptCaseIndex` is the active case when evidence reached the harness, not a
+  claim that this case caused the change.
+
+The report adds only fixed status words, booleans, and aggregate counts. An
+extra localhost page or Arcify extension tab is **not** proof of a disposable
+helper. A tab-creation notification seen in Settings is **not** proof the
+worker accepted it. Ordinary, long-lived, and unknown pages remain untouched.
+This diagnostic does not authorize discarding a history, assigning Spaces,
+or retrying a failed test until it passes.
