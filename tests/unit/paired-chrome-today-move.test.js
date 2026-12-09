@@ -7,7 +7,8 @@ import { readTodayOrderProjectionInputs } from '../../scripts/paired-chrome-toda
 import { parseHTML } from 'linkedom';
 import { readSourceText } from '../source-text.js';
 import { waitForConfirmedTodayMove, assertTodayMoved, assertTodayMoveUnchanged, assertTodayMoveRejected, assertTodayMoveTrace, assertTodayMoveReload, assertTodayMoveHelperClosed, waitForTodayMoveHelperCleanup, todayMoveReloadVerdict, readTodayMoveSpaceTarget, waitForTodayMoveSpaceSelection,
-    installTodayMoveTrace, installTodayMoveNativeTrace, assertTodayMoveNativeQuiet, readTodayMovePage, serveTodayMoveFixture, todayMoveDestination } from '../../scripts/paired-chrome-today-move.mjs';
+    installTodayMoveTrace, installTodayMoveNativeTrace, assertTodayMoveNativeQuiet, readTodayMovePage, serveTodayMoveFixture, todayMoveDestination,
+    todayMoveSourceSelector, readTodayMoveSourceGeometry, waitForTodayMoveSourceReady, clickExactTodayMoveSourceRow, assertFirstTodaySourceClickTrace } from '../../scripts/paired-chrome-today-move.mjs';
 
 function sample({ groupSync = false, inverted = false } = {}) {
     const tabs = [11, 12, 13, 21, 22, 90].map((id, index) => ({ id, windowId: id === 90 ? 8 : 7, index, url: `http://127.0.0.1/${id === 12 ? 11 : id}`,
@@ -379,6 +380,13 @@ test('new full cases retain existing stable IDs and real native host, paired ref
     assert.match(helper, /assert.equal\(hosting.tab, null\)/); assert.match(helper, /assert.equal\(hosting.windowId, windowId\)/);
     assert.match(helper, /page.click\(todayRow\(id\), \{ button: 'right' \}\)/); assert.match(helper, /clickBookmarkFixtureRow\(native.page/);
     assert.match(helper, /assertTodayMoveNativeQuiet\(nativeEvents\)/);
+    const firstSource = helper.slice(helper.indexOf("await input('Choose source Space for native Move'"), helper.indexOf('const beforeCancel = await read()'));
+    assert(firstSource.indexOf('await waitForTodayMoveSourceReady') > 0 && firstSource.indexOf('await waitForTodayMoveSourceReady') < firstSource.indexOf('clickExactTodayMoveSourceRow'));
+    assert.match(firstSource, /first-source-row-ready/); assert.match(firstSource, /first-source-row-click/);
+    assert(firstSource.indexOf('firstSourceTraceStart') < firstSource.indexOf('clickExactTodayMoveSourceRow'));
+    assert(firstSource.indexOf('clickExactTodayMoveSourceRow') < firstSource.indexOf('assertFirstTodaySourceClickTrace') && firstSource.indexOf('assertFirstTodaySourceClickTrace') < firstSource.indexOf('exact source content tab active'));
+    assert.match(firstSource, /first-source-row-trusted-receipt/);
+    assert.doesNotMatch(firstSource, /native\.page\.click\(todayRow\(seed\[0\]\)\)/);
     const transition = helper.slice(helper.indexOf('// Visiting the moved page intentionally'), helper.indexOf('const savedPin ='));
     assert.match(transition, /spaceId: destination.id, activeTabId: seed\[0\]/);
     assert.match(transition, /foreground-destination-selection-settled/); assert.match(transition, /source-selection-settled-for-rejections/);
@@ -402,4 +410,163 @@ test('new full cases retain existing stable IDs and real native host, paired ref
     assert.match(native, /sidebar.page.evaluate\(message=>chrome.runtime.sendMessage\(message\),rejectedMoveRequest\)/);
     assert.match(native, /native-split-today-move-rejected/); assert.match(native, /assertNativeSplitRejected\(beforeMoveRejection,afterMoveRejection\)/);
     assert.match(runner, /assertNoTargetCrashes\(report.targetLifecycle\)/); assert.match(runner, /assertNoPageErrors\(report.diagnostics\)/);
+});
+
+const firstSourceScope = { spaceId: 'source', tabId: 11, windowId: 7 };
+const firstSourceAuthority = () => structuredClone(sample().before.snapshot);
+const firstSourceRow = (overrides = {}) => ({ nodeId: 1, row: true, tabId: '11', bookmarkId: null, connected: true,
+    spaceId: 'source', section: 'temporary', display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto',
+    rects: [{ x: 20, y: 100, width: 300, height: 28 }], ...overrides });
+const firstSourceGeometry = (overrides = {}) => ({ visibility: 'visible', activeSpaces: ['source'], source: firstSourceRow(), current: firstSourceRow(),
+    count: 1, sourceIsCurrent: true, pointHitsCurrent: true, ...overrides });
+const firstSourceReplaced = (overrides = {}) => firstSourceGeometry({
+    source: firstSourceRow({ connected:false,spaceId:null,section:null,rects:[] }),
+    current:firstSourceRow({nodeId:2}), sourceIsCurrent:false, ...overrides });
+const firstSourceReadback = (overrides = {}) => {
+    const rendered = selectionReadback().rendered;
+    Object.assign(rendered,{selectedSpaces:['source'],visibleSpaces:['source']});
+    return {snapshot:firstSourceAuthority(),rendered,target:firstSourceGeometry(),...overrides};
+};
+function firstSourceScrollError(extra = '') {
+    const error = new Error('Node is detached from document');
+    const driver = 'file:///fixture/node_modules/puppeteer-core/lib/puppeteer';
+    error.stack = 'Error: ' + error.message + '\n    at CdpElementHandle.assertConnectedElement (' + driver + '/api/ElementHandle.js:1314:23)\n    at async CdpElementHandle.scrollIntoView (' + driver + '/cdp/ElementHandle.js:106:13)\n    at async CdpElementHandle.<anonymous> (' + driver + '/api/ElementHandle.js:119:20)\n    at async CdpElementHandle.scrollIntoViewIfNeeded (' + driver + '/api/ElementHandle.js:1326:13)\n    at async CdpElementHandle.click (' + driver + '/cdp/ElementHandle.js:722:13)' + extra;
+    return error;
+}
+function firstSourceHarness(attempts=[{}], {authority=firstSourceAuthority, mouseError, recordError}={}) {
+    let lookups=0, mouseCalls=0, reads=0; const records=[],calls=[];
+    const page={
+        async $(selector) {
+            calls.push('lookup');assert.equal(selector,todayMoveSourceSelector('source',11));
+            const step=attempts[lookups++];assert(step,'Unexpected fresh lookup');
+            if(step.missing)return null;
+            let observations=0;
+            return {
+                async evaluate(fn,args) {
+                    calls.push('observe');assert.equal(fn,readTodayMoveSourceGeometry);assert.equal(args.selector,selector);
+                    if(step.observationError && observations>0)throw step.observationError;
+                    const state=observations++ ? (step.after??firstSourceGeometry()) : (step.before??firstSourceGeometry());
+                    return structuredClone(state);
+                },
+                async scrollIntoView(){calls.push('scroll');if(step.scrollError)throw step.scrollError;},
+                async clickablePoint(){calls.push('point');if(step.pointError)throw step.pointError;return {x:50,y:110};},
+                async dispose(){calls.push('dispose');}
+            };
+        },
+        mouse:{async click(x,y){calls.push('mouse');mouseCalls++;assert.deepEqual([x,y],[50,110]);if(mouseError)throw mouseError;}}
+    };
+    const readAuthority=async()=>{calls.push('authority');return authority(reads++);};
+    const record=async receipt=>{records.push(receipt);if(recordError)throw recordError;};
+    return {page,readAuthority,record,records,calls,counts:()=>({lookups,mouseCalls,reads})};
+}
+const firstSourceClick=h=>clickExactTodayMoveSourceRow(h.page,firstSourceScope,h.readAuthority,h.record);
+
+test('first Today activation waits for the same exact authoritative owner and stable replacement row, not merely a selected chip', async()=>{
+    const stale=firstSourceReadback({target:firstSourceGeometry({count:0,current:null})});
+    const before=firstSourceReadback(),replacement=firstSourceReadback({target:firstSourceGeometry({current:firstSourceRow({nodeId:2})})});
+    const states=[stale,before,replacement,replacement];let reads=0;
+    const result=await waitForTodayMoveSourceReady({...firstSourceScope,extensionId:'arcify',read:async()=>states[reads++],poll:boundedPoll});
+    assert.equal(result.target.current.nodeId,2);assert.equal(reads,4);
+    for(const change of [
+        state=>state.snapshot.activeSpaceId='destination',
+        state=>state.snapshot.tabs[0].windowId=8,
+        state=>state.snapshot.spaces[1].temporaryTabIds.push(11),
+        state=>state.snapshot.spaces[0].pinnedTabIds.push(11),
+        state=>state.target.current.tabId='011',
+        state=>state.target.current.bookmarkId='pin',
+        state=>state.target.current.connected=false,
+        state=>state.target.current.rects=[],
+        state=>state.target.count=2
+    ]){
+        const unready=firstSourceReadback();change(unready);
+        await assert.rejects(waitForTodayMoveSourceReady({...firstSourceScope,extensionId:'arcify',read:async()=>unready,poll:boundedPoll}),/Selection did not settle/);
+    }
+});
+
+test('first Today source uses one exact mouse input after rechecking authority and current geometry',async()=>{
+    const h=firstSourceHarness();await firstSourceClick(h);
+    assert.deepEqual(h.counts(),{lookups:1,mouseCalls:1,reads:2});
+    assert.deepEqual(h.calls,['authority','lookup','observe','scroll','point','authority','observe','mouse','dispose']);
+    assert.equal(h.records[0].status,'clicked');assert.equal(h.records[0].mouseClickAttempts,1);
+});
+test('first Today source permits one fresh lookup only for detached retained row and exact current replacement before input',async()=>{
+    const error=firstSourceScrollError(),h=firstSourceHarness([{scrollError:error,after:firstSourceReplaced()},{}]);
+    await firstSourceClick(h);assert.deepEqual(h.counts(),{lookups:2,mouseCalls:1,reads:3});
+    const receipt=h.records[0];assert.equal(receipt.observations[1].preInputVerified,true);
+    assert.equal(receipt.observations[1].source.connected,false);assert.equal(receipt.observations[1].current.tabId,'11');
+    assert.equal(receipt.observations[1].reacquisition,'detached-after-pre-input-scroll-failure');
+    assert.equal(receipt.mouseClickAttempts,1);
+    const early=firstSourceHarness([{before:firstSourceReplaced()},{}]);await firstSourceClick(early);
+    assert.deepEqual(early.counts(),{lookups:2,mouseCalls:1,reads:3});
+    assert.equal(early.records[0].observations[0].reacquisition,'detached-before-measurement');
+});
+for (const [name,after] of [
+    ['old row still connected',firstSourceGeometry()],
+    ['duplicate current row',firstSourceReplaced({count:2})],
+    ['no current row',firstSourceReplaced({count:0,current:null})],
+    ['wrong retained ID',firstSourceReplaced({source:firstSourceRow({connected:false,tabId:'12'})})],
+    ['wrong current ID',firstSourceReplaced({current:firstSourceRow({tabId:'12'})})],
+    ['changed Space',firstSourceReplaced({activeSpaces:['destination']})],
+    ['hidden replacement',firstSourceReplaced({current:firstSourceRow({display:'none',rects:[]})})],
+    ['saved rather than Today',firstSourceReplaced({current:firstSourceRow({bookmarkId:'saved'})})]
+]) test('first Today source refuses detached pre-input correction for '+name,async()=>{
+    const error=firstSourceScrollError(),h=firstSourceHarness([{scrollError:error,after}]);
+    await assert.rejects(firstSourceClick(h),actual=>actual===error);
+    assert.equal(h.counts().lookups,1);assert.equal(h.counts().mouseCalls,0);assert.equal(h.records[0].mouseClickAttempts,0);
+});
+test('first Today source never replays generic, uncertain, post-measurement or second-detachment input',async()=>{
+    for(const step of [
+        {scrollError:new Error('Node is detached from document'),after:firstSourceReplaced()},
+        {scrollError:firstSourceScrollError('\n    at async CdpMouse.click (file:///fixture/input.js:1:1)'),after:firstSourceReplaced()},
+        {pointError:new Error('Node is either not clickable or not an Element')},
+        {after:firstSourceReplaced()},
+        {after:firstSourceGeometry({pointHitsCurrent:false})},
+        {scrollError:firstSourceScrollError(),observationError:new Error('Detached handle unreadable')}
+    ]){
+        const h=firstSourceHarness([step]);await assert.rejects(firstSourceClick(h));assert.equal(h.counts().lookups,1);assert.equal(h.counts().mouseCalls,0);
+    }
+    const second=firstSourceHarness([{before:firstSourceReplaced()},{scrollError:firstSourceScrollError(),after:firstSourceReplaced()}]);
+    await assert.rejects(firstSourceClick(second));assert.equal(second.counts().lookups,2);assert.equal(second.counts().mouseCalls,0);
+    const uncertain=firstSourceHarness([{}],{mouseError:new Error('Actual mouse dispatch uncertain')});
+    await assert.rejects(firstSourceClick(uncertain),/mouse dispatch uncertain/);assert.equal(uncertain.counts().lookups,1);assert.equal(uncertain.counts().mouseCalls,1);
+    const capture=firstSourceHarness([{}],{recordError:new Error('Receipt write failed')});
+    await assert.rejects(firstSourceClick(capture),/Receipt write failed/);assert.equal(capture.counts().lookups,1);assert.equal(capture.counts().mouseCalls,1);
+});
+test('first Today source refuses stale authoritative owner before acquisition and before actual mouse input',async()=>{
+    const stale=firstSourceAuthority();stale.activeSpaceId='destination';
+    for(const failAt of [0,1,2]){
+        const h=firstSourceHarness(failAt===2?[{before:firstSourceReplaced()},{}]:[{}],
+            {authority:index=>index===failAt?stale:firstSourceAuthority()});
+        await assert.rejects(firstSourceClick(h),/same authoritative source/);assert.equal(h.counts().mouseCalls,0);
+    }
+});
+test('first Today source DOM observation ties exact retained row, active Space and point hit without changing the tree',()=>{
+    const {document}=parseHTML('<div id="spacesList"><div class="space active" data-space-id="source"><div data-tab-type="temporary"><div class="tab" data-tab-id="11"><span>Fixture</span></div></div></div><div class="space" data-space-id="destination"><div data-tab-type="temporary"><div class="tab" data-tab-id="11">Other</div></div></div></div>');
+    const previous={document:globalThis.document,getComputedStyle:globalThis.getComputedStyle,identity:globalThis.__todayMoveSourceIdentity};
+    const install=node=>{node.getClientRects=()=>node.isConnected?[{x:20,y:100,width:300,height:28}]:[];return node;};
+    Object.defineProperty(document,'visibilityState',{value:'visible'});
+    globalThis.document=document;globalThis.getComputedStyle=()=>({display:'block',visibility:'visible',opacity:'1',pointerEvents:'auto'});
+    delete globalThis.__todayMoveSourceIdentity;
+    try {
+        const selector=todayMoveSourceSelector('source',11),old=install(document.querySelector(selector)),before=document.toString();
+        document.elementFromPoint=()=>old.firstElementChild;
+        const observed=readTodayMoveSourceGeometry(old,{selector,point:{x:50,y:110}});
+        assert.equal(observed.count,1);assert.equal(observed.sourceIsCurrent,true);assert.equal(observed.pointHitsCurrent,true);assert.equal(document.toString(),before);
+        const replacement=install(old.cloneNode(true));old.replaceWith(replacement);document.elementFromPoint=()=>replacement;
+        const changed=readTodayMoveSourceGeometry(old,{selector,point:{x:50,y:110}});
+        assert.equal(changed.source.connected,false);assert.equal(changed.current.connected,true);assert.equal(changed.current.tabId,'11');
+        assert.notEqual(changed.source.nodeId,changed.current.nodeId);assert.equal(changed.sourceIsCurrent,false);
+        const duplicate=install(replacement.cloneNode(true));replacement.after(duplicate);
+        assert.equal(readTodayMoveSourceGeometry(replacement,{selector}).count,2);
+    } finally {globalThis.document=previous.document;globalThis.getComputedStyle=previous.getComputedStyle;
+        if(previous.identity===undefined)delete globalThis.__todayMoveSourceIdentity;else globalThis.__todayMoveSourceIdentity=previous.identity;}
+});
+
+
+test('first Today source requires one exact trusted plain click receipt, not merely an already-active tab',()=>{
+    const valid={type:'click',trusted:true,tabId:11,action:null,spaceId:null,ctrl:false,key:null};
+    assertFirstTodaySourceClickTrace([valid],11);
+    for(const trace of [[],[valid,valid],[{...valid,trusted:false}],[{...valid,tabId:12}],
+        [{...valid,tabId:null}],[{...valid,ctrl:true}],[{...valid,action:'closeTab'}],[{...valid,type:'contextmenu'}],
+        [valid,{...valid,type:'keydown',key:'Enter'}]])assert.throws(()=>assertFirstTodaySourceClickTrace(trace,11),/exactly one trusted plain click/);
 });

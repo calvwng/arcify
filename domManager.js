@@ -5,6 +5,7 @@ import { appendSavedMovePicker } from './saved-space-move-ui.js';
 import { createContextMenuSession } from './context-menu-session.js';
 import { firstUnusedColor } from './space-colors.js';
 import { assertNotNativeSplit } from './native-split-safety.js';
+import { createArchivedLinkCopy, isCopyableArchivedLink } from './archive-copy-link.js';
 /**
  * DOMManager - Sidebar DOM manipulation and UI component management
  * 
@@ -424,9 +425,37 @@ export function showTabContextMenu(x, y, tab, isPinned, isBookmarkOnly, tabEleme
 
 // Each Space owns a separate physical popup. A close/reopen can start a new
 // read while the previous settings, archive view, or post-restore read is pending.
-const archivePopupRenders = new WeakMap();
+const archivePopupRenders = new WeakMap(), archiveCopyByDocument = new WeakMap();
 
-export async function showArchivedTabsPopup(activeSpaceId) {
+// Sidebar Space metadata is presentation only. Only show a current name when the
+// archived descriptor's Space and folder identify one sidebar Space. Never use
+// this index to authorize a reopen or change the archived entry sent to the store.
+function archiveSpaceLabels(spaces) {
+    const byId = new Map(), seenFolders = new Set(), sharedFolders = new Set(), nameCounts = new Map();
+    const ordered = Array.isArray(spaces) ? spaces : [];
+    // This is the same ordered Space list the switcher renders. Positions are
+    // temporary display hints for repeated names, never operation identifiers.
+    for (const [index, space] of ordered.entries()) {
+        if (!space) continue;
+        const name = typeof space.name === 'string' ? space.name.trim() : '';
+        if (name) {
+            const key = name.toLowerCase();
+            nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+        }
+        if (typeof space.id === 'string' && space.id) {
+            byId.set(space.id, byId.has(space.id) ? null : { folder: space.bookmarkFolderId, name, position: index + 1 });
+        }
+        if (seenFolders.has(space.bookmarkFolderId)) sharedFolders.add(space.bookmarkFolderId);
+        seenFolders.add(space.bookmarkFolderId);
+    }
+    return (spaceId, folderId) => {
+        const row = byId.get(spaceId);
+        if (typeof folderId !== 'string' || !folderId || !row?.name || row.folder !== folderId || sharedFolders.has(folderId)) return null;
+        return { name: row.name, position: nameCounts.get(row.name.toLowerCase()) === 1 ? null : row.position };
+    };
+}
+
+export async function showArchivedTabsPopup(activeSpaceId, getSpaces = () => []) {
     const spaceElement = document.querySelector(`[data-space-id="${activeSpaceId}"]`);
     const popup = spaceElement.querySelector('.archived-tabs-popup');
     const list = popup.querySelector('.archived-tabs-list');
@@ -435,6 +464,16 @@ export async function showArchivedTabsPopup(activeSpaceId) {
     archivePopupRenders.set(popup, render);
     const current = () => popup.isConnected && archivePopupRenders.get(popup) === render;
     list.innerHTML = '';
+    popup.querySelector('.archive-search-controls')?.remove();
+    popup.querySelector('.archive-copy-status')?.remove();
+    const copyStatus = document.createElement('p');
+    copyStatus.className = 'archive-copy-status';
+    copyStatus.setAttribute('role', 'status');
+    copyStatus.setAttribute('aria-live', 'polite');
+    popup.insertBefore(copyStatus, list);
+    // A document shares one clipboard operation across all physical popups.
+    if (!archiveCopyByDocument.has(document)) archiveCopyByDocument.set(document, createArchivedLinkCopy({ api: chrome, document }));
+    const copyArchivedLink = archiveCopyByDocument.get(document);
 
     // --- Archiving Controls ---
     let controls = popup.querySelector('.archiving-controls');
@@ -485,6 +524,50 @@ export async function showArchivedTabsPopup(activeSpaceId) {
     timeContainer.appendChild(hrLabel);
     controls.appendChild(timeContainer);
 
+    // Filter only the current rendered archive rows. The query is never sent
+    // to the worker, persisted or used as an entry identity or restore target.
+    const searchControls = document.createElement('div');
+    searchControls.className = 'archive-search-controls';
+    const searchLabel = document.createElement('label');
+    searchLabel.className = 'archive-search-label';
+    searchLabel.textContent = 'Search archived tabs';
+    const searchInput = document.createElement('input');
+    searchInput.type = 'search';
+    searchInput.className = 'archive-search-input';
+    searchInput.placeholder = 'Title or address';
+    searchInput.autocomplete = 'off';
+    searchInput.spellcheck = false;
+    searchInput.maxLength = 1024;
+    searchInput.disabled = true;
+    searchLabel.appendChild(searchInput);
+    searchControls.appendChild(searchLabel);
+    const searchStatus = document.createElement('p');
+    searchStatus.className = 'archive-search-status';
+    searchStatus.setAttribute('role', 'status');
+    searchStatus.setAttribute('aria-live', 'polite');
+    searchControls.appendChild(searchStatus);
+    popup.insertBefore(searchControls, list);
+    const searchableRows = new Map();
+    function applyArchiveFilter() {
+        if (!current() || !searchInput.isConnected) return;
+        const tokens = searchInput.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+        let visible = 0, total = 0;
+        for (const [item, fields] of searchableRows) {
+            if (!item.isConnected || !list.contains(item)) continue;
+            total++;
+            item.hidden = !tokens.every(token => fields.some(field => field.includes(token)));
+            if (!item.hidden) visible++;
+        }
+        searchInput.disabled = total === 0;
+        searchStatus.textContent = !total ? '' : !visible ? 'No matching archived tabs.'
+            : `Showing ${visible} of ${total} archived ${total === 1 ? 'tab' : 'tabs'}.`;
+    }
+    searchInput.addEventListener('input', applyArchiveFilter);
+    // Enter in a search field is not a restore gesture, even with one match.
+    searchInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); }
+    });
+
     // Event listeners
     toggle.addEventListener('change', async (e) => {
         if (!current()) return;
@@ -516,11 +599,19 @@ export async function showArchivedTabsPopup(activeSpaceId) {
     } else {
         message.textContent = '';
         list.style.display = 'block';
+        const originalSpace = archiveSpaceLabels(getSpaces());
         allArchived.forEach(({ entry: archivedTab, bookmarkFolderId }) => {
             const item = document.createElement('div');
             item.className = 'tab archived-item';
             item.dataset.archiveEntryId = archivedTab.entryId;
-            item.title = `${archivedTab.name}\n${archivedTab.url}\nArchived: ${new Date(archivedTab.archivedAt).toLocaleString()}`;
+            const title = typeof archivedTab.name === 'string' && archivedTab.name.trim() ? archivedTab.name : (archivedTab.url || 'Archived tab');
+            const space = originalSpace(archivedTab.spaceId, bookmarkFolderId);
+            // Put duplicate-name positions before potentially long titles so a
+            // narrow sidebar need not show the entire row to distinguish them.
+            const spaceLabel = space?.position ? `Original Space #${space.position}: ${space.name}`
+                : `Original Space: ${space?.name || 'unknown'}`;
+            const restoreTo = space?.position ? `sidebar Space ${space.position}: ${space.name}` : space?.name;
+            item.title = `${title}\n${archivedTab.url}\n${spaceLabel}\nArchived: ${new Date(archivedTab.archivedAt).toLocaleString()}`;
 
             const favicon = document.createElement('img');
             favicon.src = Utils.getFaviconUrl(archivedTab.url);
@@ -531,20 +622,25 @@ export async function showArchivedTabsPopup(activeSpaceId) {
             details.className = 'tab-details';
             const titleSpan = document.createElement('span');
             titleSpan.className = 'tab-title-display';
-            titleSpan.textContent = archivedTab.name;
+            titleSpan.textContent = title;
             details.appendChild(titleSpan);
+            const destination = document.createElement('span');
+            destination.className = 'tab-domain-display archive-space-label';
+            destination.textContent = spaceLabel;
+            details.appendChild(destination);
 
             const restoreButton = document.createElement('button');
             restoreButton.innerHTML = RESTORE_ICON;
             restoreButton.className = 'tab-restore';
-            restoreButton.setAttribute('aria-label', 'Restore archived tab');
+            restoreButton.type = 'button';
+            restoreButton.setAttribute('aria-label', restoreTo
+                ? `Restore ${title} to ${restoreTo}` : `Restore ${title} (original Space unknown)`);
             restoreButton.style.marginLeft = 'auto';
             let restoring = false;
             const requestId = crypto.randomUUID();
-            item.dataset.archiveEntryId = archivedTab.entryId;
             item.addEventListener('click', async (e) => {
                 e.stopPropagation();
-                if (restoring || !current() || !item.isConnected || !list.contains(item)) return;
+                if (restoring || !current() || !item.isConnected || !list.contains(item) || item.hidden) return;
                 restoring = true; restoreButton.disabled = true;
                 try {
                     const result = await Utils.restoreArchivedTab(archivedTab, { windowId: currentWindow.id,
@@ -552,6 +648,8 @@ export async function showArchivedTabsPopup(activeSpaceId) {
                     if (!result?.consumed) throw new Error('Reopening could not be confirmed. The entry is retained.');
                     if (!current() || !list.contains(item)) return;
                     item.remove();
+                    searchableRows.delete(item);
+                    applyArchiveFilter();
                     try { archiveView = await Utils.getArchiveView(currentWindow.id); } catch { /* A later click fails safely until refreshed. */ }
                     if (!current()) return;
                     message.textContent = result.warning || (list.children.length === 0 ? 'No archived tabs.' : '');
@@ -567,9 +665,31 @@ export async function showArchivedTabsPopup(activeSpaceId) {
             item.appendChild(favicon);
             item.appendChild(details);
             item.appendChild(restoreButton);
+            if (isCopyableArchivedLink(archivedTab.url)) {
+                const copyButton = document.createElement('button');
+                copyButton.type = 'button';
+                copyButton.className = 'tab-archive-copy';
+                copyButton.textContent = 'Copy';
+                copyButton.setAttribute('aria-label', 'Copy archived link');
+                copyButton.title = 'Copy archived link without reopening';
+                const expected = structuredClone(archivedTab);
+                const rowCurrent = () => current() && popup.classList.contains('visible') && spaceElement.classList.contains('active')
+                    && item.isConnected && list.contains(item) && !item.hidden && !restoring && copyButton.isConnected;
+                copyButton.addEventListener('click', e => {
+                    // This is not a restore gesture, even on keyboard activation.
+                    e.preventDefault(); e.stopPropagation();
+                    if (!e.isTrusted || !rowCurrent()) return;
+                    copyStatus.textContent = '';
+                    void copyArchivedLink({ expected, windowId: currentWindow.id, current: rowCurrent, trusted: true,
+                        status: text => { if (rowCurrent()) copyStatus.textContent = text; } });
+                });
+                item.appendChild(copyButton);
+            }
             list.appendChild(item);
+            searchableRows.set(item, [archivedTab.name, archivedTab.url].map(value => typeof value === 'string' ? value.toLowerCase() : ''));
         });
     }
+    applyArchiveFilter();
 }
 
 // Toast notification for URL copy success

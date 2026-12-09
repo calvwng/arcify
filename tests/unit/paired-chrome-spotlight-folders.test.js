@@ -182,7 +182,7 @@ test('historical exact dual-focus shape converges only via read-only samples and
     const old=dual([]);assert.throws(()=>assert.deepEqual(old.focused,[42])); // previous immediate gate
     const f=await driveFocus([prior(),old,dual([-1]),focusSample([42],[-1,42])],{settleMs:500});
     assert.ifError(f.error);assert.deepEqual(f.focuses,[42]);assert.equal(f.receipt.mode,'observed-exact-convergence');
-    assert.equal(f.receipt.passiveReads,2);assert.deepEqual(f.receipt.first.focused,[30,42]);
+    assert.equal(f.receipt.passiveReads,3);assert.equal(f.receipt.exactReadbacks,2);assert.deepEqual(f.receipt.first.focused,[30,42]);
     assert.deepEqual(f.receipt.last.focused,[42]);assert.deepEqual(f.receipt.last.events.map(x=>x.id),[-1,42]);
 });
 
@@ -204,6 +204,40 @@ test('focus bits alone cannot repair a red without native target-focus receipt; 
     ]) {
         const f=await driveFocus(samples,opts);
         assert(f.error,label);assert.deepEqual(f.focuses,[42],label);
+        assert.equal(f.receipt.mode,'not-settled',label);assert(f.receipt.passiveReads<=20,label);
+    }
+});
+
+const trailingNoneSample=(focused,delta=0,extra=[])=>({...focusSample(focused),events:[{id:42,atMs:10},{id:-1,atMs:10+delta},...extra]});
+
+test('both natural trailing-sentinel receipt shapes require the same final exact focus, independent of timestamp granularity',async()=>{
+    for(const delta of [0,0.2]){
+        const f=await driveFocus([prior(),trailingNoneSample([30,42],delta),trailingNoneSample([42],delta),trailingNoneSample([42],delta)],{settleMs:500});
+        assert.ifError(f.error);assert.deepEqual(f.focuses,[42]);assert.equal(f.receipt.mode,'observed-exact-convergence');
+        assert.equal(f.receipt.trailingNoneObserved,1);assert.equal(f.receipt.exactReadbacks,2);assert.equal(f.receipt.passiveReads,2);
+        assert.deepEqual(f.receipt.last.focused,[42]);
+    }
+});
+
+test('a non-atomic exact bit read carrying a new sentinel cannot itself certify the final restored focus',async()=>{
+    const f=await driveFocus([prior(),dual([42]),trailingNoneSample([42]),trailingNoneSample([42]),trailingNoneSample([42])],{settleMs:500});
+    assert.ifError(f.error);assert.equal(f.receipt.passiveReads,3);assert.equal(f.receipt.exactReadbacks,2);assert.equal(f.receipt.trailingNoneObserved,1);
+});
+
+test('final-focus convergence rejects repeated sentinel, competing target, unstable exact bits, incomplete or late proof',async()=>{
+    for(const [label,samples,opts] of [
+        ['repeat trailing sentinel',[prior(),trailingNoneSample([30,42]),trailingNoneSample([42],0,[{id:-1,atMs:11}])],{}],
+        ['actual positive away',[prior(),trailingNoneSample([30,42]),trailingNoneSample([42],0,[{id:30,atMs:11}])],{}],
+        ['unknown positive target',[prior(),trailingNoneSample([30,42]),trailingNoneSample([42],0,[{id:45,atMs:11}])],{}],
+        ['sentinel after first exact',[prior(),dual([42]),focusSample([42],[42]),trailingNoneSample([42])],{settleMs:500}],
+        ['zero focus',[prior(),trailingNoneSample([30,42]),trailingNoneSample([])],{}],
+        ['exact then dual',[prior(),trailingNoneSample([30,42]),trailingNoneSample([42]),trailingNoneSample([30,42])],{settleMs:500}],
+        ['ordinary exact then dual',[prior(),dual([42]),focusSample([42],[42]),dual([42])],{settleMs:500}],
+        ['only one exact within budget',[prior(),trailingNoneSample([30,42]),trailingNoneSample([42])],{settleMs:200}],
+        ['new sentinel exact sample + one readback only',[prior(),dual([42]),trailingNoneSample([42]),trailingNoneSample([42])],{settleMs:300}],
+        ['late exact',[prior(),trailingNoneSample([30,42]),trailingNoneSample([42])],{lateRead:true}]
+    ]) {
+        const f=await driveFocus(samples,opts);assert(f.error,label);assert.deepEqual(f.focuses,[42],label);
         assert.equal(f.receipt.mode,'not-settled',label);assert(f.receipt.passiveReads<=20,label);
     }
 });

@@ -115,6 +115,20 @@
             <div id="favorite-restart-diagnostic-output" aria-label="Historical Favorite restart diagnostic"></div>
         </section>
 
+        <section class="options-section" aria-labelledby="savedLinksInventoryHeading">
+            <h2 id="savedLinksInventoryHeading" class="options-section-title">Saved links inventory</h2>
+            <p id="saved-links-description" class="options-description">Choose which categories to include in a local JSON list of saved Favorites, Archive links and saved Split View recipes (web links only). The file contains private titles and URLs, which can include sensitive identifiers and query details. Keep it local. This is not a restorable backup: it excludes browser bookmarks, live tabs, Space and pin placement, settings, session state and separate internal tab, window or storage identifiers. Export bookmarks separately. Unsupported links, including URLs with embedded usernames or passwords, are omitted and counted. Excluded categories are not read or exported. It is a point-in-time inventory: prepare again if you need newer entries. Nothing is read or downloaded until requested.</p>
+            <fieldset aria-describedby="saved-links-description">
+                <legend>Include in inventory</legend>
+                <div><label><input type="checkbox" id="saved-links-include-favorites" checked disabled> Favorites</label></div>
+                <div><label><input type="checkbox" id="saved-links-include-archive" checked disabled> Archive links</label></div>
+                <div><label><input type="checkbox" id="saved-links-include-savedSplits" checked disabled> Saved Split Views</label></div>
+            </fieldset>
+            <button type="button" id="saved-links-prepare" class="appearance-reset" aria-describedby="saved-links-description" disabled>Prepare saved links</button>
+            <button type="button" id="saved-links-download" class="appearance-reset" aria-describedby="saved-links-description" disabled>Download JSON</button>
+            <p id="saved-links-notice" class="options-description" role="status" aria-live="polite">No saved links read requested.</p>
+        </section>
+
         <section class="options-section" aria-labelledby="tabsHeading">
             <h2 id="tabsHeading" class="options-section-title">Tabs &amp; spaces</h2>
             <div class="options-setting-item options-setting-field">
