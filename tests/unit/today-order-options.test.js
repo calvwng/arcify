@@ -45,27 +45,52 @@ test('new placement toggle autosaves independently and does not reorder existing
     assert.equal(typeof f.listeners.todayNewTabsAtTop, 'function');
     f.elements.todayNewTabsAtTop.checked = false;
     await f.listeners.todayNewTabsAtTop();
+    assert.deepEqual(f.events.at(-1), ['sync', { todayNewTabsAtTop: false }]);
     assert.equal(f.sync.todayNewTabsAtTop, false); assert.equal(f.sync.invertTabOrder, false);
     assert.equal(await Utils.getTodayNewTabsAtTop(), false);
     assert.deepEqual(f.local.spaces, f.spaces);
     assert.deepEqual(f.local.todayOrderRepresentation, { version: 1, inverted: false });
     f.elements.invertTabOrder.checked = true;
     await f.listeners.invertTabOrder();
+    assert.deepEqual(f.events.at(-1), ['sync', { invertTabOrder: true }]);
     assert.equal(f.sync.invertTabOrder, true); assert.equal(f.sync.todayNewTabsAtTop, false);
     assert.equal(await Utils.getTodayOrderInverted(), false);
     assert.deepEqual(f.local.spaces, f.spaces);
 });
 
-test('saving Settings before first restore freezes the old orientation before changing it', async () => {
+test('explicit saved-order change before first restore freezes the old orientation before changing it', async () => {
     const f = fixture({ invertTabOrder: true });
     f.elements.invertTabOrder.checked = false; f.elements.todayNewTabsAtTop.checked = true;
-    await f.context.saveOptions();
-    assert.deepEqual(f.events.map(([area]) => area), ['local', 'sync']);
+    await f.context.saveProspectivePreference('invertTabOrder', false);
+    assert.deepEqual(f.events, [['local', { todayOrderRepresentation: { version: 1, inverted: true } }], ['sync', { invertTabOrder: false }]]);
     assert.deepEqual(f.local.todayOrderRepresentation, { version: 1, inverted: true });
     assert.equal(f.sync.invertTabOrder, false);
     assert.equal(await Utils.getTodayOrderInverted(), true);
 });
 
+test('legacy save preserves preexisting prospective flags, even before first restore', async () => {
+    const f = fixture({ invertTabOrder: true, ordinaryFavoriteTabs: true, todayNewTabsAtTop: false });
+    f.elements.invertTabOrder.checked=false;f.elements.ordinaryFavoriteTabs.checked=false;f.elements.todayNewTabsAtTop.checked=true;
+    await f.context.saveOptions();
+    assert.deepEqual(f.local.todayOrderRepresentation,{version:1,inverted:true});
+    assert.equal(f.sync.invertTabOrder,true);assert.equal(f.sync.ordinaryFavoriteTabs,true);assert.equal(f.sync.todayNewTabsAtTop,false);
+    assert(['invertTabOrder','ordinaryFavoriteTabs','todayNewTabsAtTop'].every(key=>!Object.hasOwn(f.events.at(-1)[1],key)));
+});
+test('explicit Favorite mode writes only its prospective key and preserves canonical and Today state', async()=>{
+    const f=fixture({ordinaryFavoriteTabs:false,todayNewTabsAtTop:true});
+    await f.context.restoreOptions();f.context.setupAutoSave();
+    const local=structuredClone(f.local);
+    f.elements.ordinaryFavoriteTabs.checked=true;await f.listeners.ordinaryFavoriteTabs();
+    assert.deepEqual(f.events.at(-1),['sync',{ordinaryFavoriteTabs:true}]);
+    assert.deepEqual(f.local,local);assert.equal(f.sync.todayNewTabsAtTop,true);
+});
+test('unrecognized Today representation blocks explicit saved-order change without writing or retry', async()=>{
+    const f=fixture({invertTabOrder:true});
+    f.local.todayOrderRepresentation={version:99,inverted:false};
+    await f.context.saveProspectivePreference('invertTabOrder',false);
+    assert.deepEqual(f.events,[]);assert.equal(f.sync.invertTabOrder,true);
+    assert.deepEqual(f.local.todayOrderRepresentation,{version:99,inverted:false});
+});
 test('settings helpers never couple future placement to saved-pin reversal', async () => {
     const f = fixture();
     await Utils.setInvertTabOrder(true);
