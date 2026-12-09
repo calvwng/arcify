@@ -357,15 +357,13 @@ const Utils = {
         return archiveRequest('reopen', { requestId, windowId, context, bookmarkFolderId, expected: archivedTabData });
     },
 
+    // Each explicit edit owns one key. Submit it immediately: waiting for an
+    // unrelated settings snapshot lets an older edit issue after a newer one.
     setArchivingEnabled: async function (enabled) {
-        const settings = await this.getSettings();
-        settings.autoArchiveEnabled = enabled;
         await chrome.storage.sync.set({ autoArchiveEnabled: enabled });
     },
 
     setArchiveTime: async function (minutes) {
-        const settings = await this.getSettings();
-        settings.autoArchiveIdleMinutes = minutes;
         await chrome.storage.sync.set({ autoArchiveIdleMinutes: minutes });
     },
 
