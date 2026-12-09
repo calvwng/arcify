@@ -37,6 +37,21 @@ row keeps the whole selection. Dragging an unselected bookmark starts a singleto
 You can select at most **100 bookmarks for one Favorites drop**; larger drops are
 refused explicitly, not truncated.
 
+## Collapsed folder contents hint
+
+Hover over a collapsed pinned folder's title or toggle for the immediate saved
+item count and up to three labels from the current rendered bookmark snapshot
+in its display order. The existing
+toggle also exposes the hint as an accessible description, with the folder name
+in its action label. A nested folder counts once, not once per descendant; a
+saved Split View counts once, regardless of its live panes. Live bookmark rows
+shown beneath a collapsed folder do not add to the count. Blank or recognizable address-like
+titles use generic labels; bookmark addresses are never used as fallback
+labels, and long titles are shortened. Expanded folders and
+active rename editors do not show the hint. This is a native browser tooltip
+and a text description, not a searchable or interactive preview; hover or focus
+alone does not open the folder or change saved state.
+
 ## Drag into Favorites
 
 The native drag carries a bookmark count. The insertion line and hover message

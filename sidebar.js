@@ -68,6 +68,7 @@ import { selectWindowSpaceTabs, reconcileWindowPinOrder, mergeVisibleOrder, merg
 import { ownerOf } from './space-store.js';
 import { canCreateFolder, createFolder } from './folder-policy.js';
 import { loadFolderStates, saveFolderCollapsed } from './folder-state.js';
+import { setFolderPreview, updateFolderPreviewName, paintFolderPreview } from './sidebar-folder-preview.js';
 import { observeDisplayChanges, readRowDisplayMetadata } from './sidebar-display-read.js';
 import { FOLDER_CLOSED_ICON, FOLDER_CLOSED_DOTS_ICON, FOLDER_OPEN_ICON } from './icons.js';
 import { LocalStorage } from './localstorage.js';
@@ -1382,6 +1383,7 @@ function setFolderCollapsed(folderElement, collapsed, persist = true) {
     const folderToggle = folderElement.querySelector('.folder-toggle');
     folderToggle.classList.toggle('collapsed', collapsed);
     folderToggle.setAttribute('aria-expanded', String(!collapsed));
+    paintFolderPreview(folderElement);
     syncCollapsedFolderTabs(folderElement);
     bookmarkSelection.reconcile();
     if (persist) {
@@ -2315,6 +2317,7 @@ async function createNewFolder(spaceElement, parentFolderElement = null) {
     const folderToggle = folderElement.querySelector('.folder-toggle');
     const folderContent = folderElement.querySelector('.folder-content');
 
+    setFolderPreview(folderElement, { title: 'Untitled', editing: true });
     // Save the initial expanded state once the bookmark ID is assigned.
     setFolderCollapsed(folderElement, false, false);
 
@@ -2359,6 +2362,7 @@ async function createNewFolder(spaceElement, parentFolderElement = null) {
         folderNameInput.style.display = 'inline-block';
         folderNameInput.readOnly = false;
         folderNameInput.disabled = false;
+        updateFolderPreviewName(folderElement, savedFolderName, true);
         if (!folderEditSession) folderEditSession = editorSessions.begin('folder', createdFolderId);
         folderNameInput.select();
         folderNameInput.focus();
@@ -2378,12 +2382,14 @@ async function createNewFolder(spaceElement, parentFolderElement = null) {
                 folderNameInput.style.display = 'none';
                 folderTitle.textContent = savedFolderName;
                 folderTitle.style.display = 'inline';
+                updateFolderPreviewName(folderElement, savedFolderName, false);
             });
         } catch (error) {
             folderNameInput.value = savedFolderName;
             folderTitle.textContent = savedFolderName;
             folderNameInput.style.display = 'none';
             folderTitle.style.display = 'inline';
+            updateFolderPreviewName(folderElement, savedFolderName, false);
             alert(error.message);
         } finally {
             if (folderEditSession === session) folderEditSession = null;
@@ -2561,6 +2567,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
                         const folderToggle = folderElement.querySelector('.folder-toggle');
                         const placeHolderElement = folderElement.querySelector('.tab-placeholder');
                         let folderEditSession = null;
+                        setFolderPreview(folderElement, { title: item.title, contents: item.children, inverted: invertTabOrder });
                         // Set up folder toggle functionality
                         // Add context menu for folder
                         setupFolderContextMenu(folderElement, space, item);
@@ -2580,6 +2587,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
                             folderNameInput.style.display = 'inline-block';
                             folderNameInput.readOnly = false;
                             folderNameInput.disabled = false;
+                            updateFolderPreviewName(folderElement, item.title, true);
                             if (!folderEditSession) folderEditSession = editorSessions.begin('folder', item.id);
                             folderNameInput.select();
                             folderNameInput.focus();
@@ -2601,6 +2609,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
                                     folderNameInput.style.display = 'none';
                                     folderTitle.textContent = item.title;
                                     folderTitle.style.display = 'inline';
+                                    updateFolderPreviewName(folderElement, item.title, false);
                                 });
                             } catch (error) {
                                 Logger.error("Error updating folder name:", error);
