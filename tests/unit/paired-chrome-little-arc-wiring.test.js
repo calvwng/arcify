@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { createHash } from 'node:crypto';
 import { readSourceText } from '../source-text.js';
+import { originalSavedSplitWatchBytes } from './helpers/saved-split-workflow-watch.js';
 import { LITTLE_ARC_CASE_NAME, serveLittleArcFixture } from '../../scripts/paired-chrome-little-arc.mjs';
 import { createPairedChromeRunReport } from '../../scripts/paired-chrome-run-plan.mjs';
 import { validateLittleArcAcceptanceContext } from '../../scripts/paired-chrome-little-arc-context.mjs';
@@ -152,14 +153,14 @@ function originalNativeMenuWatchBytes(text) {
 function originalLittleArcWorkflowBytes(workflow) {
     // Exact additional base for the reviewed stacked split-pin draft only.
     workflow = workflow.replace('    branches: [main, integration/four-priority-workstreams]\n', '    branches: [main]\n');
-    const legacy = originalNativeMenuWatchBytes(workflow)
+    const legacy = originalNativeMenuWatchBytes(originalSavedSplitWatchBytes(workflow))
         .replace("      - 'scripts/paired-chrome-spotlight-folders.mjs'\n", '')
         .replace("      - 'tests/unit/paired-chrome-spotlight-folders.test.js'\n", '');
     const restored = legacy.slice(0, legacy.indexOf('  # Supplemental fresh-profile case 38:'))
         .replace("      - 'tests/unit/paired-chrome-move-drag-wiring.test.js'\n", '')
         .replace("      - 'docs/move-drag-paired-ci.md'\n", '')
         .replace(dispatchInput, '').replaceAll(`    if: ${legacyGate}\n`, '').replace(/\n$/, '')
-        .replaceAll('c3e4e4d374136e608d447716c0321b32b2aa8cfb', 'c13511fd36d56358156c10336b8961b7ef95d5bc');
+        .replaceAll('c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f', 'c13511fd36d56358156c10336b8961b7ef95d5bc');
     return restored;
 }
 
@@ -215,7 +216,7 @@ test('all paired scopes use the same exact reconciled companion pin and retain a
     const littleArcPin = source.match(/const PINNED_LITTLE_ARC_SPOTLIGHT = '([0-9a-f]{40})';/)?.[1];
     assert(littleArcPin, 'Little Arc must have a reviewed literal full commit ID, never a placeholder or a mutable branch.');
     assert.equal(littleArcPin, legacyPin);
-    assert.equal(legacyPin, 'c3e4e4d374136e608d447716c0321b32b2aa8cfb');
+    assert.equal(legacyPin, 'c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f');
     for (const name of legacyJobNames) {
         assert.equal(jobSource(name).match(/repository: calvwng\/arcify-spotlight\n          ref: (.*)/)?.[1], legacyPin);
         assert(jobSource(name).includes(littleArcPin));

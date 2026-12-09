@@ -9,6 +9,12 @@ function pointError(stack) {
     error.stack = stack ?? `Error: ${error.message}\n    at CdpElementHandle.clickablePoint (${sourceFile}:693:23)\n    at async CdpElementHandle.<anonymous> (${sourceFile}:119:20)\n    at async clickExactSpaceChip (file:///fixture/scripts/paired-chrome-space-click.mjs:62:41)`;
     return error;
 }
+function scrollError(stack) {
+    const error = new Error('Node is detached from document');
+    const cdpFile = sourceFile.replace('/api/', '/cdp/');
+    error.stack = stack ?? `Error: ${error.message}\n    at CdpElementHandle.assertConnectedElement (${sourceFile}:1314:23)\n    at async CdpElementHandle.scrollIntoView (${cdpFile}:106:13)\n    at async CdpElementHandle.<anonymous> (${sourceFile}:130:24)\n    at async clickExactSpaceChip (file:///fixture/scripts/paired-chrome-space-click.mjs:66:13)`;
+    return error;
+}
 const chip = overrides => ({ tag: 'BUTTON', spaceId: 'work', connected: true, disabled: false, display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto',
     rects: [{ x: 20, y: 800, width: 80, height: 32 }], ...overrides });
 const state = overrides => ({ spaceId: 'work', visibility: 'visible', focused: true, source: chip(), current: chip(),
@@ -48,6 +54,76 @@ test('exact current chip dispatches one real mouse call after measurement and hi
     assert.equal(result.mouseClickAttempts, 1); assert.equal(result.status, 'clicked');
     assert.deepEqual(result.observations.map(item => item.phase), ['before-measurement', 'before-input']);
 });
+// Normalized to the test's Space ID, from #175's frozen sync-on Work
+// before-measurement receipt: retained BUTTON detached, all computed style
+// fields empty, no rects, unique foreground/focused ready replacement, no input.
+const detachedBeforeMeasurement = () => replaced({
+    source: chip({ connected: false, disabled: false, display: '', visibility: '', opacity: '', pointerEvents: '', rects: [] }),
+    current: chip({ rects: [{ x: 77.359375, y: 848, width: 85.203125, height: 32 }] })
+});
+test('detachment before measurement uses one fresh lookup without scrolling the stale handle', async () => {
+    const h = harness([{ before: detachedBeforeMeasurement() }, {}]);
+    const result = await clickExactSpaceChip(h.page, 'work', h.record);
+    assert.deepEqual(h.counts(), { lookups: 2, mouseCalls: 1 });
+    assert.deepEqual(h.calls, ['lookup', 'observe', 'dispose', 'lookup', 'observe', 'scroll', 'point', 'observe', 'mouse', 'dispose']);
+    assert.equal(result.status, 'clicked');
+    assert.equal(result.mouseClickAttempts, 1);
+    assert.equal(result.observations[0].phase, 'before-measurement');
+    assert.equal(result.observations[0].source.connected, false);
+    assert.equal(result.observations[0].current.connected, true);
+    assert.equal(result.observations[0].preInputVerified, true);
+    assert.equal(result.observations[0].reacquisition, 'detached-before-measurement');
+    assert.deepEqual(result.observations.map(item => item.phase), ['before-measurement', 'before-measurement', 'before-input']);
+});
+
+for (const [label, before] of [
+    ['still-connected source', state({ sourceIsCurrent: false })],
+    ['source identity contradiction', detachedBeforeMeasurement()],
+    ['wrong detached source ID', replaced({ source: chip({ spaceId: 'personal', connected: false }) })],
+    ['wrong detached source element', replaced({ source: chip({ tag: 'DIV', connected: false }) })],
+    ['wrong replacement ID', replaced({ current: chip({ spaceId: 'personal' }) })],
+    ['wrong replacement element', replaced({ current: chip({ tag: 'DIV' }) })],
+    ['missing replacement', replaced({ current: null, currentCount: 0 })],
+    ['duplicate replacement', replaced({ currentCount: 2 })],
+    ['disabled replacement', replaced({ current: chip({ disabled: true }) })],
+    ['hidden replacement', replaced({ current: chip({ display: 'none', rects: [] }) })],
+    ['invisible replacement', replaced({ current: chip({ visibility: 'hidden' }) })],
+    ['transparent replacement', replaced({ current: chip({ opacity: '0' }) })],
+    ['pointer-disabled replacement', replaced({ current: chip({ pointerEvents: 'none' }) })],
+    ['non-finite replacement geometry', replaced({ current: chip({ rects: [{ x: NaN, y: 1, width: 80, height: 32 }] }) })],
+    ['zero replacement geometry', replaced({ current: chip({ rects: [{ x: 0, y: 0, width: 0, height: 0 }] }) })],
+    ['background', replaced({ visibility: 'hidden' })],
+    ['unfocused', replaced({ focused: false })]
+]) test(`before-measurement never reacquires ${label}`, async () => {
+    if (label === 'source identity contradiction') before.sourceIsCurrent = true;
+    const h = harness([{ before }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), /uniquely connected and visible/);
+    assert.deepEqual(h.counts(), { lookups: 1, mouseCalls: 0 });
+    assert.deepEqual(h.calls, ['lookup', 'observe', 'dispose']);
+    assert.equal(h.records[0].status, 'failed');
+    assert.equal(h.records[0].observations[0].reacquisition, undefined);
+});
+
+test('second before-measurement detachment exhausts shared extra-lookup budget', async () => {
+    const h = harness([{ before: detachedBeforeMeasurement() }, { before: detachedBeforeMeasurement() }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), /uniquely connected and visible/);
+    assert.deepEqual(h.counts(), { lookups: 2, mouseCalls: 0 });
+    assert.deepEqual(h.calls, ['lookup', 'observe', 'dispose', 'lookup', 'observe', 'dispose']);
+});
+test('point detachment after first before-measurement reacquisition exhausts the same budget', async () => {
+    const error = pointError();
+    const h = harness([{ before: detachedBeforeMeasurement() }, { pointError: error, after: replaced() }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), actual => actual === error);
+    assert.deepEqual(h.counts(), { lookups: 2, mouseCalls: 0 });
+    assert.equal(h.calls.filter(call => call === 'scroll').length, 1);
+});
+test('before-measurement detachment after first point reacquisition exhausts the same budget', async () => {
+    const h = harness([{ pointError: pointError(), after: replaced() }, { before: detachedBeforeMeasurement() }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), /uniquely connected and visible/);
+    assert.deepEqual(h.counts(), { lookups: 2, mouseCalls: 0 });
+    assert.equal(h.calls.filter(call => call === 'scroll').length, 1);
+});
+
 test('locked pre-input point failure and positive replacement proof allow exactly one fresh lookup', async () => {
     const h = harness([{ pointError: pointError(), after: replaced() }, {}]);
     await clickExactSpaceChip(h.page, 'work', h.record);
@@ -130,6 +206,78 @@ for (const kind of ['record', 'dispose']) test(`${kind} failure after successful
     await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), value => value === error);
     assert.deepEqual(h.counts(), { lookups: 1, mouseCalls: 1 });
 });
+test('locked pre-input scroll detachment plus affirmative exact replacement uses one fresh lookup and one click', async () => {
+    const error = scrollError(), h = harness([{ scrollError: error, after: replaced() }, {}]);
+    await clickExactSpaceChip(h.page, 'work', h.record);
+    assert.deepEqual(h.counts(), { lookups: 2, mouseCalls: 1 });
+    const observed = h.records[0].observations[1];
+    assert.equal(observed.phase, 'scroll-failed');
+    assert.equal(observed.source.connected, false);
+    assert.equal(observed.current.connected, true);
+    assert.equal(observed.preInputVerified, true);
+    assert.equal(observed.reacquisition, 'detached-after-pre-input-scroll-failure');
+    assert.deepEqual(observed.error, { message: error.message, stack: error.stack });
+    assert.equal(h.calls.filter(call => call === 'point').length, 1);
+});
+
+for (const [name, after] of [
+    ['connected source', state()],
+    ['wrong source ID', replaced({ source: chip({ connected: false, spaceId: 'another' }) })],
+    ['wrong replacement', replaced({ current: chip({ spaceId: 'another' }) })],
+    ['missing replacement', replaced({ currentCount: 0, current: null })],
+    ['duplicate replacement', replaced({ currentCount: 2 })],
+    ['hidden replacement', replaced({ current: chip({ visibility: 'hidden' }) })],
+    ['unfocused document', replaced({ focused: false })]
+]) test(`locked scroll failure never reacquires without exact affirmative replacement: ${name}`, async () => {
+    const error = scrollError(), h = harness([{ scrollError: error, after }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), value => value === error);
+    assert.deepEqual(h.counts(), { lookups: 1, mouseCalls: 0 });
+    assert.equal(h.records[0].observations[1].reacquisition, undefined);
+});
+
+for (const [name, alter] of [
+    ['missing stack', () => undefined], ['wrong stack origin', stack => stack.replace('.assertConnectedElement ', '.click ')],
+    ['wrong driver', stack => stack.replace('/puppeteer-core/', '/unlocked-driver/')],
+    ['wrong CDP file', stack => stack.replace('/cdp/ElementHandle.js', '/api/ElementHandle.js')],
+    ['wrong same-install path', stack => stack.replace('cdp/ElementHandle.js:106', 'other/ElementHandle.js:106')],
+    ['missing wrapper frame', stack => stack.split('\n').slice(0, 3).join('\n')],
+    ...['Input.dispatchMouseEvent', 'Mouse.click', 'CdpMouse.click'].map(frame => [frame, stack => stack + '\n    at ' + frame + ' (Input.js:1:1)'])
+]) test(`unrecognized or uncertain scroll stack is terminal: ${name}`, async () => {
+    const error = scrollError(); error.stack = alter(error.stack);
+    const h = harness([{ scrollError: error, after: replaced() }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), value => value === error);
+    assert.deepEqual(h.counts(), { lookups: 1, mouseCalls: 0 });
+    assert.equal(h.records[0].observations.length, 1);
+});
+
+for (const [name, first, second] of [
+    ['before then scroll', { before: detachedBeforeMeasurement() }, { scrollError: scrollError(), after: replaced() }],
+    ['scroll then point', { scrollError: scrollError(), after: replaced() }, { pointError: pointError(), after: replaced() }],
+    ['point then scroll', { pointError: pointError(), after: replaced() }, { scrollError: scrollError(), after: replaced() }],
+    ['scroll then scroll', { scrollError: scrollError(), after: replaced() }, { scrollError: scrollError(), after: replaced() }]
+]) test(`only one shared lookup budget across all pre-input phases: ${name}`, async () => {
+    const h = harness([first, second]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record));
+    assert.deepEqual(h.counts(), { lookups: 2, mouseCalls: 0 });
+});
+
+test('post-scroll replacement observation unavailable preserves original driver failure and never clicks', async () => {
+    const error = scrollError(), observeError = new Error('synthetic read context lost');
+    const h = harness([{ scrollError: error, observeError }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), value => value === error);
+    assert.deepEqual(h.counts(), { lookups: 1, mouseCalls: 0 });
+    assert.equal(h.records[0].observations[1].phase, 'scroll-failed-observation-unavailable');
+    assert.equal(h.records[0].observations[1].error.message, error.message);
+    assert.equal(h.records[0].observations[1].observationError, observeError.message);
+});
+
+test('a mouse transport error with apparent locked scroll stack is never mistaken for pre-input failure', async () => {
+    const error = scrollError(), h = harness([{}], { mouseError: error });
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), value => value === error);
+    assert.deepEqual(h.counts(), { lookups: 1, mouseCalls: 1 });
+    assert.equal(h.records[0].mouseClickAttempts, 1);
+});
+
 test('renderer observation records retained/current exact identities, geometry and point hit without DOM writes', () => {
     const rect = { x: 20, y: 800, width: 80, height: 32 };
     const make = connected => ({ tagName: 'BUTTON', dataset: { spaceId: 'work' }, isConnected: connected, disabled: false,

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { assertTabMenuFixtureEnvironment, serveTabMenuFixture, assertTabMenuCancelled, assertTabMenuClosedTargetGone, assertTabMenuAlias,
-    assertTabMenuSavedEdit, assertTabMenuMuted, assertTabMenuDuplicated, assertTabMenuPinRemoved, watchTabMenuInvalidation, readRenamedTabSearch, openFreshTabMenu } from '../../scripts/paired-chrome-tab-menu.mjs';
+    assertTabMenuSavedEdit, assertUseCurrentUrlMenuAccessibility, assertTabMenuMuted, assertTabMenuDuplicated, assertTabMenuPinRemoved, watchTabMenuInvalidation, readRenamedTabSearch, openFreshTabMenu } from '../../scripts/paired-chrome-tab-menu.mjs';
 
 function aliasSearchHarness({ stale = false, query = 'nonce', twinChanged = false, timeOrigin = 42 } = {}) {
     let visible = false;
@@ -336,4 +336,41 @@ test('duplicate observation failure and teardown failure preserve original error
         assert.deepEqual(diagnostic.last.result.assertion, { expected: [1, 2], actual: [2, 1] });
         assert.equal(records.at(-1).phase, 'duplicate-observer-cleanup-failed');
     }
+});
+
+
+test('keyboard current-URL AX receipt retains strict scalar assertions without native handle functions', () => {
+    const native = { role: 'menuitem', name: 'Use Current URL for Pin', elementHandle: async () => null };
+    assert.throws(() => structuredClone(native), { name: 'DataCloneError' });
+    assert.deepEqual(structuredClone(assertUseCurrentUrlMenuAccessibility(native)), { role: 'menuitem', name: 'Use Current URL for Pin', disabled: null });
+    assert.deepEqual(assertUseCurrentUrlMenuAccessibility({ ...native, disabled: false }), { role: 'menuitem', name: 'Use Current URL for Pin', disabled: false });
+    for (const wrong of [null, { ...native, role: 'button' }, { ...native, name: 'Edit Pinned URL' }, { ...native, disabled: true }]) {
+        assert.throws(() => assertUseCurrentUrlMenuAccessibility(wrong));
+    }
+});
+
+test('genuine clipboard reads distinguish saved, live and closed results before the live URL becomes the saved URL', async () => {
+    const source = await readFile(new URL('../../scripts/paired-chrome-tab-menu.mjs', import.meta.url), 'utf8');
+    const at = source.indexOf('const copyCases = ['), end = source.indexOf('const beforeUseCurrent = await read();', at);
+    assert(at >= 0 && end > at);
+    const scope = source.slice(at, end);
+    let cursor = 0;
+    for (const line of [
+        "'copyLink', `${base}/ordinary`, 'ordinary-seed'",
+        "'copySavedUrl', `${base}/edited`, 'live-saved'",
+        "'copyLink', `${base}/away`, 'live-current'",
+        "'copyLink', `${base}/edited`, 'closed-saved'",
+        'assert.equal(findBookmark(beforeCopy, seeded.live.id).url, `${base}/edited`)',
+        'assert.equal(findBookmark(beforeCopy, seeded.closed.id).url, `${base}/edited`)',
+        'assert.equal(findTab(beforeCopy, pinTabId).url, `${base}/away`)',
+        'assert.notEqual(clipboardProof.at(-1).expected, expected)',
+        'await item(action)', "await input.press('KeyV')",
+        'assert.equal(await input.evaluate(node => node.value), expected)',
+        'assertTabMenuCancelled(beforeCopy, afterCopy)', "await checkpoint('clipboard'"
+    ]) {
+        const index = scope.indexOf(line, cursor);
+        assert(index >= cursor, 'Missing or out-of-order proof: ' + line);
+        cursor = index + line.length;
+    }
+    assert(!/clipboard\.read|overridePermissions|dispatchEvent\(/.test(scope));
 });

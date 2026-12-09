@@ -3,6 +3,7 @@
 Right-click a single Today tab or saved Space pin. The action belongs to the clicked row, never an unrelated active tab.
 
 - **Copy Link:** copies the live tab's current URL, or the exact closed pin's saved URL. A closed/moved live tab fails instead of falling back to the active tab.
+- **Copy Saved URL:** when one open Space pin has finished navigating away from its saved HTTP(S) origin or path, copies the bookmark's original address, including its query and fragment. **Copy Link** still copies the live page instead. This action neither opens nor navigates a tab, changes a pin, nor triggers restoration. Equal-URL pins are identified by their bookmark IDs. It is not offered for closed pins (use Copy Link there), multiple selected rows, Favorites, native split panes, or changes to just the query or fragment. If the worker cannot verify live pin ownership, including after it has gone cold, nothing is copied; the action does not silently initialize the store or reuse an old URL.
 - **Rename:** Today tabs use an Arcify-only alias keyed by live tab ID. A blank name resets the page title. Live and closed Space pins update the existing bookmark title by exact ID. Saved Favorites remain unchanged. Live rows also retain double-click Rename; closed pins use the menu so starting an edit cannot open their page.
 - **Edit Pinned URL:** accepts a complete supported URL for a live or closed Space pin. It preserves the title, bookmark ID, containing folder, and sibling order. It changes future opens and Back to Pinned URL, without navigating an open tab. The existing current-page shortcut is called **Use Current URL for Pin** and also preserves the saved title.
 - **Mute / Unmute Tab:** live rows only, reading current mute state before applying the change.
@@ -35,3 +36,5 @@ with Spotlight `019b527` passed all 39 full-suite cases, including these actions
 on Chrome 155.0.8059.39. Native sidebar-panel layout and Helium-specific manual
 acceptance remain outstanding; the menu module exercises ordinary sidebar tabs
 in a disposable CI profile.
+
+`Use Current URL for Pin` is also keyboard-accessible for a single open saved pin: focus its row, open the tab menu with Shift+F10, use the menu's arrow keys, and press Enter or Space on that action. This changes only the saved URL through the existing validated edit command; it does not navigate or reopen the live tab. Repeated keys or clicks while the action is pending do not submit it again.

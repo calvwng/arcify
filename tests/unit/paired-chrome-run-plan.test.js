@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { createHash } from 'node:crypto';
 import { readSourceText } from '../source-text.js';
+import { originalSavedSplitWatchBytes, savedSplitWatchPaths } from './helpers/saved-split-workflow-watch.js';
 import { createPairedChromeRunReport, beginPairedChromeCase, assertPairedChromeRunPassed } from '../../scripts/paired-chrome-run-plan.mjs';
 
 const smoke = readSourceText(new URL('../../scripts/paired-chrome-smoke.mjs', import.meta.url));
@@ -506,7 +507,7 @@ function assertOriginalWorkflowReceipts(workflow) {
         ['recovery-actions', 'ef0ee6ab8d6275b1509f56446bc011c1e10b99c968b459ec8997f2f0ab328c5f']
     ];
     // Only this exact reviewed companion upgrade is excluded from legacy bytes.
-    const legacyPinBytes = source => withoutLittleArcGate(source).replaceAll('c3e4e4d374136e608d447716c0321b32b2aa8cfb', '9c4462fb0f3cbfe2585757c43f34398e9c906fde');
+    const legacyPinBytes = source => withoutLittleArcGate(source).replaceAll('c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f', '9c4462fb0f3cbfe2585757c43f34398e9c906fde');
     assert.deepEqual(jobs.slice(0, 5).map(match => [match[1], digest(legacyPinBytes(match[0].trimEnd()))]), receipts);
     assert.equal(jobs[5][1], 'extended-actions');
     assert.equal(jobs[6][1], 'archive-actions');
@@ -516,7 +517,7 @@ function assertOriginalWorkflowReceipts(workflow) {
     assert.equal(jobs[8][1], 'move-drag');
     assert.equal(jobs[9][1], 'little-arc');
     // Existing supplemental jobs retain a56bd14 bytes except this exact peer-pin upgrade.
-    const archivePinBytes = source => withoutLittleArcGate(source).replaceAll('c3e4e4d374136e608d447716c0321b32b2aa8cfb', 'b510b3dbe8cfae6441fbc55a23ce19de30805a6d');
+    const archivePinBytes = source => withoutLittleArcGate(source).replaceAll('c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f', 'b510b3dbe8cfae6441fbc55a23ce19de30805a6d');
     assert.equal(digest(archivePinBytes(jobs[5][0].trimEnd())), '0d01f7440c701db284e286566d4acbd7ba3d590e52e01c8e54435a14aa92875c');
     assert.equal(digest(archivePinBytes(jobs[6][0].trimEnd())), 'aefdebbb6af8c3c11e312ecb716bb5d7c172117a9cffd0df638e3002216b6cdc');
     // Normalize only the reviewed additive Split/display watch paths; event/security configuration is unchanged.
@@ -524,7 +525,7 @@ function assertOriginalWorkflowReceipts(workflow) {
         'scripts/paired-chrome-spotlight-split.mjs', 'spotlight-split-actions.js',
         'tests/unit/spotlight-split-actions.test.js', 'tests/unit/paired-chrome-spotlight-split.test.js',
         'tests/unit/paired-chrome-split-wiring.test.js', 'scripts/lib/spotlight-pair-split-*.mjs', 'docs/spotlight-split-actions.md'];
-    const legacyWorkflow = originalNativeMenuWatchBytes(workflow);
+    const legacyWorkflow = originalNativeMenuWatchBytes(originalSavedSplitWatchBytes(workflow));
     const originalEvents = addedWatchPaths.reduce((source, path) => source.replace(`      - '${path}'\n`, ''), legacyWorkflow.slice(0, legacyWorkflow.indexOf('jobs:')))
         .replace(/  workflow_dispatch:\n    inputs:[\s\S]*?(?=  pull_request:)/, '  workflow_dispatch:\n');
     assert.equal(digest(originalEvents), '1bc18e330dfd97cfdca18fa5cb05a035dd3061ed1a61e182c82019aee5d1e1d1');
@@ -624,7 +625,10 @@ test('setup 0–2 supplies every recovery/action fixture dependency; later cases
 test('shared step gates, recovery/sidebar evidence and final failure handling preserve their reviewed bytes', () => {
     for (const [start, end, expected] of [
         ['async function step(', 'async function internal(', '791e0719836b826f1e9fac58a48514b9cdbb3de25cb9c658c9e854888a930835'],
-        ['async function runHostedOverlayRecovery()', '// Retain the same raw-target', '1b1dc1d20f36ee902e35121291cac88d4b9f3677d227f9083a187c03f7ba2e6c'],
+        // 2026-12-06: re-reviewed cold proof returns its exact stopped handle,
+        // rejects an ambiguous pre-stop cache, and preserves the same network,
+        // source, cleanup and evidence protocol. Other frozen regions are intact.
+        ['async function runHostedOverlayRecovery()', '// Retain the same raw-target', 'df8653e507599e8cea5baf5c874f68cf84a27abd121570793d7b6a22c76bca7e'],
         ['async function verifyRecoveredOverlaySidebar(', 'async function runHostedOverlayRecovery()', '27285659431753430ede7585b4027d73491e1ac1df4e8751fdedbc80f7173556'],
         ['    assert(report.screenshots.length > 0', null, 'b4864b3961076a90186da6bc9885b17c0eb31228514fa487d80daa7e9a46ef5b']
     ]) {
@@ -699,4 +703,20 @@ test('legacy callback receipts reject missing, duplicate or wrong native menu ad
 test('fresh helper wiring inverse rejects missing, duplicated and wrong-mode setup',async()=>{
  const definitions=[];await runOrchestration('full',null,definitions);const original=definitions.find(d=>d.caseIndex===36);
  for(const callback of [original.callback.replace(freshHelperSetup,''),original.callback.replace(freshHelperSetup,freshHelperSetup+freshHelperSetup),original.callback.replace("report.runMode === 'full'","report.runMode === 'favorite-lifecycle'")])assert.throws(()=>originalCallbackBytes({...original,callback}),/Exact full-only/);
+});
+
+test('the reviewed saved-Split watch block is required exactly once and in its original trigger position', () => {
+    const lines = savedSplitWatchPaths.map(path => "      - '" + path + "'\n");
+    const block = lines.join('');
+    assert(workflow.includes(block));
+    const normalized = originalSavedSplitWatchBytes(workflow);
+    assert(lines.every(line => !normalized.includes(line)));
+    assert.throws(() => originalSavedSplitWatchBytes(workflow.replace(lines[0], '')), /Exactly one/);
+    assert.throws(() => originalSavedSplitWatchBytes(workflow.replace(lines[0], lines[0] + lines[0])), /Exactly one/);
+    assert.throws(() => originalSavedSplitWatchBytes(workflow.replace(block, lines[1] + lines[0] + lines.slice(2).join(''))), /order and insertion point/);
+    const moved = workflow.replace(block, '').replace('jobs:\n', 'jobs:\n' + block);
+    assert.throws(() => originalSavedSplitWatchBytes(moved), /trigger header/);
+    const movedWithinHeader = workflow.replace(block, '').replace("      - 'native-split-safety.js'\n", block + "      - 'native-split-safety.js'\n");
+    assert.throws(() => originalSavedSplitWatchBytes(movedWithinHeader), /order and insertion point/);
+    assert.throws(() => assertOriginalWorkflowReceipts(workflow.replace(block, block + "      - 'unreviewed.js'\n")), /Expected values/);
 });
