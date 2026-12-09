@@ -1,6 +1,7 @@
 import { mountStartupPromptDiagnostic } from './startup-prompt-diagnostic-ui.js';
 import { normalizeColorOverrides, DEFAULT_SPACE_COLORS } from './space-colors.js';
 import { mountGroupProjectionStatus } from './group-projection-status-ui.js';
+import { mountGroupSyncPreference } from './group-sync-options.js';
 import { mountRecoveryVisibility } from './recovery-visibility-ui.js';
 import { mountFavoriteRestartDiagnostics } from './favorite-restart-diagnostics-ui.js';
 import { mountSavedLinksInventory } from './saved-links-inventory.js';
@@ -17,7 +18,7 @@ import './sidebar-appearance-options.js';
  * Critical Notes:
  * - Settings are synced across devices via chrome.storage.sync
  * - Auto-archive timing affects background script alarm configuration
- * - Changes trigger background script updates via message passing
+ * - Archive settings are observed by the background storage-change listener
  * - Provides real-time feedback for setting changes
  */
 
@@ -75,8 +76,6 @@ function applyColorOverrides(colorOverrides) {
 // Function to save options to chrome.storage
 async function saveOptions() {
   const defaultSpaceNameSelect = document.getElementById('defaultSpaceName');
-  const autoArchiveIdleMinutesInput = document.getElementById('autoArchiveIdleMinutes');
-  if (autoArchiveIdleMinutesInput && !autoArchiveIdleMinutesInput.disabled && !autoArchiveIdleMinutesInput.reportValidity()) return;
 
   // Collect color overrides (only non-default values)
   const colorOverrides = {};
@@ -91,10 +90,7 @@ async function saveOptions() {
     defaultSpaceName: defaultSpaceNameSelect?.value || 'Home',
     startupLauncherEnabled: getCheckboxValue(document.getElementById('startupLauncherEnabled'), false),
     startupPromptEnabled: getCheckboxValue(document.getElementById('startupPromptEnabled'), false),
-    autoArchiveEnabled: getCheckboxValue(document.getElementById('autoArchiveEnabled'), false),
-    autoArchiveIdleMinutes: parseInt(autoArchiveIdleMinutesInput?.value, 10) || 360,
     ordinaryFavoriteTabs: getCheckboxValue(document.getElementById('ordinaryFavoriteTabs'), false),
-    syncTabGroups: getCheckboxValue(document.getElementById('syncTabGroups'), false),
     invertTabOrder: getCheckboxValue(document.getElementById('invertTabOrder'), true),
     todayNewTabsAtTop: getCheckboxValue(document.getElementById('todayNewTabsAtTop'), true),
     showAllOpenTabsInCollapsedFolders: getCheckboxValue(document.getElementById('showAllOpenTabsInCollapsedFolders'), false),
@@ -109,11 +105,21 @@ async function saveOptions() {
     Logger.log('Settings saved:', settings);
 
     applyColorOverrides(settings.colorOverrides);
-    await chrome.runtime.sendMessage({ action: 'updateAutoArchiveSettings' });
     showToast();
   } catch (error) {
     Logger.error('Error saving settings:', error);
     showToast('Could not save settings. Please try again.');
+  }
+}
+
+// chrome.storage.onChanged already reconfigures the alarm for these keys.
+async function saveArchivePreference(patch) {
+  try {
+    await chrome.storage.sync.set(patch);
+    showToast();
+  } catch (error) {
+    Logger.error('Could not confirm archive setting:', error);
+    showToast('Could not confirm the archive setting. Reload Settings to check.');
   }
 }
 
@@ -145,7 +151,6 @@ async function restoreOptions() {
   setCheckboxValue(document.getElementById('startupPromptEnabled'), settings.startupPromptEnabled, false);
   setCheckboxValue(document.getElementById('autoArchiveEnabled'), settings.autoArchiveEnabled, false);
   setCheckboxValue(document.getElementById('ordinaryFavoriteTabs'), settings.ordinaryFavoriteTabs, false);
-  setCheckboxValue(document.getElementById('syncTabGroups'), settings.syncTabGroups, false);
   setCheckboxValue(document.getElementById('invertTabOrder'), settings.invertTabOrder, true);
   setCheckboxValue(document.getElementById('todayNewTabsAtTop'), settings.todayNewTabsAtTop, true);
   setCheckboxValue(document.getElementById('showAllOpenTabsInCollapsedFolders'), settings.showAllOpenTabsInCollapsedFolders, false);
@@ -250,17 +255,27 @@ function setupAutoSave() {
   addListenerIfExists('defaultSpaceName', 'change', saveOptions);
 
   // Auto-save for checkboxes (most just save immediately)
-  const checkboxIds = ['startupLauncherEnabled', 'startupPromptEnabled', 'ordinaryFavoriteTabs', 'syncTabGroups', 'invertTabOrder', 'todayNewTabsAtTop', 'showAllOpenTabsInCollapsedFolders', 'debugLoggingEnabled'];
+  const checkboxIds = ['startupLauncherEnabled', 'startupPromptEnabled', 'ordinaryFavoriteTabs', 'invertTabOrder', 'todayNewTabsAtTop', 'showAllOpenTabsInCollapsedFolders', 'debugLoggingEnabled'];
   checkboxIds.forEach(id => addListenerIfExists(id, 'change', saveOptions));
 
-  // Auto-archive checkbox needs special handling to update visibility
+  // Arcify may also be edited from the sidebar or another Options page.
+  // Only an explicit edit owns its archive key. Don't replay either value
+  // from this potentially stale form or re-arm the alarm for an unrelated edit.
   const autoArchiveCheckbox = addListenerIfExists('autoArchiveEnabled', 'change', () => {
-    updateAutoArchiveIdleMinutesVisibility(autoArchiveCheckbox?.checked);
-    saveOptions();
+    const enabled = autoArchiveCheckbox.checked;
+    updateAutoArchiveIdleMinutesVisibility(enabled);
+    return saveArchivePreference({ autoArchiveEnabled: enabled });
   });
 
-  // Auto-save for number input (with debounce)
-  addListenerIfExists('autoArchiveIdleMinutes', 'input', debouncedSave);
+  const interval = addListenerIfExists('autoArchiveIdleMinutes', 'change', () => {
+    if (interval.disabled || !interval.reportValidity()) return;
+    const minutes = Number(interval.value);
+    if (!/^\d+$/.test(interval.value) || !Number.isSafeInteger(minutes) || minutes < 1) {
+      showToast('Enter a whole number of minutes. The interval was not saved.');
+      return;
+    }
+    return saveArchivePreference({ autoArchiveIdleMinutes: minutes });
+  });
 
   // Auto-save for color pickers (with debounce)
   COLOR_NAMES.forEach(colorName => {
@@ -276,6 +291,17 @@ document.addEventListener('DOMContentLoaded', async () => {
   mountSavedLinksInventory(document, chrome);
   setupAdvancedOptions();
   try {
+    // Group sync owns only its explicit change and observes shared settings
+    // independently of the potentially stale legacy form below.
+    mountGroupSyncPreference(document, chrome, { notify(kind, error) {
+      if (kind === 'saved') showToast();
+      else if (kind === 'changed-elsewhere') showToast('Tab group sync changed elsewhere. The current setting is shown.');
+      else {
+        Logger.error('Could not confirm tab group sync:', error);
+        showToast(kind === 'load-error' ? 'Tab group sync could not load. Reload Settings.' :
+          'Could not confirm tab group sync. Reload Settings to check.');
+      }
+    } });
     await restoreOptions();
     setupAutoSave();
   } catch (error) {

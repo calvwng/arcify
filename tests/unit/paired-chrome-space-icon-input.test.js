@@ -87,8 +87,8 @@ test('input observer records native provenance passively and replaces old listen
 const spaces = () => [{ id: 'home', name: 'Personal', temporaryTabs: [], icon: null }, { id: 'work', name: 'Work', temporaryTabs: [22], icon: 'star' }];
 const appearance = (hidden = true) => ({ hideNames: String(hidden), activeSpaceId: 'home', viewport: { width: 224, height: 600 },
     chips: spaces().map(space => ({ id: space.id, name: space.name, headerName: space.name, nameVisible: !hidden,
-        title: `${space.name}\nDrag to reorder. Keyboard: Alt+Shift+Left or Right. Right-click or Shift+F10 for Space options.`,
-        aria: `Switch to space ${space.name}`, shortcuts: 'Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Shift+F10', tag: 'BUTTON', disabled: false,
+        title: `${space.name}\nDrag to reorder. Keyboard: Left/Right or Home/End to focus; Enter/Space to switch; Alt+Shift+Left or Right to reorder. Right-click or Shift+F10 for Space options.`,
+        aria: `Switch to space ${space.name}`, shortcuts: 'ArrowLeft ArrowRight Home End Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Shift+F10', tag: 'BUTTON', disabled: false,
         draggable: true, tabIndex: 0, active: space.id === 'home', glyph: space.icon ? '⭐' : null, iconVisible: Boolean(space.icon), iconAriaHidden: space.icon ? 'true' : null,
         fallback: space.icon ? null : '●', fallbackVisible: !space.icon && hidden, fallbackAriaHidden: space.icon ? null : 'true', rect: { x: 8, y: 560, width: hidden ? 32 : 80, height: 32 } })) });
 const appearanceRequest = hidden => ({ spaces: spaces(), activeSpaceId: 'home', hidden });

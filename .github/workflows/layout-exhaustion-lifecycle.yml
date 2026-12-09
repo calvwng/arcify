@@ -7,6 +7,7 @@ on:
       - 'scripts/packaged-layout-exhaustion*.mjs'
       - 'scripts/packaged-grouping-status.mjs'
       - 'group-projection-*.js'
+      - 'group-sync-options.js'
       - 'tab-group-sync.js'
       - 'tests/unit/packaged-layout-exhaustion.test.js'
       - 'scripts/paired-chrome-runtime/**'
