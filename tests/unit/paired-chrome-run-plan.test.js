@@ -188,7 +188,7 @@ test('actual smoke orchestration preserves full order and explicitly gates each 
 
 // Execute only the runner's real branch/step orchestration. The callbacks are
 // never invoked: no runner import, Chrome, fixture mutation or native input.
-const orchestration = smoke.slice(smoke.indexOf('    await step(stepNames[0]'), smoke.indexOf("    assert(report.screenshots.length > 0"));
+const orchestration = smoke.slice(smoke.indexOf('    await step(stepNames[0]'), smoke.indexOf("    // This passive final check also catches"));
 async function runOrchestration(mode, failAt = null, definitions = []) {
     const report = createPairedChromeRunReport(names, mode);
     const failure = new Error('Selected case failed');
@@ -419,7 +419,21 @@ function originalGroupSyncReadinessCallback(definition){
 }
 
 const freshHelperSetup = "        if (report.runMode === 'full') spotlightOptions = await recreateFixtureHelpers({browser,apiPage:arcifyOptions,spotlightId,oldOptions:spotlightOptions,pageForUrl,observePage,poll,\n            record:async evidence=>{report.helperIsolation=structuredClone(evidence);await saveReport();}});\n";
+// Inverse only the two additive first-install evidence calls at their exact
+// positions. Keep the previous initial cleanup and all native callback digests.
+const initialGuideObservation = "        report.spotlightGuideLifecycle = await observeInitialSpotlightGuide({browser,spotlightId,poll,readLifecycle:()=>report.targetLifecycle});\n";
+const initialGuideCleanupAssertion = "        assert.equal((await browser.pages()).filter(page => page.url() === `chrome-extension://\${spotlightId}/installation-onboarding.html`).length, 0,\n            'Initial Spotlight Guide cleanup must close the exact first-run document');\n";
+const existingGuideCleanup = "        for (const page of await browser.pages()) if (/installation-onboarding\\.html/.test(page.url())) await page.close();\n";
+function originalGuideInstallCallback(item) {
+    if (item.caseIndex !== 0) return item.callback;
+    const block = initialGuideObservation + existingGuideCleanup + initialGuideCleanupAssertion;
+    assert.equal(item.callback.split(block).length-1, 1, 'Exact reviewed first-install Guide observation and cleanup block required');
+    for (const part of [initialGuideObservation, initialGuideCleanupAssertion])
+        assert.equal(item.callback.split(part).length-1, 1, 'Guide evidence must be unique');
+    return item.callback.replace(block, existingGuideCleanup);
+}
 function originalCallbackBytes(item) {
+    item={...item,callback:originalGuideInstallCallback(item)};
     if(item.caseIndex===36){
         assert.equal(item.callback.split(freshHelperSetup).length-1,1,"Exact full-only fresh helper setup must appear once");
         item={...item,callback:item.callback.replace(freshHelperSetup,'')};
@@ -534,7 +548,7 @@ function assertOriginalWorkflowReceipts(workflow) {
         ['recovery-actions', 'ef0ee6ab8d6275b1509f56446bc011c1e10b99c968b459ec8997f2f0ab328c5f']
     ];
     // Only this exact reviewed companion upgrade is excluded from legacy bytes.
-    const legacyPinBytes = source => withoutLittleArcGate(source).replaceAll('c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f', '9c4462fb0f3cbfe2585757c43f34398e9c906fde');
+    const legacyPinBytes = source => withoutLittleArcGate(source).replaceAll('6a2dccaf6a58d731aef2932b5cb62b938098f3d7', '9c4462fb0f3cbfe2585757c43f34398e9c906fde');
     assert.deepEqual(jobs.slice(0, 5).map(match => [match[1], digest(legacyPinBytes(match[0].trimEnd()))]), receipts);
     assert.equal(jobs[5][1], 'extended-actions');
     assert.equal(jobs[6][1], 'archive-actions');
@@ -544,7 +558,7 @@ function assertOriginalWorkflowReceipts(workflow) {
     assert.equal(jobs[8][1], 'move-drag');
     assert.equal(jobs[9][1], 'little-arc');
     // Existing supplemental jobs retain a56bd14 bytes except this exact peer-pin upgrade.
-    const archivePinBytes = source => withoutLittleArcGate(source).replaceAll('c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f', 'b510b3dbe8cfae6441fbc55a23ce19de30805a6d');
+    const archivePinBytes = source => withoutLittleArcGate(source).replaceAll('6a2dccaf6a58d731aef2932b5cb62b938098f3d7', 'b510b3dbe8cfae6441fbc55a23ce19de30805a6d');
     assert.equal(digest(archivePinBytes(jobs[5][0].trimEnd())), '0d01f7440c701db284e286566d4acbd7ba3d590e52e01c8e54435a14aa92875c');
     assert.equal(digest(archivePinBytes(jobs[6][0].trimEnd())), 'aefdebbb6af8c3c11e312ecb716bb5d7c172117a9cffd0df638e3002216b6cdc');
     // Normalize only the reviewed additive Split/display watch paths; event/security configuration is unchanged.
@@ -758,4 +772,16 @@ test('the reviewed saved-Split watch block is required exactly once and in its o
     const movedWithinHeader = workflow.replace(block, '').replace("      - 'native-split-safety.js'\n", block + "      - 'native-split-safety.js'\n");
     assert.throws(() => originalSavedSplitWatchBytes(movedWithinHeader), /order and insertion point/);
     assert.throws(() => assertOriginalWorkflowReceipts(workflow.replace(block, block + "      - 'unreviewed.js'\n")), /Expected values/);
+});
+
+test('first-install Guide evidence inverse rejects missing, duplicated or relocated additions while preserving original callback bytes',async()=>{
+    const definitions=[];await runOrchestration('full',null,definitions);
+    const orig=definitions.find(d=>d.caseIndex===0);
+    for(const callback of [
+        orig.callback.replace(initialGuideObservation,''),
+        orig.callback.replace(initialGuideCleanupAssertion,''),
+        orig.callback.replace(initialGuideObservation,initialGuideObservation+initialGuideObservation),
+        orig.callback.replace(existingGuideCleanup+initialGuideCleanupAssertion,initialGuideCleanupAssertion+existingGuideCleanup)
+    ]) assert.throws(()=>originalGuideInstallCallback({...orig,callback}),/Guide observation|Guide evidence/);
+    assert.notEqual(digest({...orig,callback:originalCallbackBytes({...orig,callback:orig.callback+'\n// unrelated mutation'})}),digest({...orig,callback:originalCallbackBytes(orig)}));
 });
