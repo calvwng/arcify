@@ -67,7 +67,7 @@ test('workflow watches new evidence/runtime/paint/docs with all nine legacy exac
         assert(workflow.includes(`- '${path}'`), `Missing required workflow watch path: ${path}`);
     }
     const pin = runner.match(/const PINNED_SPOTLIGHT = '([0-9a-f]{40})'/)[1];
-    assert.equal(pin, 'c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f');
+    assert.equal(pin, '6a2dccaf6a58d731aef2932b5cb62b938098f3d7');
     assert.equal((workflow.match(new RegExp(`ref: ${pin}`, 'g')) || []).length, 11);
     assert.match(runner, /assert\.deepEqual\(await windowBState\(\), fixture.windowBBaseline/);
     assert.match(runner, /assertNoPageErrors\(report.diagnostics\)/);

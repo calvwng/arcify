@@ -14,7 +14,7 @@ import { exerciseBookmarkFallback } from './paired-chrome-bookmark-fallback.mjs'
 import { exerciseMoveToNewWindow } from './paired-chrome-move-window.mjs';
 import { exerciseTabMenuActions, serveTabMenuFixture } from './paired-chrome-tab-menu.mjs';
 import { exerciseOrdinaryFavorites, serveOrdinaryFavoriteFixture, summarizeFavoriteOwnership, seedFocusedReloadSpacePins } from './paired-chrome-ordinary-favorites.mjs';
-import { recreateFixtureHelpers } from './paired-chrome-helper-isolation.mjs';
+import { recreateFixtureHelpers, observeInitialSpotlightGuide, assertSpotlightGuideTargets } from './paired-chrome-helper-isolation.mjs';
 import { normalizeReloadControlWindow } from './paired-chrome-control-window.mjs';
 import { readReloadOnboardingState, readReloadOnboardingDocument, waitForExpectedReloadOnboarding } from './paired-chrome-reload-onboarding.mjs';
 import { GLOBAL_FAVORITES_FEATURE } from '../spotlight-bridge-protocol.js';
@@ -87,9 +87,9 @@ if (process.getuid?.() === 0) throw new Error('Run as the ordinary runner user; 
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const COMPANION = resolve(process.argv[2] || resolve(ROOT, '../arcify-spotlight'));
-const PINNED_SPOTLIGHT = 'c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f';
+const PINNED_SPOTLIGHT = '6a2dccaf6a58d731aef2932b5cb62b938098f3d7';
 // Every scope qualifies the same reconciled companion; retain scope-specific provenance checks.
-const PINNED_LITTLE_ARC_SPOTLIGHT = 'c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f';
+const PINNED_LITTLE_ARC_SPOTLIGHT = '6a2dccaf6a58d731aef2932b5cb62b938098f3d7';
 const stepNames = [
     'Sandboxed Chrome startup and exact extension identities',
     'Unpaired rejection and options-UI pairing',
@@ -889,6 +889,11 @@ async function reloadPairedExtension(name, { preserveForeground = false } = {}) 
         const replacement = await browser.waitForTarget(target => target !== workerTarget && target.type() === 'service_worker' && target.url() === url);
         await blockExternalHttps(replacement);
         evidence.identity = await waitForExtensionWorkerIdentity(await replacement.worker(), id);
+        if (name === 'spotlight') {
+            assert.equal(evidence.identity.manifest.version, report.extensions.spotlight.version, 'Reload must use the same installed Spotlight version');
+            evidence.spotlightGuideTargets = assertSpotlightGuideTargets(report.targetLifecycle, spotlightId,
+                report.spotlightGuideLifecycle.initialTargetIds);
+        }
     } finally {
         try { await recordRegistry('final', await readRegistry()); }
         catch (error) { report.diagnostics.push({ type: 'reload-registry-read', message: error.message }); }
@@ -1042,7 +1047,10 @@ try {
                 assert.equal(findInstalledExtension(report.installedExtensions, expected).enabled, true);
             }
         } finally { await installedSession.detach(); await saveReport(); }
+        report.spotlightGuideLifecycle = await observeInitialSpotlightGuide({browser,spotlightId,poll,readLifecycle:()=>report.targetLifecycle});
         for (const page of await browser.pages()) if (/installation-onboarding\.html/.test(page.url())) await page.close();
+        assert.equal((await browser.pages()).filter(page => page.url() === `chrome-extension://${spotlightId}/installation-onboarding.html`).length, 0,
+            'Initial Spotlight Guide cleanup must close the exact first-run document');
         arcifyOptions = await observePage(await browser.newPage());
         await arcifyOptions.goto(`chrome-extension://${arcifyId}/options.html`);
         await screenshot(arcifyOptions, 'installed-arcify-options');
@@ -2550,6 +2558,10 @@ try {
     },{windowIsolation:false});
     } // Preserve both original full/favorite-lifecycle endings unchanged.
 
+    // This passive final check also catches a delayed auto-open after the
+    // reload helper's immediate check. No new action or focus retry.
+    report.spotlightGuideLifecycle.finalTargetIds = assertSpotlightGuideTargets(report.targetLifecycle,
+        spotlightId, report.spotlightGuideLifecycle.initialTargetIds);
     assert(report.screenshots.length > 0, 'Successful browser verification requires screenshot evidence.');
     assertNoTargetCrashes(report.targetLifecycle);
     assertNoPageErrors(report.diagnostics);
