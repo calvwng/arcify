@@ -114,6 +114,69 @@ for (const kind of ['inactive source', 'other window sibling', 'saved split sibl
     });
 }
 
+function lastTodayRow() {
+    const f = todayRowClose(), url = 'chrome-extension://test/empty-space.html';
+    f.store.spaces[0].temporaryTabs = [1];
+    f.tabs.delete(3);
+    chrome.runtime = { getURL: () => url };
+    chrome.tabs.create = async params => {
+        assert.deepEqual(params, {windowId:10, active:false, url});
+        f.effects.push(['create', 5]);
+        const tab = {id:5,windowId:10,active:false,url};
+        f.tabs.set(5,tab);
+        await f.hooks.afterCreate?.(tab);
+        return {...tab};
+    };
+    return {...f,url};
+}
+
+test('last Today close shows an unowned empty page instead of a different Space', async () => {
+    const f = lastTodayRow();
+    assert.equal((await f.run()).success, true);
+    assert.deepEqual(f.effects,[['create',5],['select',5],['close',1]]);
+    assert.equal(f.tabs.get(5).active,true);
+    assert.equal(f.store.active[10],'s');
+    assert.equal(f.store.spaces.some(s => s.temporaryTabs.includes(5)),false);
+    assert(f.tabs.has(4));
+});
+
+test('last Today close reuses the exact local empty page, not a same-origin lookalike', async () => {
+    const f = lastTodayRow();
+    f.tabs.set(6,{id:6,windowId:10,url:f.url+'?lookalike'});
+    f.tabs.set(7,{id:7,windowId:20,url:f.url});
+    f.tabs.set(8,{id:8,windowId:10,url:f.url});
+    assert.equal((await f.run()).success,true);
+    assert.deepEqual(f.effects,[['select',8],['close',1]]);
+});
+
+test('last Today close without other-Space tabs in the window does not open a helper', async () => {
+    const f=lastTodayRow();
+    f.tabs.get(4).windowId=20;
+    assert.equal((await f.run()).success,true);
+    assert.deepEqual(f.effects,[['close',1]]);
+});
+
+test('failed empty page creation leaves the original tab open', async () => {
+    const f=lastTodayRow();
+    chrome.tabs.create=async()=>{throw Error('No empty page')};
+    assert.equal((await f.run()).success,false);
+    assert.deepEqual(f.effects,[]);
+    assert(f.tabs.has(1));
+});
+
+for (const navigate of [false,true]) test('new activation during empty page creation wins, cleanup respects navigation: '+navigate, async () => {
+    const f=lastTodayRow();
+    f.hooks.afterCreate=tab=>{
+        if(navigate)tab.url='https://elsewhere.test/';
+        f.activate(4);
+    };
+    f.hooks.remove=id=>f.effects.push(['close',id]);
+    assert.equal((await f.run()).success,false);
+    assert.deepEqual(f.effects,navigate?[['create',5]]:[['create',5],['close',5]]);
+    assert(f.tabs.has(1));
+    assert.equal(f.tabs.get(4).active,true);
+});
+
 test('a deliberate switch during validation wins and no tab closes', async () => {
     const f = todayRowClose();
     f.hooks.get = id => { if (id === 3) f.activate(4); };

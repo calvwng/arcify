@@ -16,9 +16,17 @@ async function selectTodayCloseNeighbor(store, request, source, checkSource) {
     const removal = chrome.tabs.onRemoved;
     const detach = chrome.tabs.onDetached;
     const replacement = chrome.tabs.onReplaced;
-    let changed = false, intended = null;
+    let changed = false, intended = null, created = null, ready = false;
+    const observedActive = new Set();
+    const emptyUrl = chrome.runtime?.getURL?.('empty-space.html');
+    const isEmpty = tab => Boolean(emptyUrl && tab && tab.windowId === request.windowId && !tab.incognito &&
+        !tab.pinned && !hasNativeSplit(tab) && (tab.url === emptyUrl || tab.pendingUrl === emptyUrl) &&
+        (!tab.url || tab.url === emptyUrl) && (!tab.pendingUrl || tab.pendingUrl === emptyUrl) &&
+        !store.spaces.some(s => s.temporaryTabs.includes(tab.id) || s.spaceBookmarks.includes(tab.id)));
     const observeFocus = ({ windowId, tabId }) => {
-        if (windowId === request.windowId && tabId !== intended) changed = true;
+        if (windowId !== request.windowId) return;
+        observedActive.add(tabId);
+        if (tabId !== intended) changed = true;
     };
     const observeLoss = id => { if (id === source.id || id === intended) changed = true; };
     const observeReplacement = (_newId, oldId) => observeLoss(oldId);
@@ -36,17 +44,44 @@ async function selectTodayCloseNeighbor(store, request, source, checkSource) {
             !store.isTransientTab?.(tab) && !store.provisional?.has(tab.id) && !store.recoveryCandidates?.has(tab.id) &&
             store.spaces.reduce((n, s) => n + [...s.temporaryTabs, ...s.spaceBookmarks].filter(id => id === tab.id).length, 0) === 1;
         const byId = new Map(native.map(tab => [tab.id, tab]));
-        const neighbor = [...ids.slice(index + 1), ...ids.slice(0, index).reverse()].map(id => byId.get(id)).find(eligible);
-        if (!neighbor) return; // No local Today successor; retain current browser behavior.
-        const fresh = await chrome.tabs.get(neighbor.id);
+        let successor = [...ids.slice(index + 1), ...ids.slice(0, index).reverse()].map(id => byId.get(id)).find(eligible);
+        let valid = eligible;
+        if (!successor) {
+            // Only fill the gap when closing the last live Today tab in this
+            // window could select a tab owned by a different Space. Don't
+            // move another Space's tab or redefine native tab activations.
+            const localTodayRemains = ids.some(id => id !== source.id && byId.has(id));
+            const anotherSpaceIsOpen = store.spaces.some(s => s.id !== request.spaceId &&
+                [...s.temporaryTabs, ...s.spaceBookmarks].some(id => id !== source.id && byId.has(id)));
+            if (localTodayRemains || !anotherSpaceIsOpen || !emptyUrl) return;
+            successor = native.find(isEmpty);
+            valid = isEmpty;
+            if (!successor) {
+                const current = await checkSource();
+                if (changed || !current.active) throw stale();
+                created = await chrome.tabs.create({ windowId: request.windowId, url: emptyUrl, active: false });
+                successor = created;
+                if (changed || !integer(successor?.id) || successor.id === source.id) throw stale();
+            }
+        }
+        const fresh = await chrome.tabs.get(successor.id);
         const current = await checkSource();
-        if (changed || !current.active || fresh.id !== neighbor.id || !eligible(fresh)) throw stale();
-        intended = neighbor.id;
+        if (changed || !current.active || fresh.id !== successor.id || !valid(fresh)) throw stale();
+        intended = successor.id;
         const selected = await chrome.tabs.update(intended, { active: true });
-        if (changed || !selected?.active || selected.id !== intended || !eligible(selected)) throw stale();
+        if (changed || !selected?.active || selected.id !== intended || !valid(selected)) throw stale();
         await checkSource();
         if (changed) throw stale();
+        ready = true;
     } finally {
+        // Only clean up our own unused, unchanged background page. Never
+        // close a page that was activated or navigated during the operation.
+        if (!ready && integer(created?.id) && created.id !== source.id && intended !== created.id) {
+            try {
+                const unused = await chrome.tabs.get(created.id);
+                if (!unused.active && !observedActive.has(unused.id) && isEmpty(unused)) await chrome.tabs.remove(created.id);
+            } catch { /* Already gone or no longer ours to discard. */ }
+        }
         for (const [event, listener] of guards) event?.removeListener(listener);
     }
 }
