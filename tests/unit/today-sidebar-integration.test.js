@@ -1133,6 +1133,23 @@ test('real sidebar wires closed/live saved batches and clicked folders to exact 
 });
 
 
+test('the Today row X requests a same-Space successor for exactly the clicked tab', async () => {
+    clear(); await refresh();
+    const [first, second] = document.querySelectorAll('.space.active [data-tab-type="temporary"] .tab[data-tab-id]');
+    assert(first && second);
+    event(second, 'click', {ctrlKey: true});
+    const button = first.querySelector('.tab-close'); assert(button);
+    const tabId = Number(first.dataset.tabId);
+    const before = closeRequests.length;
+    const nativeBefore = structuredClone(tabs);
+    event(button, 'click'); await wait(50);
+    assert.equal(closeRequests.length, before + 1);
+    assert.deepEqual(closeRequests.at(-1), {type:'closeSelectedTabs', windowId:10, spaceId:'alpha', bookmarkFolderId:'p',
+        entries:[{tabId, url:tabs.find(t=>t.id===tabId).url}], keepTodayFocus:true, reverseTodayOrder:false});
+    assert.deepEqual(tabs, nativeBefore, 'the sidebar delegates rather than directly removing the native tab');
+    clear();
+});
+
 test('real sidebar close selected pins keeps closed pins out of live request and consumes selection', async () => {
     clear(); await refresh();
     const a = row('b0'), b = row('b10'); assert(a && b);

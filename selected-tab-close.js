@@ -8,6 +8,49 @@ const integer = value => Number.isSafeInteger(value) && value > 0;
 const text = value => typeof value === 'string' && value.length > 0 && value.length <= 16384;
 const stale = () => new Error('The selected tabs changed. Select them again before closing.');
 
+// Only an explicit sidebar row close may choose a successor. Never try to
+// infer a close from tabs.onActivated: a deliberate Space jump looks the same.
+async function selectTodayCloseNeighbor(store, request, source, checkSource) {
+    if (!source.active || hasNativeSplit(source)) return;
+    const activation = chrome.tabs.onActivated;
+    const removal = chrome.tabs.onRemoved;
+    const detach = chrome.tabs.onDetached;
+    const replacement = chrome.tabs.onReplaced;
+    let changed = false, intended = null;
+    const observeFocus = ({ windowId, tabId }) => {
+        if (windowId === request.windowId && tabId !== intended) changed = true;
+    };
+    const observeLoss = id => { if (id === source.id || id === intended) changed = true; };
+    const observeReplacement = (_newId, oldId) => observeLoss(oldId);
+    const guards = [[activation, observeFocus], [removal, observeLoss], [detach, observeLoss], [replacement, observeReplacement]];
+    for (const [event, listener] of guards) event?.addListener(listener);
+    try {
+        const native = await chrome.tabs.query({ windowId: request.windowId });
+        const space = store.spaces.find(s => s.id === request.spaceId);
+        const ids = [...(space?.temporaryTabs ?? [])];
+        if (request.reverseTodayOrder) ids.reverse();
+        const index = ids.indexOf(source.id);
+        if (changed || index < 0 || !native.some(t => t.id === source.id && t.active)) throw stale();
+        const eligible = tab => tab && tab.windowId === request.windowId && !tab.incognito && !tab.pinned &&
+            !hasNativeSplit(tab) && !isStartupLauncherTab(tab) && !store.isGlobalTab?.(tab.id) &&
+            !store.isTransientTab?.(tab) && !store.provisional?.has(tab.id) && !store.recoveryCandidates?.has(tab.id) &&
+            store.spaces.reduce((n, s) => n + [...s.temporaryTabs, ...s.spaceBookmarks].filter(id => id === tab.id).length, 0) === 1;
+        const byId = new Map(native.map(tab => [tab.id, tab]));
+        const neighbor = [...ids.slice(index + 1), ...ids.slice(0, index).reverse()].map(id => byId.get(id)).find(eligible);
+        if (!neighbor) return; // No local Today successor; retain current browser behavior.
+        const fresh = await chrome.tabs.get(neighbor.id);
+        const current = await checkSource();
+        if (changed || !current.active || fresh.id !== neighbor.id || !eligible(fresh)) throw stale();
+        intended = neighbor.id;
+        const selected = await chrome.tabs.update(intended, { active: true });
+        if (changed || !selected?.active || selected.id !== intended || !eligible(selected)) throw stale();
+        await checkSource();
+        if (changed) throw stale();
+    } finally {
+        for (const [event, listener] of guards) event?.removeListener(listener);
+    }
+}
+
 // Serialize with ownership changes. Native browser operations remain non-atomic;
 // never retry a failed remove or substitute a replacement tab identity.
 export async function closeSelectedTabs(store, request) {
@@ -18,7 +61,9 @@ export async function closeSelectedTabs(store, request) {
             !Array.isArray(request.entries) || !request.entries.length || request.entries.length > 100 ||
             request.entries.some(e => !e || !integer(e.tabId) || typeof e.url !== 'string' || e.url.length > 16384 ||
                 (e.bookmarkId !== undefined && (!text(e.bookmarkId) || !text(e.parentId)))) ||
-            new Set(request.entries.map(e => e.tabId)).size !== request.entries.length) throw new Error('Invalid close selection.');
+            new Set(request.entries.map(e => e.tabId)).size !== request.entries.length ||
+            (request.keepTodayFocus !== undefined && (request.keepTodayFocus !== true || request.entries.length !== 1 || request.entries[0].bookmarkId ||
+                typeof request.reverseTodayOrder !== 'boolean'))) throw new Error('Invalid close selection.');
         const owner = entry => {
             const space = store.spaces.find(s => s.id === request.spaceId);
             const memberships = store.spaces.flatMap(s => ['temporaryTabs', 'spaceBookmarks'].flatMap(section =>
@@ -47,13 +92,15 @@ export async function closeSelectedTabs(store, request) {
                 tab.pendingUrl && tab.pendingUrl !== entry.url) throw stale();
             // Avoid browser-owned split side effects on an unselected peer.
             if (request.entries.length > 1 && hasNativeSplit(tab)) throw new Error('End Split View before closing selected tabs.');
+            return tab;
         }
         try {
             // Validate the entire immutable batch before the first removal.
             for (const entry of request.entries) await check(entry);
             for (const entry of request.entries) {
                 attempted = false;
-                await check(entry);
+                const tab = await check(entry);
+                if (request.keepTodayFocus) await selectTodayCloseNeighbor(store, request, tab, () => check(entry));
                 attempted = true;
                 await chrome.tabs.remove(entry.tabId);
                 completed.push(entry.tabId);

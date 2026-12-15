@@ -3052,6 +3052,23 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, d
         const activeSpace = spaces.find(s => s.id === activeSpaceId);
         Logger.log("activeSpace", activeSpace);
         const isCurrentlyPinned = activeSpace?.spaceBookmarks.includes(tab.id);
+        const today = tabElement.closest('[data-tab-type="temporary"]');
+        if (today && !isPinned && !isCurrentlyPinned && !isBookmarkOnly && Number.isSafeInteger(tab.id)) {
+            // Send the exact rendered row, rather than a multi-selection or a
+            // generic native close. The worker rechecks Space/window ownership.
+            if (actionButton.disabled || !currentWindow || !activeSpace?.bookmarkFolderId ||
+                tabElement.closest('.space')?.dataset.spaceId !== activeSpace.id) return;
+            actionButton.disabled = true;
+            try {
+                const result = await chrome.runtime.sendMessage({ type: 'closeSelectedTabs',
+                    windowId: currentWindow.id, spaceId: activeSpace.id, bookmarkFolderId: activeSpace.bookmarkFolderId,
+                    entries: [{ tabId: tab.id, url: tabElement.dataset.url || tab.url || tab.pendingUrl || '' }],
+                    keepTodayFocus: true, reverseTodayOrder: today.dataset.todayOrderInverted === 'true' });
+                if (!result?.success) showFavoritesStatus(result?.error || 'Could not verify the tab closed.');
+            } catch (error) { showFavoritesStatus(error.message); }
+            finally { actionButton.disabled = false; }
+            return;
+        }
         closeTab(tabElement, tab, isCurrentlyPinned, isBookmarkOnly);
     });
 
