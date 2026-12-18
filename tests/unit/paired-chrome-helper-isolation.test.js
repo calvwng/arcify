@@ -1,6 +1,6 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {committedHelperWitness,readCommittedHelperState} from '../../scripts/paired-chrome-helper-isolation.mjs';
+import {committedHelperWitness,readCommittedHelperState,spotlightGuideTargetIds,assertSpotlightGuideTargets,observeInitialSpotlightGuide,recreateFixtureHelpers} from '../../scripts/paired-chrome-helper-isolation.mjs';
 import {createSpaceRankCheckpoint} from '../../space-continuity.js';
 import {createExplicitCheckpoint} from '../../explicit-today-ownership.js';
 import {sealDurableLayout} from '../../durable-today-layout.js';
@@ -42,4 +42,68 @@ for(const mode of ['full','favorite-lifecycle'])test(`main ${mode} setup preserv
  const run=Function('step','stepNames','normalizeReloadControlWindow','exerciseOrdinaryFavorites','fixture','report','saveReport','arcifyOptions','spotlightOptions','pageForUrl','poll','arcifyId','spotlightId','browser','observePage','recreateFixtureHelpers',`return(async()=>{${fragment}})()`);
  await assert.rejects(run(async(_name,fn)=>fn(),[],async()=>{calls.push('normalize');throw Error('unsafe-normalize');},async()=>calls.push('lifecycle'),{windowA:2},{runMode:mode},async()=>{},{},{},()=>{},()=>{},'a','b',{},()=>{},async()=>{calls.push('fresh');throw Error('unsafe-fresh');}),mode==='full'?/unsafe-fresh/:/unsafe-normalize/);
  assert.deepEqual(calls,mode==='full'?['fresh']:['normalize']);
+});
+
+const id='a'.repeat(32), url=`chrome-extension://${id}/installation-onboarding.html`;
+const record=(event, targetId, targetUrl=url, source='browser',type='page')=>({
+    source,event,details:{targetInfo:{targetId,type,url:targetUrl}}
+});
+const initial=[record('Target.targetCreated','initial','about:blank'),
+    record('Target.targetInfoChanged','initial'),record('Target.targetInfoChanged','initial')];
+test('counts exact initial Guide once even when URL appears after native target creation',()=>{
+    assert.deepEqual(spotlightGuideTargetIds(initial,id),['initial']);
+    assert.deepEqual(assertSpotlightGuideTargets(initial,id,['initial']),['initial']);
+});
+test('rejects any additional Guide target even when a new tab was already closed',()=>{
+    const events=[...initial,record('Target.targetCreated','late'),
+        {source:'browser',event:'Target.targetDestroyed',details:{targetId:'late'}}];
+    assert.throws(()=>assertSpotlightGuideTargets(events,id,['initial']),/No new Guide target/);
+});
+test('rejects a Guide first observed as an updated URL after restarted browser',()=>{
+    assert.throws(()=>assertSpotlightGuideTargets([...initial,record('Target.targetInfoChanged','new',url,'restarted-browser')],id,['initial']),/No new Guide target/);
+});
+test('unrelated extension paths, workers and non-browser sessions are not Guide page targets',()=>{
+    const events=[...initial,record('Target.targetCreated','other',`chrome-extension://${'b'.repeat(32)}/installation-onboarding.html`),
+        record('Target.targetCreated','options',`chrome-extension://${id}/options.html`),
+        record('Target.targetCreated','worker',url,'browser','service_worker'),
+        record('Target.targetCreated','nonbrowser',url,'worker:spotlight')];
+    assert.deepEqual(spotlightGuideTargetIds(events,id),['initial']);
+});
+test('an exact guide target without identity fails closed',()=>{
+    assert.throws(()=>spotlightGuideTargetIds([record('Target.targetCreated',null)],id),/exact native target identity/);
+});
+test('runner verifies genuine initial document, same-version reload and passive final target check; no new fixture Guide',()=>{
+    const runner=readFileSync(new URL('../../scripts/paired-chrome-smoke.mjs',import.meta.url),'utf8');
+    const helper=readFileSync(new URL('../../scripts/paired-chrome-helper-isolation.mjs',import.meta.url),'utf8');
+    assert(runner.indexOf('await observeInitialSpotlightGuide') < runner.indexOf('Initial Spotlight Guide cleanup'));
+    assert.match(runner,/evidence\.identity\.manifest\.version, report\.extensions\.spotlight\.version/);
+    assert.match(runner,/evidence\.spotlightGuideTargets = assertSpotlightGuideTargets/);
+    assert(runner.indexOf('report.spotlightGuideLifecycle.finalTargetIds') < runner.indexOf("report.status = 'passed'"));
+    assert.match(helper,/No automatic Spotlight Guide may remain/);
+    assert.match(helper,/const paths=\['options.html'\]/);
+    assert.match(helper,/fresh existing Options helper retains committed current authority/);
+});
+
+test('initial Guide observer attests one exact native tab and one browser target without changing focus',async()=>{
+    const seen=[];
+    const page={url:()=>url,waitForFunction:async(_fn,options)=>seen.push(options),
+        evaluate:async()=>({extensionId:id,documentUrl:url,tab:{id:123,url}})};
+    const poll=async(read,accept)=>{const result=await read();assert(accept(result));return result;};
+    const args={browser:{pages:async()=>[page]},spotlightId:id,poll,readLifecycle:()=>initial};
+    const receipt=await observeInitialSpotlightGuide(args);
+    assert.equal(receipt.initialDocument.tab.id,123);
+    assert.deepEqual(receipt.initialTargetIds,['initial']);
+    assert.deepEqual(seen,[{polling:50,timeout:20000}]);
+    await assert.rejects(observeInitialSpotlightGuide({...args,browser:{pages:async()=>[page,page]}}),/must not duplicate/);
+    await assert.rejects(observeInitialSpotlightGuide({...args,readLifecycle:()=>[...initial,record('Target.targetCreated','extra')]}),/one exact native target/);
+    await assert.rejects(observeInitialSpotlightGuide({...args,browser:{pages:async()=>[{...page,evaluate:async()=>({extensionId:id,documentUrl:url,tab:null})}]}}),/real native tab/);
+});
+test('fixture isolation refuses any existing or pending automatic Guide without creating replacement or altering ownership',async()=>{
+    for(const tab of [{url},{url:'about:blank',pendingUrl:url}]){
+        let reads=0;
+        const before={tabs:[tab],activeSpaces:{20:'home'},spaces:[{id:'home',bookmarkFolderId:'root'}],windows:[{id:20,type:'normal',incognito:false}]};
+        const apiPage={evaluate:async()=>{reads++;if(reads===1)return before;if(reads===2)return {tab:{windowId:20,incognito:false}};assert.fail('No mutation after unexpected Guide');}};
+        await assert.rejects(recreateFixtureHelpers({apiPage,spotlightId:id}),/No automatic Spotlight Guide may remain/);
+        assert.equal(reads,2);
+    }
 });
