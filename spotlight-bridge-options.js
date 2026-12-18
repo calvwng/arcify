@@ -97,6 +97,23 @@ export function initializeSpotlightBridgeOptions({
             copyStatus.textContent = 'Arcify ID selected. Copy it and paste it into Spotlight settings.';
         }
     };
+    const littleArc = document.getElementById('openLittleArcSettings');
+    littleArc?.addEventListener('click', async event => {
+        if (!event.isTrusted || littleArc.disabled) return;
+        const notice = document.getElementById('littleArcSettingsStatus');
+        notice.textContent = '';
+        littleArc.disabled = true;
+        try {
+            const id = (await api.storage.local.get(PEER_KEY))[PEER_KEY];
+            if (!isExtensionId(id) || id === api.runtime.id) {
+                notice.textContent = 'Pair Arcify with Spotlight below to open Little Arc settings.';
+                return;
+            }
+            const result = await api.runtime.sendMessage(id, {type: 'arcifyOpenLittleArcSettings'});
+            if (result?.opened !== true) throw new Error('Spotlight did not open its settings.');
+        } catch { notice.textContent = 'Could not open Little Arc settings. Check the Spotlight companion.'; }
+        finally { littleArc.disabled = false; }
+    });
     saveButton.addEventListener('click', save);
     checkButton.addEventListener('click', check);
     disconnectButton.addEventListener('click', disconnect);
