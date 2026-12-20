@@ -146,3 +146,25 @@ test('native navigation during final bookmark validation prevents either checkpo
  });
  assert(changed);assert.equal(f.effects.length,0);
 });
+
+for(const boundary of ['local acknowledgement','session snapshot'])test(`native protection change during ${boundary} keeps the recovery candidate pending`,async()=>{
+ const f=await setup(),p=await f.preview(),originalSession=structuredClone(f.session),originalQueue=structuredClone(f.store.restoreQueue);
+ let localWrites=0,changed=false,sessionWrites=0;
+ const change=()=>{
+  changed=true;
+  // A newly pinned tab is no longer eligible for Today recovery.
+  f.tabs.find(t=>t.id===3).pinned=true;
+  f.store.invalidateRestoreView();
+ };
+ f.hooks.afterSet=(area,values)=>{
+  if(area==='local'&&values.spaceTabSnapshot){localWrites++;if(boundary==='local acknowledgement')change();}
+  if(area==='session'&&values.spaceRecoveryCandidates)sessionWrites++;
+ };
+ f.hooks.get=(area,keys)=>{
+  if(boundary==='session snapshot'&&localWrites>0&&!changed&&area==='session'&&keys?.includes('spaceRecoveryCandidates'))change();
+ };
+ let receipt;await assert.rejects(f.confirm(p),e=>{receipt=e.receipt;return receipt.writeAttempted&&receipt.uncertain;});
+ assert.equal(localWrites,1);assert.equal(changed,true);assert.equal(sessionWrites,0);assert.deepEqual(receipt.completed,[]);
+ assert.deepEqual(f.session,originalSession);assert.deepEqual(f.store.restoreQueue,originalQueue);
+ assert(f.store.recoveryCandidates.has(3));assert.equal(f.store.initialized,false);
+});

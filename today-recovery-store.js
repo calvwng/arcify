@@ -124,6 +124,9 @@ export function confirmTodayRecovery(store,message,caller=null,assertCaller=()=>
   receipt.stage='session-checkpoint';
   // Never overwrite a concurrent session change after the first write.
   if(!same(await chrome.storage.session.get(sessionKeys),before.session))throw stale();
+  // The durable write cannot be undone here. Preserve the unresolved session
+  // state if native proof changed before the remaining write was issued.
+  assertNativeRevision(store,final.revision);
   await chrome.storage.session.set({spaceRecoveryCandidates:expectedSession.spaceRecoveryCandidates,restoredTabRanks:sessionRanks});
   receipt.stage='readback';if(!await readback())throw new Error('Recovery confirmation could not be verified.');
   for(const id of ids){store.recoveryCandidates.delete(id);store.provisional.delete(id);}store.restoredRanks=ranks;
