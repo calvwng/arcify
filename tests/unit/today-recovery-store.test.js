@@ -168,3 +168,45 @@ for(const boundary of ['local acknowledgement','session snapshot'])test(`native 
  assert.deepEqual(f.session,originalSession);assert.deepEqual(f.store.restoreQueue,originalQueue);
  assert(f.store.recoveryCandidates.has(3));assert.equal(f.store.initialized,false);
 });
+
+function installRecoveryEventFixture(f) {
+ const updated=[];
+ for(const event of ['onCreated','onRemoved','onReplaced','onActivated','onMoved','onAttached','onDetached'])chrome.tabs[event]={addListener(){}};
+ chrome.tabs.onUpdated={addListener:fn=>updated.push(fn)};
+ chrome.storage.onChanged={addListener(){}};
+ chrome.tabGroups.onRemoved=chrome.tabGroups.onUpdated={addListener(){}};
+ f.store.install();
+ return (id,change)=>{
+  const tab=f.tabs.find(t=>t.id===id);
+  Object.assign(tab,change);
+  for(const listener of updated)listener(id,change,structuredClone(tab));
+ };
+}
+
+for(const boundary of ['final bookmark validation','local acknowledgement']){
+ test(`actual split-view update during ${boundary} invalidates the sampled recovery strip`,async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=await setup(),update=installRecoveryEventFixture(f),p=await f.preview();
+  let changed=false,folderReads=0,localWrites=0,sessionWrites=0;
+  const joinSplit=()=>{changed=true;update(3,{splitViewId:42});};
+  f.hooks.bookmark=id=>{
+   if(boundary==='final bookmark validation'&&id==='source-root'&&++folderReads===2)joinSplit();
+  };
+  f.hooks.afterSet=(area,values)=>{
+   if(area==='local'&&values.spaceTabSnapshot){
+    localWrites++;
+    if(boundary==='local acknowledgement')joinSplit();
+   }
+   if(area==='session'&&values.spaceRecoveryCandidates)sessionWrites++;
+  };
+  let receipt;
+  await assert.rejects(f.confirm(p),e=>{receipt=e.receipt;return Boolean(receipt);});
+  assert.equal(changed,true);
+  assert.equal(localWrites,boundary==='local acknowledgement'?1:0);
+  assert.equal(sessionWrites,0);
+  assert.equal(receipt.writeAttempted,boundary==='local acknowledgement');
+  assert.equal(receipt.uncertain,boundary==='local acknowledgement');
+  assert.deepEqual(receipt.completed,[]);
+  assert(f.session.spaceRecoveryCandidates.includes(3));
+ });
+}

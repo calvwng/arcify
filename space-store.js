@@ -1000,7 +1000,7 @@ export class SpaceStore {
         chrome.tabs.onUpdated.addListener((id, change, tab) => {
             observeCloseView(id,tab);
             if (change.url !== undefined || change.pinned !== undefined || change.pendingUrl !== undefined
-                || change.status !== undefined) this.invalidateRestoreView();
+                || change.status !== undefined || change.splitViewId !== undefined) this.invalidateRestoreView();
             invalidateDurableCloseEvidence(this,id);
             this.observeTab(tab);
             const settling = this.restoreQueue?.length && (change.status === 'complete' || change.pendingUrl !== undefined)
