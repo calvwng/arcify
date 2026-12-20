@@ -122,3 +122,27 @@ test('browser restart with indistinguishable historical layouts stays conservati
  const cold=new SpaceStore();await cold.initialize();assert(cold.recoveryCandidates.has(1003));
  assert(historical.every(record=>cold.restoreQueue.some(r=>JSON.stringify(record)===JSON.stringify(r))));assert(!f.local.pinnedTabStatesById[1003]);
 });
+
+test('preview refuses another window navigating to the selected URL before its commit',async()=>{
+ const f=await setup(),other=f.tabs.find(t=>t.id===9);
+ other.pendingUrl=f.tabs.find(t=>t.id===3).url;
+ assert.notEqual(other.url,other.pendingUrl);
+ await assert.rejects(f.preview(),/protected, duplicated, or changed/);
+ assert.equal(f.effects.length,0);
+});
+test('native navigation during final bookmark validation prevents either checkpoint write',async()=>{
+ const f=await setup(),p=await f.preview(),other=f.tabs.find(t=>t.id===9);
+ let folderReads=0,changed=false;
+ f.hooks.bookmark=id=>{
+  if(id==='source-root'&&++folderReads===2){
+   other.pendingUrl=f.tabs.find(t=>t.id===3).url;
+   f.store.invalidateRestoreView();
+   changed=true;
+  }
+ };
+ await assert.rejects(f.confirm(p),e=>{
+  assert.equal(e.receipt.writeAttempted,false);
+  return /preview changed or expired/.test(e.message);
+ });
+ assert(changed);assert.equal(f.effects.length,0);
+});

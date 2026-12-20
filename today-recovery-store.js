@@ -29,6 +29,7 @@ function shape(request){
 }
 async function inspect(store,request){
  await assertSavedMoveSettled();
+ const revision=store.nativeRestoreRevision||0;
  const [local,session,tabs,window]=await Promise.all([chrome.storage.local.get(localKeys),chrome.storage.session.get(sessionKeys),chrome.tabs.query({}),chrome.windows.get(request.windowId)]);
  const source=store.spaces.filter(s=>s.id===request.spaceId),ids=request.entries.map(e=>e.tabId);
  if(source.length!==1||source[0].bookmarkFolderId!==request.bookmarkFolderId||store.spaces.some(s=>s.id!==request.spaceId&&s.bookmarkFolderId===request.bookmarkFolderId)||
@@ -53,7 +54,7 @@ async function inspect(store,request){
   if(matches.length!==1||!supported||tab.windowId!==request.windowId||tab.url!==entry.url||tab.pendingUrl&&tab.pendingUrl!==entry.url||tab.pinned||tab.incognito||
     isStartupLauncherTab(tab)||store.isGlobalTab?.(tab)||store.isGlobalTab?.(tab.id)||store.provisional?.has(tab.id)||
     local.pinnedTabStatesById?.[tab.id]?.bookmarkId||local.tabNameOverridesById?.[tab.id]||
-    tabs.filter(t=>(t.url||t.pendingUrl)===entry.url).length!==1||
+    tabs.some(t=>t.id!==entry.tabId&&(t.url===entry.url||t.pendingUrl===entry.url))||
     owners.length!==1||owners[0].spaceId!==request.spaceId||owners[0].section!=='temporaryTabs'||
     queue.some(r=>r.tabId===tab.id)||prefix.filter(r=>r.tabId===tab.id).length>1||
     prefix.some(r=>r.tabId===tab.id&&(r.spaceId!==request.spaceId||r.section!=='temporaryTabs'||r.url!==entry.url||r.pinnedState||r.nameOverride)))throw new Error('A selected tab is protected, duplicated, or changed. No recovery choice was applied.');
@@ -61,13 +62,17 @@ async function inspect(store,request){
   if(matching.length>1||matching.some(r=>r.spaceId!==request.spaceId||r.section!=='temporaryTabs'||r.pinnedState||r.nameOverride))
     throw new Error('Saved recovery identity needs separate review. No recovery choice was applied.');
  }
- return {local,session,tabs,prefix,queue,source:source[0],key:store.windowKeys.get(request.windowId),
+ assertNativeRevision(store,revision);
+ return {local,session,tabs,prefix,queue,revision,source:source[0],key:store.windowKeys.get(request.windowId),
   fingerprint:encodeFavoriteContinuityState({local,session,spaces:store.spaces,queue:store.restoreQueue,candidates:[...(store.recoveryCandidates||[])],provisional:[...(store.provisional||[])],
    ranks:[...store.restoredRanks],windowKeys:[...store.windowKeys],restoreWindowKeys:[...store.restoreWindowKeys],
    native:tabs.map(t=>[t.id,t.windowId,t.index,t.url,t.pendingUrl,!!t.pinned,!!t.incognito,t.splitViewId,!!store.isGlobalTab?.(t)])})};
 }
+// Native events invalidate the sampled strip even while async validation holds
+// the SpaceStore queue and its queued event handlers cannot run yet.
+function assertNativeRevision(store,revision){if((store.nativeRestoreRevision||0)!==revision)throw stale();}
 export function previewTodayRecovery(store,request,caller=null,assertCaller=()=>{}){return store.run(()=>withSavedMoveLock(async()=>{
- assertCaller();const clean=shape(request),state=await inspect(store,clean);assertCaller();
+ assertCaller();const clean=shape(request),state=await inspect(store,clean);assertCaller();assertNativeRevision(store,state.revision);
  if(!clean.entries.some(e=>store.recoveryCandidates?.has(e.tabId)))throw new Error('These tabs do not need recovery confirmation.');
  let pending=previews.get(store);if(!pending)previews.set(store,pending=new Map());
  for(const [token,item] of pending)if(item.expires<Date.now())pending.delete(token);
@@ -113,7 +118,7 @@ export function confirmTodayRecovery(store,message,caller=null,assertCaller=()=>
   const sessionRanks=clone(before.session.restoredTabRanks??[]).map(pair=>Array.isArray(pair)&&selected.has(pair[0])?[pair[0],ranks.get(pair[0])]:pair);
   for(const id of ids)if(!sessionRanks.some(pair=>Array.isArray(pair)&&pair[0]===id))sessionRanks.push([id,ranks.get(id)]);
   expectedSession={...before.session,spaceRecoveryCandidates:(before.session.spaceRecoveryCandidates||[]).filter(id=>!selected.has(id)),restoredTabRanks:sessionRanks};
-  const final=await inspect(store,request);if(final.fingerprint!==item.fingerprint)throw stale();assertCaller();
+  const final=await inspect(store,request);if(final.fingerprint!==item.fingerprint)throw stale();assertCaller();assertNativeRevision(store,final.revision);
   receipt.writeAttempted=true;receipt.stage='local-checkpoint';
   await chrome.storage.local.set({spaceTabSnapshot:snapshot,spaceRankCheckpoint:rankCheckpoint,[SPACE_CONTINUITY_KEY]:stamp});
   receipt.stage='session-checkpoint';
