@@ -25,7 +25,12 @@ export function describeRecoveryReceipt(response,ids){
  if(!r||r.total!==ids.length||typeof r.uncertain!=='boolean'||!valid(r.completed)||!valid(r.remaining)||
    r.completed.length+r.remaining.length!==ids.length||r.completed.some(id=>r.remaining.includes(id)))return unknown;
  if(!r.uncertain&&r.queuePreserved&&r.completed.length===ids.length)return 'Current Today membership confirmed. Historical recovery records were kept. Select the tabs and choose Move to again.';
- if(!r.uncertain&&r.confirmedUnchanged&&r.completed.length===0)return 'No recovery choice was applied. Review a fresh preview before trying again.';
+ // A checked refusal before either checkpoint is distinct from a lost reply
+ // or a partial write; only this exact receipt proves there was no attempt.
+ const refusedBeforeWrite=response.success===false&&r.stage==='validation'&&r.writeAttempted===false&&
+  Array.isArray(r.durableConfirmed)&&r.durableConfirmed.length===0;
+ if(!r.uncertain&&r.completed.length===0&&(r.confirmedUnchanged||refusedBeforeWrite))
+  return 'No recovery choice was applied. Review a fresh preview before trying again.';
  return unknown;
 }
 export function requestTodayRecoveryConfirmation(document,count){

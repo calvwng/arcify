@@ -44,3 +44,34 @@ test('unknown or partial receipts do not promise confirmation or suggest automat
  assert.match(describeRecoveryReceipt({},[1]),/could not be verified/);
  assert.match(describeRecoveryReceipt({receipt:{total:1,completed:[],remaining:[1],uncertain:true,queuePreserved:true}},[1]),/nothing was retried/);
 });
+
+const refusedBeforeWrite={total:2,completed:[],remaining:[1,2],durableConfirmed:[],uncertain:false,writeAttempted:false,stage:'validation',queuePreserved:false};
+test('a verified pre-write rejection asks for a fresh preview, not verification of a possible write',()=>{
+ const result=describeRecoveryReceipt({success:false,receipt:refusedBeforeWrite},[1,2]);
+ assert.equal(result,'No recovery choice was applied. Review a fresh preview before trying again.');
+});
+
+test('uncertain, late, or inconsistent no-write receipts cannot claim a clean refusal',()=>{
+ for(const receipt of [
+  {...refusedBeforeWrite,uncertain:true},
+  {...refusedBeforeWrite,stage:'session-checkpoint'},
+  {...refusedBeforeWrite,writeAttempted:true},
+  {...refusedBeforeWrite,writeAttempted:undefined},
+  {...refusedBeforeWrite,remaining:[1,3]},
+  {...refusedBeforeWrite,durableConfirmed:[1]},
+  {...refusedBeforeWrite,durableConfirmed:undefined},
+ ]) assert.match(describeRecoveryReceipt({success:false,receipt},[1,2]),/could not be verified/);
+ assert.match(describeRecoveryReceipt({success:true,receipt:refusedBeforeWrite},[1,2]),/could not be verified/);
+});
+
+test('pre-write refusal in the recovery action leaves Move for a new explicit review',async()=>{
+ const f=fixture(),calls=[],statuses=[];
+ const action=createTodayRecoveryAction({...f,showStatus:t=>statuses.push(t),sendRequest:async m=>{
+  calls.push(m.type);
+  if(m.type==='previewTodayRecovery')return {success:true,preview:{protocolVersion:1,token:'opaque',total:2,tabIds:[1,2],windowId:10,spaceId:'source'}};
+  return {success:false,receipt:refusedBeforeWrite};
+ }});
+ const result=action(f.snapshot);await flush();f.submits.at(-1)({preventDefault(){},isTrusted:true});await result;
+ assert.deepEqual(calls,['previewTodayRecovery','confirmTodayRecovery']);
+ assert.match(statuses.at(-1),/No recovery choice was applied.*Review a fresh preview/);
+});
