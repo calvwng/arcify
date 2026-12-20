@@ -29,7 +29,7 @@ function shape(request){
 }
 async function inspect(store,request){
  await assertSavedMoveSettled();
- const revision=store.nativeRestoreRevision||0;
+ const revision=recoveryViewRevision(store);
  const [local,session,tabs,window]=await Promise.all([chrome.storage.local.get(localKeys),chrome.storage.session.get(sessionKeys),chrome.tabs.query({}),chrome.windows.get(request.windowId)]);
  const source=store.spaces.filter(s=>s.id===request.spaceId),ids=request.entries.map(e=>e.tabId);
  if(source.length!==1||source[0].bookmarkFolderId!==request.bookmarkFolderId||store.spaces.some(s=>s.id!==request.spaceId&&s.bookmarkFolderId===request.bookmarkFolderId)||
@@ -62,17 +62,23 @@ async function inspect(store,request){
   if(matching.length>1||matching.some(r=>r.spaceId!==request.spaceId||r.section!=='temporaryTabs'||r.pinnedState||r.nameOverride))
     throw new Error('Saved recovery identity needs separate review. No recovery choice was applied.');
  }
- assertNativeRevision(store,revision);
+ assertRecoveryViewRevision(store,revision);
  return {local,session,tabs,prefix,queue,revision,source:source[0],key:store.windowKeys.get(request.windowId),
   fingerprint:encodeFavoriteContinuityState({local,session,spaces:store.spaces,queue:store.restoreQueue,candidates:[...(store.recoveryCandidates||[])],provisional:[...(store.provisional||[])],
    ranks:[...store.restoredRanks],windowKeys:[...store.windowKeys],restoreWindowKeys:[...store.restoreWindowKeys],
    native:tabs.map(t=>[t.id,t.windowId,t.index,t.url,t.pendingUrl,!!t.pinned,!!t.incognito,t.splitViewId,!!store.isGlobalTab?.(t)])})};
 }
-// Native events invalidate the sampled strip even while async validation holds
-// the SpaceStore queue and its queued event handlers cannot run yet.
-function assertNativeRevision(store,revision){if((store.nativeRestoreRevision||0)!==revision)throw stale();}
+// Observed native and local protection updates invalidate the snapshot while
+// async validation holds the queue and its queued handlers cannot run yet.
+function recoveryViewRevision(store) {
+ return [store.nativeRestoreRevision||0,store.todayRecoveryProtectionRevision||0];
+}
+function assertRecoveryViewRevision(store,revision){
+ const [native,protection]=recoveryViewRevision(store);
+ if(native!==revision[0]||protection!==revision[1])throw stale();
+}
 export function previewTodayRecovery(store,request,caller=null,assertCaller=()=>{}){return store.run(()=>withSavedMoveLock(async()=>{
- assertCaller();const clean=shape(request),state=await inspect(store,clean);assertCaller();assertNativeRevision(store,state.revision);
+ assertCaller();const clean=shape(request),state=await inspect(store,clean);assertCaller();assertRecoveryViewRevision(store,state.revision);
  if(!clean.entries.some(e=>store.recoveryCandidates?.has(e.tabId)))throw new Error('These tabs do not need recovery confirmation.');
  let pending=previews.get(store);if(!pending)previews.set(store,pending=new Map());
  for(const [token,item] of pending)if(item.expires<Date.now())pending.delete(token);
@@ -118,7 +124,7 @@ export function confirmTodayRecovery(store,message,caller=null,assertCaller=()=>
   const sessionRanks=clone(before.session.restoredTabRanks??[]).map(pair=>Array.isArray(pair)&&selected.has(pair[0])?[pair[0],ranks.get(pair[0])]:pair);
   for(const id of ids)if(!sessionRanks.some(pair=>Array.isArray(pair)&&pair[0]===id))sessionRanks.push([id,ranks.get(id)]);
   expectedSession={...before.session,spaceRecoveryCandidates:(before.session.spaceRecoveryCandidates||[]).filter(id=>!selected.has(id)),restoredTabRanks:sessionRanks};
-  const final=await inspect(store,request);if(final.fingerprint!==item.fingerprint)throw stale();assertCaller();assertNativeRevision(store,final.revision);
+  const final=await inspect(store,request);if(final.fingerprint!==item.fingerprint)throw stale();assertCaller();assertRecoveryViewRevision(store,final.revision);
   receipt.writeAttempted=true;receipt.stage='local-checkpoint';
   await chrome.storage.local.set({spaceTabSnapshot:snapshot,spaceRankCheckpoint:rankCheckpoint,[SPACE_CONTINUITY_KEY]:stamp});
   receipt.stage='session-checkpoint';
@@ -126,7 +132,7 @@ export function confirmTodayRecovery(store,message,caller=null,assertCaller=()=>
   if(!same(await chrome.storage.session.get(sessionKeys),before.session))throw stale();
   // The durable write cannot be undone here. Preserve the unresolved session
   // state if native proof changed before the remaining write was issued.
-  assertNativeRevision(store,final.revision);
+  assertRecoveryViewRevision(store,final.revision);
   await chrome.storage.session.set({spaceRecoveryCandidates:expectedSession.spaceRecoveryCandidates,restoredTabRanks:sessionRanks});
   receipt.stage='readback';if(!await readback())throw new Error('Recovery confirmation could not be verified.');
   for(const id of ids){store.recoveryCandidates.delete(id);store.provisional.delete(id);}store.restoredRanks=ranks;

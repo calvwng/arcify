@@ -1092,7 +1092,11 @@ export class SpaceStore {
             if (space) { space.lastTab = info.tabId; this.active[info.windowId] = space.id; }
         }));
         chrome.storage.onChanged.addListener((changes, area) => {
-            if (area === 'local' && (changes.pinnedTabStatesById || changes.tabNameOverridesById)) handle(() => {});
+            if (area === 'local' && (changes.pinnedTabStatesById || changes.tabNameOverridesById)) {
+                // Signal receipt-time invalidation before the queued persistence can run.
+                this.todayRecoveryProtectionRevision = (this.todayRecoveryProtectionRevision || 0) + 1;
+                handle(() => {});
+            }
             if (area === 'sync' && changes.syncTabGroups) handle(() => {});
             if (area === 'sync' && changes.defaultSpaceName) handle(() => { this.defaultSpaceName = changes.defaultSpaceName.newValue || 'Home'; });
         });

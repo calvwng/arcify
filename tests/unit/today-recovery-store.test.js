@@ -170,17 +170,23 @@ for(const boundary of ['local acknowledgement','session snapshot'])test(`native 
 });
 
 function installRecoveryEventFixture(f) {
- const updated=[];
+ const updated=[],changed=[];
  for(const event of ['onCreated','onRemoved','onReplaced','onActivated','onMoved','onAttached','onDetached'])chrome.tabs[event]={addListener(){}};
  chrome.tabs.onUpdated={addListener:fn=>updated.push(fn)};
- chrome.storage.onChanged={addListener(){}};
+ chrome.storage.onChanged={addListener:fn=>changed.push(fn)};
  chrome.tabGroups.onRemoved=chrome.tabGroups.onUpdated={addListener(){}};
  f.store.install();
- return (id,change)=>{
+ const update=(id,change)=>{
   const tab=f.tabs.find(t=>t.id===id);
   Object.assign(tab,change);
   for(const listener of updated)listener(id,change,structuredClone(tab));
  };
+ update.local=(key,value)=>{
+  const oldValue=structuredClone(f.local[key]);
+  f.local[key]=structuredClone(value);
+  for(const listener of changed)listener({[key]:{oldValue,newValue:structuredClone(value)}},'local');
+ };
+ return update;
 }
 
 for(const boundary of ['final bookmark validation','local acknowledgement']){
@@ -209,4 +215,47 @@ for(const boundary of ['final bookmark validation','local acknowledgement']){
   assert.deepEqual(receipt.completed,[]);
   assert(f.session.spaceRecoveryCandidates.includes(3));
  });
+}
+
+for(const [key,value] of [['tabNameOverridesById',{name:'Renamed'}],['pinnedTabStatesById',{bookmarkId:'saved'}]]){
+ for(const boundary of ['final bookmark validation','local acknowledgement']){
+  test(`observed ${key} change during ${boundary} preserves current protection`,async t=>{
+   t.mock.timers.enable({apis:['setTimeout']});
+   const f=await setup(),update=installRecoveryEventFixture(f),p=await f.preview();
+   let observed=false,folderReads=0,localWrites=0,sessionWrites=0;
+   // Hold the serializer's post-event maintenance outside this receipt.
+   let queued=0;
+   const run=f.store.run;
+   f.store.run=function(fn){
+    if(observed){queued++;return Promise.resolve();}
+    return run.call(this,fn);
+   };
+   const protect=()=>{observed=true;update.local(key,{...f.local[key],3:value});};
+   f.hooks.bookmark=id=>{
+    if(boundary==='final bookmark validation'&&id==='source-root'&&++folderReads===2)protect();
+   };
+   f.hooks.afterSet=(area,values)=>{
+    if(area==='local'&&values.spaceTabSnapshot){
+     localWrites++;
+     if(boundary==='local acknowledgement')protect();
+    }
+    if(area==='session'&&values.spaceRecoveryCandidates)sessionWrites++;
+   };
+   let receipt;
+   try{
+    await assert.rejects(f.confirm(p),e=>{receipt=e.receipt;return Boolean(receipt);});
+    assert.equal(observed,true);
+    assert.equal(localWrites,boundary==='local acknowledgement'?1:0);
+    assert.equal(sessionWrites,0);
+    assert.equal(receipt.writeAttempted,boundary==='local acknowledgement');
+    assert.equal(receipt.uncertain,boundary==='local acknowledgement');
+    assert.deepEqual(receipt.completed,[]);
+    assert.deepEqual(f.local[key][3],value);
+    assert(f.session.spaceRecoveryCandidates.includes(3));
+   }finally{
+    f.store.run=run;
+    assert.equal(queued,1);
+   }
+  });
+ }
 }
