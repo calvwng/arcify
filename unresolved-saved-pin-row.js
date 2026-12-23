@@ -6,6 +6,8 @@ export function createUnresolvedSavedPinRow(document, tab, {spaceId,folderId,win
     const label=tab.title||tab.url||'Open tab';
     button.textContent=label+' · saved pin not identified';
     button.title='Focus this open tab. Arcify kept it in Pinned without guessing which saved bookmark it belongs to.';
+    // Presentation identity only; never use for tab actions.
+    button.dataset.unresolvedTabId=String(tab.id);
     if(tab.active)button.setAttribute('aria-current','true');
     const current=()=>button.isConnected&&document.visibilityState!=='hidden'&&isCurrent();
     let pending=false;
