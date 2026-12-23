@@ -120,7 +120,7 @@ async function validateDestination(store, request, parentId) {
 // An intent is durable BEFORE bookmark creation. A crash/uncertain response is
 // never repeated blindly or matched by page URL. Only returned creation IDs
 // authorize binding; unreceipted markers stay unclaimed.
-async function ensureBookmark(store, request, state, recipe, parentId) {
+async function ensureBookmark(store, request, state, recipe, parentId, validateSources, priorRecipes) {
     let pin = state.pins.find(p => p.recipeId === recipe.id);
     if (pin?.phase === 'committed' || pin?.phase === 'deferred') return pin; // Removed pins are never resurrected.
     if (pin) throw new Error('A prior Split View pin creation is unconfirmed. Saved recipes are retained. No bookmark was retried or adopted.');
@@ -131,19 +131,20 @@ async function ensureBookmark(store, request, state, recipe, parentId) {
     await context(store, request);
     pin = { recipeId: recipe.id, parentId, bookmarkId: null, phase: 'pending' };
     state.pins.push(pin);
-    await chrome.storage.local.set({ [SPLIT_PINS_KEY]: state });
+    await chrome.storage.local.set({ [SPLIT_PINS_KEY]: state, ...(priorRecipes ? { [SAVED_SPLITS_KEY]: [...priorRecipes,recipe] } : {}) });
     let createdId;
     try {
         const result = await enqueueBookmarkOperation({ parents: [{ parentId: pin.parentId, expectedCanonicalIds: ids, desiredCanonicalIds: desired }],
             relocation: { kind: 'create', parentId: pin.parentId, title: recipe.name, url: splitPinUrl(recipe.id) } }, { beforeWrite: async () => {
                 await validateDestination(store, request, parentId); await context(store, request);
                 if ((await chrome.bookmarks.search({ url: splitPinUrl(recipe.id) })).length) throw stale();
+                await validateSources?.();
             } });
         createdId = result.createdId;
     } catch (error) {
         if (!error.moved && !error.createdId) {
             state.pins = state.pins.filter(p => p !== pin);
-            await chrome.storage.local.set({ [SPLIT_PINS_KEY]: state });
+            await chrome.storage.local.set({ [SPLIT_PINS_KEY]: state, ...(priorRecipes ? { [SAVED_SPLITS_KEY]: priorRecipes } : {}) });
             throw error;
         }
         if (error.createdId) {
@@ -172,10 +173,57 @@ export function runSplitPinAction(store, request) {
     return store.run(async () => {
         if (!exact(request, ['type', 'action', 'windowId', 'spaceId', 'bookmarkFolderId', 'bookmarkId', 'entries', 'recipe', 'candidate', 'destination', 'bookmark', 'today', 'candidateToken', 'deferFocusConfirmation']) || request.type !== 'splitPinAction' ||
             (request.deferFocusConfirmation !== undefined && (!['activate','focusExisting'].includes(request.action) || request.deferFocusConfirmation !== true)) ||
-            !['migrate', 'list', 'pin', 'activate', 'close', 'recoveryList', 'recover', 'defer', 'release', 'attachCandidates', 'attach', 'focusExisting', 'openNew', 'unlinkFocus'].includes(request.action) || !Number.isSafeInteger(request.windowId) || request.windowId <= 0 || !id(request.spaceId) || !id(request.bookmarkFolderId)) throw stale();
+            !['migrate', 'list', 'pin', 'saveFromBookmarks', 'activate', 'close', 'recoveryList', 'recover', 'defer', 'release', 'attachCandidates', 'attach', 'focusExisting', 'openNew', 'unlinkFocus'].includes(request.action) || !Number.isSafeInteger(request.windowId) || request.windowId <= 0 || !id(request.spaceId) || !id(request.bookmarkFolderId)) throw stale();
         const space = await context(store, request);
         let state = await readState();
         let recipes = await readSavedSplitRecipes();
+        if (request.action === 'saveFromBookmarks') {
+            const entries = request.entries;
+            if (!Array.isArray(entries) || entries.length !== 2 || new Set(entries.map(e => e?.bookmarkId)).size !== 2 ||
+                !entries.every(e => exact(e, ['bookmarkId','parentId','title','url']) && id(e.bookmarkId) && id(e.parentId) &&
+                    typeof e.title === 'string' && typeof e.url === 'string' && e.url.length <= 16384 &&
+                    /^https?:\/\//i.test(e.url)) || request.destination !== undefined) throw stale();
+            const validateSources = async () => {
+                const owner = await context(store, request);
+                for (const e of entries) {
+                    const node = await getSpaceBookmarkById(owner,e.bookmarkId);
+                    if (!node || node.id !== e.bookmarkId || node.parentId !== e.parentId ||
+                        node.title !== e.title || node.url !== e.url || !['http:', 'https:'].includes(new URL(node.url).protocol)) throw stale();
+                }
+                await context(store, request);
+            };
+            await validateSources();
+            state ||= { version: 1, destination: space.bookmarkFolderId, pins: [] };
+            if (!validSplitPinState(state)) throw stale();
+            // Stable identity is the exact source bookmarks plus their saved pages,
+            // not URL resemblance. Repeated or reversed submissions reuse one pin.
+            const key = JSON.stringify([space.bookmarkFolderId, entries.map(e => [e.bookmarkId,e.url]).sort((a,b) => a[0] < b[0] ? -1 : 1)]);
+            const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+            const recipeId = 'picked-' + [...new Uint8Array(digest)].map(n => n.toString(16).padStart(2,'0')).join('');
+            const prior = state.pins.find(p => p.recipeId === recipeId);
+            if (prior) {
+                if (prior.phase !== 'committed') throw new Error('An earlier save is unconfirmed. Nothing was retried.');
+                await resolve(store, { ...request, bookmarkId: prior.bookmarkId }, state, recipes);
+                await validateSources();
+                return { bookmarkId: prior.bookmarkId, reused: true };
+            }
+            if (state.pins.length >= 100 || state.pins.some(p => p.phase === 'pending'))
+                throw new Error('Resolve unconfirmed Split View saves or remove a saved Split View first.');
+            let recipe = recipes.find(r => r.id === recipeId);
+            const priorRecipes = recipe ? undefined : recipes;
+            if (!recipe) {
+                if (recipes.length >= 100) throw new Error('Remove a saved Split View before saving another (limit 100).');
+                const pages = entries.map(e => ({ url:e.url, title:(e.title || new URL(e.url).hostname).slice(0,160) }));
+                recipe = { id:recipeId, name:pages.map(p => p.title).join(' + ').slice(0,160), pages };
+
+            } else {
+                const urls = recipe.pages.map(p => p.url);
+                if (!same(urls,entries.map(e => e.url)) && !same(urls,entries.map(e => e.url).reverse())) throw stale();
+            }
+            await validateSources();
+            const pin = await ensureBookmark(store, request,state,recipe,space.bookmarkFolderId,validateSources,priorRecipes);
+            return { bookmarkId:pin.bookmarkId };
+        }
         const focusDeps = { resolve: async () => resolve(store, request, await readState(), await readSavedSplitRecipes()), exactPair: r => exactPair(store, r), live: async () => witness(store,request,await focusDeps.resolve()) };
         if (['attachCandidates','attach','focusExisting','unlinkFocus'].includes(request.action)) return runSplitFocusAction(store,request,focusDeps,currentIntent);
         // Recovery is an explicit association chosen in a review dialog, never
