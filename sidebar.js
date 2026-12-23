@@ -3410,6 +3410,19 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, d
                     ...(!moveActions ? { moveHint: 'End Split View before moving these selected tabs to another Space. Nothing was moved.' } : {}) } : null,
                 { ...actions, report: showFavoritesStatus, closeSelection: selectedTabClose(pinSnapshot || todaySnapshot, pinSnapshot ? bookmarkSelection : todaySelection) },
                 { ...splitActions, keyboard,
+                    savePickedPins: savedSnapshot?.entries.length === 2 &&
+                        savedSnapshot.entries.every(e => /^https?:\/\//i.test(e.url))
+                        ? async () => {
+                            if (!menuSession.active || menuRequest !== tabContextMenuRequest || !savedSnapshot.validate()) { showFavoritesStatus('The saved selection changed. Reopen its menu.'); return; }
+                            const { windowId, spaceId, bookmarkFolderId, entries } = savedSnapshot;
+                            try {
+                                const reply = await chrome.runtime.sendMessage({ type:'splitPinAction', action:'saveFromBookmarks',
+                                    windowId, spaceId, bookmarkFolderId, entries:entries.map(({bookmarkId,parentId,title,url}) => ({bookmarkId,parentId,title,url})) });
+                                if (!reply?.success) throw new Error(reply?.error || 'The save was not confirmed.');
+                                showFavoritesStatus(reply.reused ? 'This Split View is already saved.' : 'Saved Split View in this Space. Both original pins were kept.');
+                                await refreshActiveSpaceUI();
+                            } catch (error) { showFavoritesStatus(error.message); }
+                        } : null,
                     attach: (pinSnapshot?.entries.length || 1) === 1 && tabElement.classList.contains('split-pin') && tabElement.dataset.splitLive !== 'true' ? () => splitPinAttachUI.open(tabElement.dataset.bookmarkId) : null,
                     ...(!todaySnapshot && !pinSnapshot && (splitActions?.create || splitActions?.end || savedMove?.destinations.length) ? { beginInteraction: () => {
                         const session = editorSessions.begin(pinSnapshot ? 'bookmark' : 'tab', pinSnapshot ? tabElement.dataset.bookmarkId : tab.id);
