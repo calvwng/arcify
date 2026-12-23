@@ -843,7 +843,7 @@ h3 {
     /* background-color: #bdbdbd; */
 }
 
-.tab.active {
+.tab.active, .unresolved-saved-pin[aria-current="true"] {
     background-color: #ECEFF1;
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
 }
@@ -2347,7 +2347,7 @@ select:focus-visible,
     .archived-tab-item:hover, .placeholder-close-btn:hover, .add-space-toggle:hover,
     #createSpaceBtn:hover:not(:disabled), .tab-favicon.pinned-back:hover) { background: var(--tab-hover-bg); }
 :root[data-theme] :is(.tab.active, .tab.bookmark-selected, .tab.today-selected,
-    .pinned-favicon.active, .space-switcher button.active) {
+    .pinned-favicon.active, .space-switcher button.active, .unresolved-saved-pin[aria-current="true"]) {
     background: var(--theme-selected-bg); color: var(--theme-selected-text);
 }
 :root[data-theme] :is(.tab.active, .tab.bookmark-selected, .tab.today-selected) :is(.tab-title-display, .tab-title-input,
