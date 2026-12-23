@@ -162,6 +162,11 @@ export function activateTabInDOM(tabId) {
     document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
     document.querySelectorAll('.pinned-favicon').forEach(f => f.classList.remove('active'));
 
+    document.querySelectorAll('.unresolved-saved-pin[data-unresolved-tab-id]').forEach(row => {
+        if (row.dataset.unresolvedTabId === String(tabId)) row.setAttribute('aria-current', 'true');
+        else row.removeAttribute('aria-current');
+    });
+
     // If there's a tab element with this ID, mark it active
     const targetTab = document.querySelector(`[data-tab-id="${tabId}"]`);
     if (targetTab) {
