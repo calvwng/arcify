@@ -223,13 +223,15 @@ export function showTabContextMenu(x, y, tab, isPinned, isBookmarkOnly, tabEleme
             // Transfer focus before removing the menu; refresh then restores the
             // same live row identity without overriding later user focus.
             if (['createSplitView', 'endSplitView', 'saveSplitView', 'attachSplitView', 'rename', 'editUrl', 'copySavedUrl'].includes(action) && contextMenu.contains(document.activeElement) && tabElement.isConnected) tabElement.focus({ preventScroll: true });
-            closeMenu(); void callback();
+            if (action === "savePickedPinsAsSplit") { try { void callback(); } finally { closeMenu(); } }
+            else { closeMenu(); void callback(); }
         }, { once: true });
         item.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); item.click(); } });
         contextMenu.append(item);
     };
     if (splitActions) {
         addAction('Create Split View', splitActions.create, 'createSplitView');
+        addAction('Save as Split View', splitActions.savePickedPins, 'savePickedPinsAsSplit');
         addAction('End Split View', splitActions.end, 'endSplitView');
         addAction('Pin Split View', splitActions.save, 'saveSplitView');
         addAction('Attach open Split View…', splitActions.attach, 'attachSplitView');
