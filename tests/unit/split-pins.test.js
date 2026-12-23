@@ -317,3 +317,46 @@ test('release rechecks a destination pair formed during persistence before commi
     assert.equal(f.effects.filter(e => e[0] === 'bookmarkRemove').length,0);
     assert.deepEqual(f.tabs.map(t => t.id), [1,2,3,4]);
 });
+function pickedFixture() {
+    const f = fixture();
+    const b = { id:'b', parentId:'root', title:'First visible', url:'https://same.test/' };
+    const a = { id:'a', parentId:'root', title:'Second visible', url:'https://same.test/' };
+    f.nodes.push(b,a);
+    const entries = [b,a].map(({id:bookmarkId,parentId,title,url})=>({bookmarkId,parentId,title,url}));
+    const run = (picked = entries) => f.run({action:'saveFromBookmarks',entries:picked});
+    return {...f, a, b, entries, run};
+}
+test('two saved pins yield one separate inline split, preserve visual order and originals, and replay exactly',async()=>{
+    const f=pickedFixture(), originals=structuredClone([f.a,f.b]), before=structuredClone(f.tabs);
+    const saved=await f.run(), again=await f.run([...f.entries].reverse());
+    assert.equal(again.bookmarkId,saved.bookmarkId);
+    assert.deepEqual([f.a,f.b],originals); assert.deepEqual(f.tabs,before);
+    assert.equal(f.effects.filter(e=>e[0]==='bookmark').length,1);
+    assert.deepEqual(f.data[SAVED_SPLITS_KEY][0].pages.map(p=>p.title),['First visible','Second visible']);
+    assert.equal(f.data[SAVED_SPLITS_KEY][0].pages[0].url,f.data[SAVED_SPLITS_KEY][0].pages[1].url);
+    const opened=await runSplitPinAction(f.store,{type:'splitPinAction',action:'activate',windowId:10,spaceId:'s',bookmarkFolderId:'root',bookmarkId:saved.bookmarkId});
+    assert.equal(opened.tabIds.length,2);
+    assert.deepEqual([f.a,f.b],originals);
+});
+for (const mode of ['duplicate','wrong URL','stale parent','lost response','private']) test('saved pair guards '+mode,async()=>{
+    const f=pickedFixture();
+    if(mode==='lost response'){
+        f.hooks.bookmarkCreate=()=>{throw Error('Lost reply');};
+        await assert.rejects(f.run());await assert.rejects(f.run());
+        assert.equal(f.effects.filter(e=>e[0]==='bookmark').length,1);return;
+    }
+    if(mode==='duplicate')f.entries[1]={...f.entries[0]};
+    if(mode==='wrong URL')f.entries[0].url='https://other.test/';
+    if(mode==='stale parent')f.a.parentId='other';
+    if(mode==='private')f.hooks.window={incognito:true};
+    await assert.rejects(f.run());
+    assert.equal(f.effects.filter(e=>e[0]==='bookmark'||e[0]==='save'||e[0]==='create').length,0);
+});
+test('source changed during atomic picked-split prepare never creates a marker or leaves a migratable recipe',async()=>{
+    const f=pickedFixture();
+    f.hooks.localSet=update=>{if(update[SAVED_SPLITS_KEY]?.length) f.a.url='https://changed.test/';};
+    await assert.rejects(f.run());
+    assert.equal(f.effects.filter(e=>e[0]==='bookmark').length,0);
+    assert.deepEqual(f.data[SAVED_SPLITS_KEY],[]);
+    assert.deepEqual(f.data[SPLIT_PINS_KEY].pins,[]);
+});
