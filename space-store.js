@@ -12,6 +12,7 @@ import { moveSpace } from './space-order.js';
 import { isStartupLauncherTab, isStartupLauncherUrl } from './startup-launcher-tab.js';
 import { isPracticeUrl } from './tour-practice.js';
 import { syncSpaceGroups } from './tab-group-sync.js';
+import { beginGroupObservation } from './group-projection-observation.js';
 import { hasNativeSplit, assertNotNativeSplit, assertNativeSplitMembershipPreserved } from './native-split-safety.js';
 import { Utils } from './utils.js';
 import { isProtectedFavorite } from './favorite-safety.js';
@@ -590,6 +591,7 @@ export class SpaceStore {
         catch(error) { if(this.durableLayout || this.layoutWriteFence)this.initialized=false; this.layoutWriteFence=null; throw error; }
     }
     async persistCore({ skipGroupSync = false, beforeWrite = null, savedMove = null, preserveRecoveryQueue = false, explicitLayoutIntentIds = [] } = {}) {
+        const onLayoutPass = beginGroupObservation(this);
         await this.refreshLiveTabs();
         const tabs = this.liveTabs;
         await stageDurableExhaustion(this,[...tabs.values()]);
@@ -733,7 +735,7 @@ export class SpaceStore {
         const pendingLayoutWindows=pendingLayoutWindowIds(this,[...tabs.values()],await explicitTodayEpochs(this));
         try { if (!skipGroupSync) await syncSpaceGroups(this.spaces, this.active, [...tabs.values()].filter(tab => this.isGlobalTab(tab)).map(tab => tab.id), {
             isExcludedTab: tab => this.isTransientTab(tab) || Boolean(this.favoriteStore?.recovery?.protects(tab)), isExcludedWindow: id => this.isTransientWindow(id),
-            isProjectionDeferredWindow: id => pendingLayoutWindows.has(id),
+            isProjectionDeferredWindow: id => pendingLayoutWindows.has(id), onLayoutPass,
             observeTab: tab => this.observeTab(tab), flushObserved: () => this.transientWindows?.flushObservedUnlocked()
         }); }
         catch (error) { console.warn('Tab group sync deferred:', error); }
@@ -743,7 +745,7 @@ export class SpaceStore {
         return this.run(() => this.applyAction(message));
     }
     // Internal only: callers already holding run() may compose the existing operations.
-    async applyAction(message) {
+    async applyAction(message, { beforeAssign = null } = {}) {
         // A newer explicit Space operation supersedes pending attachment consent,
         // even if a later operation moves the page back to the same placement.
         if (message.action !== 'get') this.favoriteStore?.attachment?.invalidate();
@@ -860,6 +862,9 @@ export class SpaceStore {
                     const tab = nativeTabs.find(tab => tab.id === message.tabId);
                     if (this.isTransientTab(tab || message.tabId)) break;
                     assertNotNativeSplit(tab);
+                    // A queued pin open must retain its exact binding across
+                    // the native read and the eventual checkpoint write.
+                    if (beforeAssign) await beforeAssign();
                     this.provisional.delete(message.tabId);
                     this.recoveryCandidates.delete(message.tabId);
                     for (const space of this.spaces) for (const key of sections) space[key] = space[key].filter(id => id !== message.tabId);
@@ -893,7 +898,7 @@ export class SpaceStore {
             }
             default: throw new Error('Unknown space action');
         }
-        if (message.action !== 'get') await this.persist();
+        if (message.action !== 'get') await this.persist({ beforeWrite: beforeAssign });
         this.forgetTransientOwnership();
         return clone(this.spaces);
     }

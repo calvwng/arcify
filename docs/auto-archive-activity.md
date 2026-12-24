@@ -7,3 +7,7 @@ Automatic cleanup leaves a tab open when its address cannot be reopened from Arc
 Tab IDs are scoped to the browser session. The `tabLastActivitySessionV1` session-storage map is retained across service-worker suspension, but a fresh browser session or extension reload starts fresh observations. The legacy local `tabLastActivity` map is not migrated, trusted, or deleted: it cannot prove that its numeric ID still denotes the same live tab. Recent-tab ordering uses current-session timestamps and native recency when available, rather than reusing that old map.
 
 An unissued automatic close can be canceled after the archive write. The archive store restores the exact prior history only if the complete post-write list is still the one it confirmed; it does not overwrite an unexpected divergent history. Browser tab closure and storage writes are not atomic. A rejected or uncertain native close is never replayed automatically in the same sweep.
+
+## Alarm reconciliation
+
+Within the living background worker, settings events request reconciliation of only the named automatic-archive timer. Obsolete requests skip their reads or writes; a new request that arrives during an issued timer operation waits for its settlement and rereads actual settings. This does not serialize or delay the user's editor writes, nor change the per-tab idle/ownership guards. Timer reconciliation is not durable transaction ordering across worker restarts. Browser API operations must settle, and automatic sweeps continue to independently recheck current opt-in, interval and tab identity.

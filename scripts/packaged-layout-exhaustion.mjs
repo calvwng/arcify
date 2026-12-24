@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import puppeteer from './paired-chrome-runtime/index.mjs';
 import {sealDurableLayout,readDurableLayout} from '../durable-today-layout.js';
+import {checkPackagedGroupingStatus} from './packaged-grouping-status.mjs';
 import {assertTerminalEvidence,assertNoRevival,assertUnrelatedPreserved} from './packaged-layout-exhaustion-assertions.mjs';
 import {readDeveloperModeDomState,developerModeStateReady,enableDeveloperModeViaUi,findInstalledExtension} from './paired-chrome-extensions.mjs';
 import {CHROME_EXECUTABLE,inspectInstalledChromeRuntime,inspectChromeProcessRuntime,validateChromeLaunchArguments,validateNamespaceLaunchEnvironment,validateChromeNamespaceSandboxStatus} from './paired-chrome-sandbox.mjs';
@@ -126,7 +127,9 @@ try{
  observed=await poll(observe,o=>reopened.every(id=>o.tabs.some(t=>t.id===id&&urls.includes(t.url)&&!t.pendingUrl)),'fresh same-URL native tabs');
  assertNoRevival(observed,target.id,urls);for(let i=0;i<3;i++)assertNoRevival(await observe(),target.id,urls);await assertTerminalEvidence(before,observed.ledger,chosen.id,historyId,{beforeSnapshot});receipt.checks.push('one new same-URL tab did not revive historical target');
  await move(reopened,target.id);observed=await poll(observe,o=>o.spaces.find(s=>s.id===target.id).temporaryTabs.filter(id=>reopened.includes(id)).length===1,'explicit Move remedy');
- await assertTerminalEvidence(before,observed.ledger,chosen.id,historyId,{allowNewerChoiceEdges:true,beforeSnapshot});assert(observed.snapshot.some(r=>reopened.includes(r.tabId)&&r.currentOwnership?.spaceId===target.id));receipt.checks.push('explicit Move establishes new ownership without deleting terminal history');receipt.status='passed';
+ await assertTerminalEvidence(before,observed.ledger,chosen.id,historyId,{allowNewerChoiceEdges:true,beforeSnapshot});assert(observed.snapshot.some(r=>reopened.includes(r.tabId)&&r.currentOwnership?.spaceId===target.id));receipt.checks.push('explicit Move establishes new ownership without deleting terminal history');await save();
+ await checkPackagedGroupingStatus({browser,control,extensionId,base,poll,record:async evidence=>{receipt.groupingStatus=evidence;await save();}});
+ receipt.checks.push('real read-only Options check distinguishes held and unaffected native windows');receipt.status='passed';
 }catch(error){if(error.restartedBrowser)browser=error.restartedBrowser;receipt.status='failed';receipt.error={message:error.message,stack:error.stack};throw error;}
 finally{
  let disposed=!browser,cleanupError;try{if(browser){const child=browser.process();await browser.close();assert.equal(child.exitCode,0);assert.equal(child.signalCode,null);receipt.disposals.push({exitCode:child.exitCode,signalCode:child.signalCode});disposed=true;}}

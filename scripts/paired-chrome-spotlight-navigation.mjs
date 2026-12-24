@@ -305,7 +305,7 @@ export async function exerciseSpotlightNavigation({ browser, observePage, apiPag
     let primaryError, overlayPage, helper, revoked = false;
     const checkpoint = async (phase, data = {}) => { evidence.checkpoints.push({ phase, ...data }); await record(structuredClone(evidence)); };
     const option = async value => {
-        await ui(apiPage, 'Set group sync for isolated navigation acceptance', async () => { if (await apiPage.$eval('#syncTabGroups', node => node.checked) !== value) await apiPage.click('label.toggle-label[for="syncTabGroups"]'); });
+        await ui(apiPage, 'Set group sync for isolated navigation acceptance', async () => { await apiPage.waitForSelector('#syncTabGroups:not([disabled])'); if (await apiPage.$eval('#syncTabGroups', node => node.checked) !== value) await apiPage.click('label.toggle-label[for="syncTabGroups"]'); });
         await poll(() => apiPage.evaluate(() => chrome.storage.sync.get('syncTabGroups')), data => Boolean(data.syncTabGroups) === value, 'group-sync setting saved');
     };
     const local = async message => {

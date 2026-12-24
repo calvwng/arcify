@@ -154,6 +154,63 @@ export function assertFavoriteReopened(before, after, { favoriteId, windowId }) 
     return created;
 }
 
+// A URL identifies candidates, never the native tab. Another matching Options
+// document can navigate between target enumeration and the read. Only that
+// exact Puppeteer context rollover is transient, and only reads may repeat.
+export async function openFavoriteRestartReader({ api, browser, windowId, url, observePage, poll, receipt }) {
+    const tab = await api.evaluate(options => chrome.tabs.create(options), { windowId, url, active: false });
+    assert(Number.isSafeInteger(tab?.id) && tab.id > 0);
+    assert.equal(tab.windowId, windowId);
+    Object.assign(receipt, { tabId: tab.id, windowId, url, observations: 0, contextRollovers: 0, confirmed: false });
+    const read = async page => {
+        try {
+            return await page.evaluate(async expectedUrl => {
+                if (location.href !== expectedUrl) return null;
+                const current = await chrome.tabs.getCurrent();
+                return current && { id: current.id, windowId: current.windowId, url: current.url,
+                    pendingUrl: current.pendingUrl ?? null, status: current.status, documentUrl: location.href,
+                    readyState: document.readyState };
+            }, url);
+        } catch (error) {
+            if (error?.message !== 'Execution context was destroyed, most likely because of a navigation.') throw error;
+            receipt.contextRollovers++;
+            return null;
+        }
+    };
+    const matchesReader = observation => {
+        if (observation?.id !== tab.id) return false;
+        assert.equal(observation.windowId, windowId, 'Exact reader moved to another native window.');
+        return true;
+    };
+    // The old document can still report complete while a reload of the same URL is pending.
+    const settled = observation => observation.pendingUrl === null &&
+        observation.url === url && observation.documentUrl === url &&
+        observation.status === 'complete' && observation.readyState === 'complete';
+    let resolved;
+    await poll(async () => {
+        receipt.observations++;
+        let exact;
+        for (const target of browser.targets()) {
+            if (target.type() !== 'page' || target.url() !== url) continue;
+            const page = await target.page();
+            if (!page) continue;
+            const observation = await read(page);
+            if (!matchesReader(observation)) continue;
+            assert(!exact, 'Ambiguous browser targets for the same native restart reader.');
+            exact = { page, observation };
+        }
+        if (!exact || !settled(exact.observation)) return false;
+        const page = await observePage(exact.page);
+        const confirmed = await read(page);
+        if (!matchesReader(confirmed) || !settled(confirmed)) return false;
+        receipt.confirmed = true;
+        receipt.native = confirmed;
+        resolved = page;
+        return true;
+    }, value => value === true, 'one settled restart reader with its exact native tab, window and document URL');
+    return { page: resolved, tab };
+}
+
 /**
  * launch must assign the caller's current browser for failure cleanup. record
  * persists the supplied plain evidence snapshot. observePage/screenshot/ui/poll
@@ -171,16 +228,10 @@ export async function exerciseFavoritesBrowserRestart({ browser, launchOptions, 
     const targetEvent = event => { evidence.targetLifecycle.push(event); recordTarget(event); };
     const request = requestScopedFavorite;
     const readers = new Map();
-    const pageInWindow = async (api, windowId, url) => {
-        const tab = await api.evaluate(options => chrome.tabs.create(options), { windowId, url, active: false });
-        const target = await currentBrowser.waitForTarget(async target => {
-            if (target.type() !== 'page' || target.url() !== url) return false;
-            return (await (await target.page()).evaluate(async () => (await chrome.tabs.getCurrent())?.id)) === tab.id;
-        }, { timeout: 20_000 });
-        const page = await observePage(await target.page());
-        const current = await page.evaluate(() => chrome.tabs.getCurrent());
-        assert.equal(current.id, tab.id); assert.equal(current.windowId, windowId);
-        return { page, tab };
+    const pageInWindow = (api, windowId, url) => {
+        const receipt = { phase: evidence.phase };
+        (evidence.readerDiscovery ||= []).push(receipt);
+        return openFavoriteRestartReader({ api, browser: currentBrowser, windowId, url, observePage, poll, receipt });
     };
     const registry = async current => {
         const session = await current.target().createCDPSession();

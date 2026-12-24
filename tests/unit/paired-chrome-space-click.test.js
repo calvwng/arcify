@@ -9,6 +9,12 @@ function pointError(stack) {
     error.stack = stack ?? `Error: ${error.message}\n    at CdpElementHandle.clickablePoint (${sourceFile}:693:23)\n    at async CdpElementHandle.<anonymous> (${sourceFile}:119:20)\n    at async clickExactSpaceChip (file:///fixture/scripts/paired-chrome-space-click.mjs:62:41)`;
     return error;
 }
+function scrollError(stack) {
+    const error = new Error('Node is detached from document');
+    const cdpFile = sourceFile.replace('/api/', '/cdp/');
+    error.stack = stack ?? `Error: ${error.message}\n    at CdpElementHandle.assertConnectedElement (${sourceFile}:1314:23)\n    at async CdpElementHandle.scrollIntoView (${cdpFile}:106:13)\n    at async CdpElementHandle.<anonymous> (${sourceFile}:130:24)\n    at async clickExactSpaceChip (file:///fixture/scripts/paired-chrome-space-click.mjs:66:13)`;
+    return error;
+}
 const chip = overrides => ({ tag: 'BUTTON', spaceId: 'work', connected: true, disabled: false, display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto',
     rects: [{ x: 20, y: 800, width: 80, height: 32 }], ...overrides });
 const state = overrides => ({ spaceId: 'work', visibility: 'visible', focused: true, source: chip(), current: chip(),
@@ -200,6 +206,78 @@ for (const kind of ['record', 'dispose']) test(`${kind} failure after successful
     await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), value => value === error);
     assert.deepEqual(h.counts(), { lookups: 1, mouseCalls: 1 });
 });
+test('locked pre-input scroll detachment plus affirmative exact replacement uses one fresh lookup and one click', async () => {
+    const error = scrollError(), h = harness([{ scrollError: error, after: replaced() }, {}]);
+    await clickExactSpaceChip(h.page, 'work', h.record);
+    assert.deepEqual(h.counts(), { lookups: 2, mouseCalls: 1 });
+    const observed = h.records[0].observations[1];
+    assert.equal(observed.phase, 'scroll-failed');
+    assert.equal(observed.source.connected, false);
+    assert.equal(observed.current.connected, true);
+    assert.equal(observed.preInputVerified, true);
+    assert.equal(observed.reacquisition, 'detached-after-pre-input-scroll-failure');
+    assert.deepEqual(observed.error, { message: error.message, stack: error.stack });
+    assert.equal(h.calls.filter(call => call === 'point').length, 1);
+});
+
+for (const [name, after] of [
+    ['connected source', state()],
+    ['wrong source ID', replaced({ source: chip({ connected: false, spaceId: 'another' }) })],
+    ['wrong replacement', replaced({ current: chip({ spaceId: 'another' }) })],
+    ['missing replacement', replaced({ currentCount: 0, current: null })],
+    ['duplicate replacement', replaced({ currentCount: 2 })],
+    ['hidden replacement', replaced({ current: chip({ visibility: 'hidden' }) })],
+    ['unfocused document', replaced({ focused: false })]
+]) test(`locked scroll failure never reacquires without exact affirmative replacement: ${name}`, async () => {
+    const error = scrollError(), h = harness([{ scrollError: error, after }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), value => value === error);
+    assert.deepEqual(h.counts(), { lookups: 1, mouseCalls: 0 });
+    assert.equal(h.records[0].observations[1].reacquisition, undefined);
+});
+
+for (const [name, alter] of [
+    ['missing stack', () => undefined], ['wrong stack origin', stack => stack.replace('.assertConnectedElement ', '.click ')],
+    ['wrong driver', stack => stack.replace('/puppeteer-core/', '/unlocked-driver/')],
+    ['wrong CDP file', stack => stack.replace('/cdp/ElementHandle.js', '/api/ElementHandle.js')],
+    ['wrong same-install path', stack => stack.replace('cdp/ElementHandle.js:106', 'other/ElementHandle.js:106')],
+    ['missing wrapper frame', stack => stack.split('\n').slice(0, 3).join('\n')],
+    ...['Input.dispatchMouseEvent', 'Mouse.click', 'CdpMouse.click'].map(frame => [frame, stack => stack + '\n    at ' + frame + ' (Input.js:1:1)'])
+]) test(`unrecognized or uncertain scroll stack is terminal: ${name}`, async () => {
+    const error = scrollError(); error.stack = alter(error.stack);
+    const h = harness([{ scrollError: error, after: replaced() }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), value => value === error);
+    assert.deepEqual(h.counts(), { lookups: 1, mouseCalls: 0 });
+    assert.equal(h.records[0].observations.length, 1);
+});
+
+for (const [name, first, second] of [
+    ['before then scroll', { before: detachedBeforeMeasurement() }, { scrollError: scrollError(), after: replaced() }],
+    ['scroll then point', { scrollError: scrollError(), after: replaced() }, { pointError: pointError(), after: replaced() }],
+    ['point then scroll', { pointError: pointError(), after: replaced() }, { scrollError: scrollError(), after: replaced() }],
+    ['scroll then scroll', { scrollError: scrollError(), after: replaced() }, { scrollError: scrollError(), after: replaced() }]
+]) test(`only one shared lookup budget across all pre-input phases: ${name}`, async () => {
+    const h = harness([first, second]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record));
+    assert.deepEqual(h.counts(), { lookups: 2, mouseCalls: 0 });
+});
+
+test('post-scroll replacement observation unavailable preserves original driver failure and never clicks', async () => {
+    const error = scrollError(), observeError = new Error('synthetic read context lost');
+    const h = harness([{ scrollError: error, observeError }]);
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), value => value === error);
+    assert.deepEqual(h.counts(), { lookups: 1, mouseCalls: 0 });
+    assert.equal(h.records[0].observations[1].phase, 'scroll-failed-observation-unavailable');
+    assert.equal(h.records[0].observations[1].error.message, error.message);
+    assert.equal(h.records[0].observations[1].observationError, observeError.message);
+});
+
+test('a mouse transport error with apparent locked scroll stack is never mistaken for pre-input failure', async () => {
+    const error = scrollError(), h = harness([{}], { mouseError: error });
+    await assert.rejects(clickExactSpaceChip(h.page, 'work', h.record), value => value === error);
+    assert.deepEqual(h.counts(), { lookups: 1, mouseCalls: 1 });
+    assert.equal(h.records[0].mouseClickAttempts, 1);
+});
+
 test('renderer observation records retained/current exact identities, geometry and point hit without DOM writes', () => {
     const rect = { x: 20, y: 800, width: 80, height: 32 };
     const make = connected => ({ tagName: 'BUTTON', dataset: { spaceId: 'work' }, isConnected: connected, disabled: false,

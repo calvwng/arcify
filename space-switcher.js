@@ -69,8 +69,8 @@ export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, ac
                 button.setAttribute('aria-current', 'true');
             }
             button.setAttribute('aria-label', `Switch to space ${space.name}`);
-            button.setAttribute('aria-keyshortcuts', 'Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Shift+F10');
-            button.title = `${space.name}\nDrag to reorder. Keyboard: Alt+Shift+Left or Right. Right-click or Shift+F10 for Space options.`;
+            button.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Shift+F10');
+            button.title = `${space.name}\nDrag to reorder. Keyboard: Left/Right or Home/End to focus; Enter/Space to switch; Alt+Shift+Left or Right to reorder. Right-click or Shift+F10 for Space options.`;
             container.appendChild(button);
             if (space.id === focusedId) button.focus();
         }
@@ -218,6 +218,23 @@ export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, ac
         if (event.key === 'Escape') finishDrag();
     });
     container.addEventListener('keydown', event => {
+        // Browsing the chips is focus-only. The native button click remains
+        // the explicit activation (Enter/Space), and modified reorder is separate.
+        if (!event.defaultPrevented && !event.isComposing && !event.altKey && !event.shiftKey &&
+            !event.ctrlKey && !event.metaKey && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+            const button = chip(event.target);
+            if (!button) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (saving || draggedId) return;
+            const list = buttons().filter(item => !item.disabled);
+            const index = list.indexOf(button);
+            if (index < 0) return;
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? list.length - 1 :
+                index + (event.key === 'ArrowLeft' ? -1 : 1);
+            if (next !== index) list[next]?.focus();
+            return;
+        }
         if (!event.altKey || !event.shiftKey || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
         const button = chip(event.target);
         if (!button) return;

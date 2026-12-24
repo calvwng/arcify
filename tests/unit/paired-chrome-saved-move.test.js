@@ -4,7 +4,7 @@ import { parseHTML } from 'linkedom';
 import { runInNewContext } from 'node:vm';
 import { CommittedSavedSections, savedSectionSignature } from '../../sidebar-saved-section.js';
 import { readSourceText } from '../source-text.js';
-import { assertSavedMoved, assertSavedMoveUnchanged, assertSavedMoveRejected, assertSavedMoveTrace, assertSavedMoveBookmarkTrace,
+import { assertSavedMoved, assertSavedMoveUnchanged, assertSavedMoveRejected, assertSavedMoveTrace, assertSavedMoveBookmarkTrace, assertSavedFolderCopyTrace,
     assertSavedMoveReload, savedMoveTree, savedMoveEntry, canonicalSavedMoveBookmarks, installSavedMoveTrace, installSavedMoveBookmarkTrace,
     serveSavedMoveFixture, savedMoveAction, savedMoveDestination, savedMoveSearchMatches, assertSavedMoveUnsupportedCleanup, assertSavedMoveDurableReload,
     rightClickSavedMoveRow, assertSavedMoveOwnedTabsRetired, retireSavedMoveOwnedTabs } from '../../scripts/paired-chrome-saved-move.mjs';
@@ -487,4 +487,13 @@ test('saved Move proof is mandatory in both new full cases without weakening ori
     assert.match(attachment, /!beforeTargets.has\(target\)/); assert.match(attachment, /fresh.length <= 1/); assert.match(attachment, /assert.deepEqual\(newIds, \[opened.tabId\]/);
     assert.doesNotMatch(helper, /dispatchEvent|puppeteer\.launch|no-sandbox|disable-web-security|emulateFocus|setViewport|chrome\.storage\.(local|session)\.set|setTimeout|sleep\(/);
     for (const path of ['scripts/paired-chrome-saved-move.mjs', 'tests/unit/paired-chrome-saved-move.test.js', 'saved-move-*.js', 'tests/unit/saved-move-*.test.js']) assert(workflow.includes(`- '${path}'`));
+});
+
+
+test('native folder clipboard receipt requires exact trusted context, single command and actual trusted multiline paste', () => {
+    const events = [{ type:'contextmenu',trusted:true,bookmarkId:'folder',folder:true },{type:'click',trusted:true,action:'copyAllFolderLinks'}];
+    const expected='https://fixture.invalid/one\nhttps://fixture.invalid/two';const clipboard={value:expected,events:[{trusted:true,text:expected}]};
+    assertSavedFolderCopyTrace(events,{bookmarkId:'folder',expected,clipboard});
+    for(const changed of [[...events,events[1]],[{...events[0],bookmarkId:'wrong'},events[1]],[events[0],{...events[1],trusted:false}]])assert.throws(()=>assertSavedFolderCopyTrace(changed,{bookmarkId:'folder',expected,clipboard}));
+    for(const wrong of [{...clipboard,events:[{trusted:false,text:expected}]},{...clipboard,value:'wrong'},{...clipboard,events:[]}])assert.throws(()=>assertSavedFolderCopyTrace(events,{bookmarkId:'folder',expected,clipboard:wrong}));
 });

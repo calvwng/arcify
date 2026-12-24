@@ -31,13 +31,15 @@ export async function clickTodayOrderSpace(page, spaceId, record = async () => {
 // Evaluated only in the disposable paired-run profile. These are persisted
 // inputs, NOT the worker's actual layoutPending/projection decision. No broad
 // storage read, pairing credentials, native mutation or recovery request.
-export async function readTodayOrderProjectionInputs() {
+export async function readTodayOrderProjectionInputs(scope) {
     const startedAt = Date.now();
-    const localKeys = ['spaceDurableTodayLayout', 'spaceTabSnapshot', 'spaceRankCheckpoint', 'spaceExplicitTodayCheckpoint'];
-    const sessionKeys = ['spaceExplicitTodayEpoch', 'spaceRecoveryCandidates', 'spaceGroupSplitDeferrals'];
-    const syncKeys = ['syncTabGroups', 'invertTabOrder', 'todayNewTabsAtTop'];
+    // A confirmed Move timeout needs only the sealed layout, not other snapshot/session fields.
+    const layoutOnly = scope === 'sealed-layout-only';
+    const localKeys = layoutOnly ? ['spaceDurableTodayLayout'] : ['spaceDurableTodayLayout', 'spaceTabSnapshot', 'spaceRankCheckpoint', 'spaceExplicitTodayCheckpoint'];
+    const sessionKeys = layoutOnly ? [] : ['spaceExplicitTodayEpoch', 'spaceRecoveryCandidates', 'spaceGroupSplitDeferrals'];
+    const syncKeys = layoutOnly ? [] : ['syncTabGroups', 'invertTabOrder', 'todayNewTabsAtTop'];
     const [local, session, sync] = await Promise.all([
-        chrome.storage.local.get(localKeys), chrome.storage.session.get(sessionKeys), chrome.storage.sync.get(syncKeys)
+        chrome.storage.local.get(localKeys), layoutOnly ? {} : chrome.storage.session.get(sessionKeys), layoutOnly ? {} : chrome.storage.sync.get(syncKeys)
     ]);
     const epoch = { kind: true, epoch: true, generation: true };
     const witness = { version: true, epoch, incarnation: true, transaction: true, windowId: true, spaceId: true, bookmarkFolderId: true };
@@ -347,7 +349,7 @@ export async function exerciseTodayCreationOrder({ apiPage, nativeSidebar, pageF
         else await poll(read, value => value.snapshot.activeSpaceId === folder.spaceId && value.rendered.spaceId === folder.spaceId, 'native and authenticated fixture Space selected');
     };
     const option = async (key, value) => {
-        await ui(apiPage, `Set ${key} through real options`, async () => { await apiPage.waitForSelector(`#${key}`); if (await apiPage.$eval(`#${key}`, node => node.checked) !== value) await apiPage.click(`label.toggle-label[for="${key}"]`); });
+        await ui(apiPage, `Set ${key} through real options`, async () => { await apiPage.waitForSelector(key === 'syncTabGroups' ? '#syncTabGroups:not([disabled])' : `#${key}`); if (await apiPage.$eval(`#${key}`, node => node.checked) !== value) await apiPage.click(`label.toggle-label[for="${key}"]`); });
         await poll(() => apiPage.evaluate(key => chrome.storage.sync.get(key), key), state => (key === 'syncTabGroups' ? Boolean(state[key]) : state[key] !== false) === value, `${key} persisted`);
         if (native) { await apiPage.evaluate(async ({ id, windowId }) => { await chrome.tabs.update(id, { active: true }); await chrome.windows.update(windowId, { focused: true }); }, { id: sourceId || initial.tabs.find(tab => tab.windowId === windowId && tab.active).id, windowId }); await select(); }
     };

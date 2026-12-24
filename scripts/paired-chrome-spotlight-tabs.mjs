@@ -255,7 +255,7 @@ export async function exerciseSpotlightTabCommands({ browser, observePage, apiPa
     const local = async message => { const reply = await apiPage.evaluate(message => chrome.runtime.sendMessage({ type: 'spaceStore', ...message }), message); assert.equal(reply?.success, true, JSON.stringify(reply)); return reply; };
     const settle = () => apiPage.evaluate(async () => { const reply = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' }); if (reply?.success !== true) throw new Error(reply?.error || 'Space store queue did not settle.'); });
     const setting = async value => {
-        await ui(apiPage, 'Set isolated tab-command group projection', async () => { if (await apiPage.$eval('#syncTabGroups', node => node.checked) !== value) await apiPage.click('label.toggle-label[for="syncTabGroups"]'); });
+        await ui(apiPage, 'Set isolated tab-command group projection', async () => { await apiPage.waitForSelector('#syncTabGroups:not([disabled])'); if (await apiPage.$eval('#syncTabGroups', node => node.checked) !== value) await apiPage.click('label.toggle-label[for="syncTabGroups"]'); });
         await poll(() => apiPage.evaluate(() => chrome.storage.sync.get('syncTabGroups')), state => Boolean(state.syncTabGroups) === value, 'fixture group projection saved'); await settle();
     };
     const read = async () => {
