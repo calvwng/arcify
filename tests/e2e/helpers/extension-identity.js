@@ -82,9 +82,20 @@ export async function connectArcifyWorker(browser, expected, {
             const unique = () => {
                 const found = browser.targets().filter(matches);
                 assert.equal(found.length, 1, 'Expected exactly one worker for the packaged Arcify identity.');
-                assert.equal(found[0], target, 'Packaged Arcify worker was replaced during its identity check.');
+                assert(found[0] === target, 'Packaged Arcify worker was replaced during its identity check.');
             };
             phase = 'verify-initial-target';
+            unique();
+            // These suites launch a fresh profile. Arcify's onInstalled handler opens
+            // this page after reading the manifest and storage. A worker target alone
+            // can appear before the script runs. Never create or navigate a page here.
+            phase = 'wait-install';
+            const installUrl = `chrome-extension://${expected.id}/installation-onboarding.html`;
+            const installed = t => t.type() === 'page' && t.url() === installUrl;
+            const page = await browser.waitForTarget(installed, { timeout });
+            const pages = browser.targets().filter(installed);
+            assert(pages.length === 1 && pages[0] === page, 'Expected one unchanged Arcify install page.');
+            phase = 'verify-ready-target';
             unique();
             phase = 'attach-worker';
             const worker = await target.worker();

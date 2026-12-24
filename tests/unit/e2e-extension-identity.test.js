@@ -6,6 +6,8 @@ const manifest = { name: 'Arcify: Arc like vertical tab spaces', version: '5.1.0
     background: { service_worker: 'background.js', type: 'module' }, options_page: 'options.html', side_panel: { default_path: 'sidebar.html' } };
 const path = '/home/runner/work/arcify/arcify/arcify/dist';
 const expected = expectedArcifyPackage(path, manifest, 'linux');
+const installedUrl = `chrome-extension://${expected.id}/installation-onboarding.html`;
+const installedPage = () => ({ type: () => 'page', url: () => installedUrl });
 const valid = (overrides = {}) => ({ id: expected.id, url: expected.url, hasRuntime: true, manifest, ...overrides });
 const missing = () => ({ id: null, url: expected.url, hasRuntime: false, manifest: null });
 
@@ -19,9 +21,10 @@ test('unpacked path matches the actual Linux hosted Chrome Arcify registry; Wind
     assert.throws(() => expectedArcifyPackage(path, { ...manifest, name: 'Arcify Spotlight' }), /Arcify MV3/);
 });
 
-function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTargets = false, waitError, closeError, stall, localContext, client } = {}) {
+function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTargets = false, waitError, closeError,
+    stall, localContext, client, installPages = [installedPage()], onInstall } = {}) {
     const failures = [];
-    const count = { waits: 0, observed: 0, closes: 0, timeout: null, snapshots: 0 };
+    const count = { waits: 0, installs: 0, attaches: 0, observed: 0, closes: 0, timeout: null, snapshots: 0 };
     const worker = { evaluate: async () => {
         count.observed++;
         if (stall === 'evaluation') return new Promise(() => {});
@@ -32,14 +35,19 @@ function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTarg
     if (localContext) worker.mainRealm = () => ({ hasContext: localContext });
     if (client) worker.client = client;
     const own = { type: () => 'service_worker', url: () => expected.url,
-        worker: async () => stall === 'attach' ? await new Promise(() => {}) : worker };
+        worker: async () => { count.attaches++; return stall === 'attach' ? await new Promise(() => {}) : worker; } };
     const foreign = { type: () => 'service_worker', url: () => 'chrome-extension://' + 'a'.repeat(32) + '/background.js',
         worker: async () => assert.fail('Do not enter the wrong extension.') };
     const wrongType = { type: () => 'page', url: () => expected.url };
     const wrongScript = { type: () => 'service_worker', url: () => expected.url + '?also-not-exact' };
-    const all = [foreign, wrongType, wrongScript, own];
+    const all = [foreign, wrongType, wrongScript, own, ...installPages];
     let available = delayedTargets ? all.slice(0, 3) : all;
     const browser = { waitForTarget: async (predicate, { timeout }) => {
+        if (!predicate(own)) {
+            count.installs++;
+            if (onInstall) await onInstall({ available, own, count });
+            return available.find(predicate) || new Promise(() => {});
+        }
         count.waits++; count.timeout = timeout;
         if (stall === 'target') return new Promise(() => {});
         assert.equal(predicate(foreign), false); assert.equal(predicate(wrongScript), false); assert.equal(predicate(wrongType), false);
@@ -57,6 +65,45 @@ function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTarg
     return { count, browser, failures, connect: (timeout = 1_000, reportFailure = receipt => failures.push(receipt)) =>
         connectArcifyWorker(browser, expected, { timeout, reportFailure }) };
 }
+
+test('the exact fresh install page must appear before attachment and cannot stand in for worker identity', async () => {
+    const f = fixture({ installPages: [], onInstall: async ({ available, count }) => {
+        await Promise.resolve();
+        assert.equal(count.attaches, 0);
+        assert.equal(count.observed, 0);
+        available.push(installedPage());
+    } });
+    assert.deepEqual(await f.connect(), { browser: f.browser, extensionId: expected.id });
+    assert.equal(f.count.installs, 1);
+    assert.equal(f.count.attaches, 1);
+    assert.equal(f.count.observed, 1);
+    assert.equal(f.count.closes, 0);
+});
+
+test('unrelated install pages, lookalike URLs and non-page targets do not trigger attachment', async () => {
+    const f = fixture({ installPages: [
+        { type: () => 'page', url: () => installedUrl.replace(expected.id, 'a'.repeat(32)) },
+        { type: () => 'page', url: () => installedUrl + '?other' },
+        { type: () => 'page', url: () => installedUrl + '#other' },
+        { type: () => 'service_worker', url: () => installedUrl }
+    ] });
+    await assert.rejects(f.connect(40), /Timed out confirming/);
+    assert.deepEqual(f.failures, [{ phase: 'wait-install', completedBindingSamples: 0 }]);
+    assert.equal(f.count.attaches, 0);
+    assert.equal(f.count.closes, 1);
+});
+
+test('duplicate install targets or a replaced worker during installation fail before attachment', async () => {
+    for (const [options, pattern] of [
+        [{ installPages: [installedPage(), installedPage()] }, /install page/],
+        [{ onInstall: ({ available, own }) => { available[available.indexOf(own)] = { ...own }; } }, /replaced/]
+    ]) {
+        const f = fixture(options);
+        await assert.rejects(f.connect(), pattern);
+        assert.equal(f.count.attaches, 0);
+        assert.equal(f.count.closes, 1);
+    }
+});
 
 test('late exact worker and temporarily missing bindings succeed without probing unrelated extensions or closing the browser', async () => {
     const f = fixture({ delayedTargets: true, reports: [missing(), valid()] });
