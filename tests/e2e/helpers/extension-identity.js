@@ -135,6 +135,17 @@ export async function connectArcifyWorker(browser, expected, {
         assert.deepEqual(selectors(proof.manifest), expected.identity, 'Loaded worker manifest does not match the packaged Arcify build.');
         phase = 'verify-final-target';
         unique();
+        // An attached Puppeteer session keeps an MV3 worker alive, including
+        // during a cold-start test. Release only this launcher's observer.
+        // Puppeteer caches the detached wrapper on this target, so hand off
+        // the browser and extension ID only, never the worker.
+        phase = 'release-worker';
+        const session = worker.client;
+        assert.equal(session.detached, false, 'Arcify worker session lost before release.');
+        await budget.run(() => session.detach());
+        assert.equal(session.detached, true, 'Arcify worker session still attached after release.');
+        phase = 'verify-released-target';
+        unique();
         budget.end();
         return { browser, extensionId: expected.id };
     } catch (error) {

@@ -25,7 +25,7 @@ test('unpacked path matches the actual Linux hosted Chrome Arcify registry; Wind
 function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTargets = false, waitError, closeError,
     stall, localContext, client, installPages = [installedPage()], onInstall } = {}) {
     const failures = [];
-    const count = { waits: 0, installs: 0, attaches: 0, observed: 0, closes: 0, timeout: null, snapshots: 0 };
+    const count = { waits: 0, installs: 0, attaches: 0, observed: 0, releases: 0, closes: 0, timeout: null, snapshots: 0 };
     const worker = { evaluate: async () => {
         count.observed++;
         if (stall === 'evaluation') return new Promise(() => {});
@@ -34,7 +34,10 @@ function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTarg
         return r;
     } };
     if (localContext) worker.mainRealm = () => ({ hasContext: localContext });
-    if (client) worker.client = client;
+    worker.client = client ?? { detached: false, async detach() {
+        count.releases++;
+        this.detached = true;
+    } };
     const own = { type: () => 'service_worker', url: () => expected.url,
         worker: async () => { count.attaches++; return stall === 'attach' ? await new Promise(() => {}) : worker; } };
     const foreign = { type: () => 'service_worker', url: () => 'chrome-extension://' + 'a'.repeat(32) + '/background.js',
@@ -63,7 +66,7 @@ function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTarg
         if (changeAfterRead && count.observed) return available.filter(t => t !== own);
         return candidates === 'duplicate' ? [...available, { ...own }] : available;
     }, close: async () => { count.closes++; if (closeError) throw closeError; } };
-    return { count, browser, failures, connect: (timeout, reportFailure = receipt => failures.push(receipt)) =>
+    return { count, browser, failures, session: worker.client, connect: (timeout, reportFailure = receipt => failures.push(receipt)) =>
         connectArcifyWorker(browser, expected, { timeout, reportFailure }) };
 }
 
@@ -97,6 +100,8 @@ test('the exact fresh install page must appear before attachment and cannot stan
     assert.equal(f.count.installs, 1);
     assert.equal(f.count.attaches, 1);
     assert.equal(f.count.observed, 1);
+    assert.equal(f.count.releases, 1);
+    assert.equal(f.session.detached, true);
     assert.equal(f.count.closes, 0);
 });
 
@@ -130,6 +135,7 @@ test('late exact worker and temporarily missing bindings succeed without probing
     assert.deepEqual(await f.connect(), { browser: f.browser, extensionId: expected.id });
     assert.deepEqual(f.failures, []);
     assert.equal(f.count.waits, 1); assert.equal(f.count.closes, 0); assert.equal(f.count.observed, 2);
+    assert.equal(f.count.releases, 1);
 });
 for (const [name, options, pattern] of [
     ['wrong runtime ID', { reports: [valid({ id: 'a'.repeat(32) })] }, /runtime ID/],
@@ -147,6 +153,7 @@ for (const [name, options, pattern] of [
     if (options.stall) await expire(t, f);
     else await assert.rejects(f.connect(), pattern);
     assert.equal(f.count.waits, 1); assert.equal(f.count.closes, 1);
+    assert.equal(f.count.releases, 0);
 });
 
 test('cleanup failure preserves setup as the cause and both errors as evidence', async () => {
@@ -243,7 +250,7 @@ test('callback snapshot runs before close only on a failed first read', async t 
         snapshots++;
         return [];
     } };
-    const success = fixture({ client });
+    const success = fixture({ client: { ...client, detached: false, async detach() { this.detached = true; } } });
     await success.connect();
     const missingBindings = fixture({ client, reports: [missing()] });
     await expire(t, missingBindings);
@@ -261,7 +268,40 @@ test('callback snapshot runs before close only on a failed first read', async t 
     assert.equal(f.count.closes, 1);
 });
 
-for (const stage of ['worker', 'install', 'attach', 'read']) {
+test('startup cannot hand off an already lost session or a worker still held open after detach', async () => {
+    for (const detached of [true, false]) {
+        let attempts = 0;
+        const f = fixture({ client: { detached, async detach() { attempts++; } } });
+        await assert.rejects(f.connect(), /worker session/);
+        assert.deepEqual(f.failures, [{ phase: 'release-worker', completedBindingSamples: 1 }]);
+        assert.equal(attempts, detached ? 0 : 1);
+        assert.equal(f.count.closes, 1);
+    }
+});
+
+test('a rejected observer release and failed cleanup retain both errors', async () => {
+    const release = new Error('release failed'), close = new Error('close failed');
+    let attempts = 0;
+    const f = fixture({ client: { detached: false, async detach() { attempts++; throw release; } }, closeError: close });
+    await assert.rejects(f.connect(), e => e.cause === release && e.errors[0] === release && e.errors[1] === close);
+    assert.deepEqual(f.failures, [{ phase: 'release-worker', completedBindingSamples: 1 }]);
+    assert.equal(attempts, 1);
+    assert.equal(f.count.closes, 1);
+});
+
+test('startup rejects a worker replaced while releasing the verified session', async () => {
+    const f = fixture({ client: { detached: false, async detach() {
+        assert.equal(f.count.observed, 1);
+        const original = f.browser.targets();
+        f.browser.targets = () => original.map(t => t.url() === expected.url ? { ...t } : t);
+        this.detached = true;
+    } } });
+    await assert.rejects(f.connect(), /replaced/);
+    assert.deepEqual(f.failures, [{ phase: 'verify-released-target', completedBindingSamples: 1 }]);
+    assert.equal(f.count.closes, 1);
+});
+
+for (const stage of ['worker', 'install', 'attach', 'read', 'release']) {
     test('startup expiring during ' + stage + ' prevents more work while cleanup is pending', async t => {
         let resume, finishClose, closing;
         const held = new Promise(resolve => { resume = resolve; });
@@ -269,7 +309,11 @@ for (const stage of ['worker', 'install', 'attach', 'read']) {
         const startedClose = new Promise(resolve => { closing = resolve; });
         const steps = [], reports = [], signals = [];
         const page = installedPage();
-        const worker = { evaluate: async () => {
+        const worker = { client: { detached: false, async detach() {
+            steps.push('release');
+            if (stage === 'release') await held;
+            this.detached = true;
+        } }, evaluate: async () => {
             steps.push('read');
             if (stage === 'read') await held;
             return valid();
@@ -303,6 +347,7 @@ for (const stage of ['worker', 'install', 'attach', 'read']) {
         assert(atClose.includes(stage));
         assert.deepEqual(steps, atClose);
         assert.equal(reports.length, 1);
+        if (stage === 'release') assert.deepEqual(reports[0], { phase: 'release-worker', completedBindingSamples: 1 });
         assert(signals.every(signal => signal.aborted));
     });
 }
