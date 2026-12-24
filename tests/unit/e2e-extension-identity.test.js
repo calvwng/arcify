@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { expectedArcifyPackage, connectArcifyWorker } from '../e2e/helpers/extension-identity.js';
 
@@ -317,9 +318,9 @@ test('expiry interrupts binding polling even if browser cleanup is slow', async 
     const opening = f.connect();
     await advanceToDeadline(t);
     await startedClose;
-    // Let the normal 100 ms polling interval elapse while teardown is blocked.
-    t.mock.timers.tick(120);
-    await nextTurn();
+    // The helper's imported promise timer uses real time. Hold cleanup beyond
+    // its 100 ms polling interval to catch a second read after expiry.
+    await delay(120);
     finish();
     await assert.rejects(opening, /Timed out confirming/);
     assert.equal(f.count.observed, 1);
