@@ -70,10 +70,10 @@ function pendingSnapshot(worker) {
 
 // Race each operation against the same deadline. Racing the whole setup instead
 // lets a late target, attachment or evaluation continue after cleanup has begun.
-function startupBudget(timeout) {
+function startupBudget(timeout, message = 'Timed out confirming the exact packaged Arcify extension worker.') {
     const stop = new AbortController();
     const deadline = performance.now() + timeout;
-    const failure = new Error('Timed out confirming the exact packaged Arcify extension worker.');
+    const failure = new Error(message);
     let timer;
     const expired = new Promise((_, reject) => { timer = setTimeout(() => reject(failure), timeout); });
     const remaining = () => {
@@ -91,43 +91,93 @@ function startupBudget(timeout) {
     };
 }
 
-// Only the cold-store fixture takes ownership of the verified worker. Puppeteer
-// caches a detached wrapper, so it cannot reacquire one later for worker.close().
-function coldStartOnce(browser, target, worker, matches, unique) {
+// A terminated worker's Puppeteer wrapper can outlive its Chrome target. Read
+// the disposable browser's target inventory just as the paired fixtures do.
+// Never accept a cached wrapper or a stopped notification as proof of exit.
+function coldStartOnce(browser, target, worker, matches, unique, reportFailure) {
     let used = false;
     return async (wake, checkColdState) => {
         assert(!used, 'A cold start can run only once.');
         used = true;
         unique();
         assert.equal(worker.client.detached, false, 'Cold worker session was lost before close.');
-        let destroyed, premature = false;
-        const gone = new Promise(resolve => { destroyed = t => { if (t === target) resolve(); }; });
-        const observe = t => { if (t !== target && matches(t)) premature = true; };
+        const url = target.url();
+        let observer, opening, waking = false, premature = false, originalId, originalPresent = null, attached = null, count = null;
+        let phase = 'before-stop', closed = false, failed;
+        const read = async () => {
+            const { targetInfos } = await observer.send('Target.getTargets');
+            const exact = targetInfos.filter(t => t.type === 'service_worker' && t.url === url);
+            assert(exact.every(t => typeof t.targetId === 'string' && t.targetId), 'Missing exact worker identity.');
+            count = exact.length;
+            if (originalId) {
+                const original = targetInfos.find(t => t.targetId === originalId);
+                originalPresent = Boolean(original);
+                attached = original?.attached ?? null;
+            }
+            return exact;
+        };
+        const observe = t => { if (!waking && t !== target && matches(t)) premature = true; };
         // Core 24 can discover a worker before its public targetcreated event.
         // This extra local signal can only veto a wake, never authorize one.
-        const url = target.url();
-        const discovered = info => { if (info.type === 'service_worker' && info.url === url) premature = true; };
+        const discovered = info => { if (!waking && info.type === 'service_worker' && info.url === url) premature = true; };
+        const budget = startupBudget(15_000, 'Timed out waiting for the cold worker target to be destroyed.');
         browser.on('targetdiscovered', discovered);
-        browser.on('targetdestroyed', destroyed);
         browser.on('targetcreated', observe);
         browser.on('targetchanged', observe);
         try {
-            // A stopped status alone can leave the original target visible.
-            // WebWorker.close() owns both the target close and session detach.
-            await bounded(Promise.all([worker.close(), gone]), 15_000, 'Timed out waiting for the cold worker target to be destroyed.');
-            if (checkColdState) await bounded(checkColdState(), 15_000, 'Timed out checking the cold restore seed.');
-            assert(!premature && !browser.targets().some(matches), 'Expected no Arcify worker before wake.');
+            opening = browser.target().createCDPSession();
+            observer = await budget.run(() => opening);
+            const before = await budget.run(read);
+            assert(before.length === 1 && before[0].attached === true, 'Expected exactly one attached Arcify worker before stop.');
+            originalId = before[0].targetId;
+            unique();
+            assert(!premature && !worker.client.detached, 'Cold worker session changed before stop.');
+            phase = 'stop';
+            await budget.run(() => worker.close());
+            closed = true;
+            phase = 'confirm-stop';
+            while (true) {
+                const current = await budget.run(read);
+                assert(!premature && current.every(t => t.targetId === originalId), 'Replacement worker appeared before wake.');
+                if (!originalPresent) break;
+                await budget.run(({ signal }) => delay(100, undefined, { signal }));
+            }
+            phase = 'cold-seed';
+            if (checkColdState) await budget.run(() => checkColdState());
+            const ready = await budget.run(read);
+            assert(!originalPresent && !ready.length && !premature
+                && !browser.targets().some(t => t !== target && matches(t)), 'Expected no Arcify worker before wake.');
+            budget.end();
+            phase = 'cold-read';
+            waking = true;
+            const result = await wake();
+            phase = 'confirm-wake';
+            const live = await bounded(read(), 15_000, 'Cannot observe the new Arcify worker.');
+            // A successful read may precede the new driver's target event.
+            // Absence here is inconclusive. The final inventory must be exact.
+            assert(!originalPresent && live.length <= 1, 'Expected one distinct Arcify worker after wake.');
+            const next = await browser.waitForTarget(t => t !== target && matches(t), { timeout: 15_000 });
+            const after = await bounded(read(), 15_000, 'Cannot confirm the new Arcify worker.');
+            const current = browser.targets().filter(t => t !== target && matches(t));
+            assert(!originalPresent && after.length === 1 && (!live.length || after[0].targetId === live[0].targetId)
+                && current.length === 1 && current[0] === next, 'Expected one distinct Arcify worker after wake.');
+            return result;
+        } catch (error) {
+            failed = error;
+            try { reportFailure({ phase, closed, originalPresent, attached, count, premature }); } catch { /* Preserve the failure. */ }
+            throw error;
         } finally {
+            budget.end();
             browser.off('targetdiscovered', discovered);
-            browser.off('targetdestroyed', destroyed);
             browser.off('targetcreated', observe);
             browser.off('targetchanged', observe);
+            if (!observer && opening) opening.then(late => late.detach()).catch(() => {});
+            try { if (observer) await bounded(observer.detach(), 5_000, 'Cannot release the cold worker observer.'); }
+            catch (cleanup) {
+                if (!failed) throw cleanup;
+                throw new AggregateError([failed, cleanup], 'Cold restart and observer cleanup failed.', { cause: failed });
+            }
         }
-        const result = await wake();
-        const next = await browser.waitForTarget(matches, { timeout: 15_000 });
-        const current = browser.targets().filter(matches);
-        assert(next !== target && current.length === 1 && current[0] === next, 'Expected one distinct Arcify worker after wake.');
-        return result;
     };
 }
 
@@ -136,6 +186,7 @@ function coldStartOnce(browser, target, worker, matches, unique) {
 export async function connectArcifyWorker(browser, expected, {
     timeout = 15_000,
     forColdStart = false,
+    reportColdFailure = receipt => console.warn('[arcify-cold-restore]', JSON.stringify(receipt)),
     reportFailure = receipt => console.warn('[arcify-worker-startup]', JSON.stringify(receipt))
 } = {}) {
     // Only report a fixed phase, sample count and local driver flags.
@@ -159,8 +210,22 @@ export async function connectArcifyWorker(browser, expected, {
         const installUrl = `chrome-extension://${expected.id}/installation-onboarding.html`;
         const installed = t => t.type() === 'page' && t.url() === installUrl;
         const page = await waitFor(installed);
-        const pages = browser.targets().filter(installed);
-        assert(pages.length === 1 && pages[0] === page, 'Expected one unchanged Arcify install page.');
+        const samePage = () => {
+            const pages = browser.targets().filter(installed);
+            assert(pages.length === 1 && pages[0] === page, 'Expected one unchanged Arcify install page.');
+        };
+        samePage();
+        if (forColdStart) {
+            // Avoid overlapping this long-lived manual attachment with the
+            // installation page's own automatic worker attachment.
+            phase = 'install-document';
+            const view = await budget.run(() => page.page());
+            const ready = await budget.run(options => view.waitForFunction(() =>
+                document.readyState === 'complete' && document.querySelector('#start')?.disabled === false,
+                { ...options, polling: 50 }));
+            await budget.run(() => ready.dispose());
+            samePage();
+        }
         phase = 'verify-ready-target';
         unique();
         phase = 'attach-worker';
@@ -179,7 +244,7 @@ export async function connectArcifyWorker(browser, expected, {
         if (forColdStart) {
             assert.equal(worker.client.detached, false, 'Cold worker session lost during startup.');
             budget.end();
-            return { browser, extensionId: expected.id, coldStart: coldStartOnce(browser, target, worker, matches, unique) };
+            return { browser, extensionId: expected.id, coldStart: coldStartOnce(browser, target, worker, matches, unique, reportColdFailure) };
         }
         // An attached Puppeteer session keeps an MV3 worker alive, including
         // during a cold-start test. Release only this launcher's observer.

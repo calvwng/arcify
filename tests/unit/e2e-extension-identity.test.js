@@ -376,7 +376,7 @@ test('expiry interrupts binding polling even if browser cleanup is slow', async 
 });
 
 // Only the cold-store fixture keeps its own verified worker until one stop.
-async function coldFixture() {
+async function coldFixture({ onReady } = {}) {
     const browser = new EventEmitter();
     const calls = [];
     const worker = {
@@ -386,7 +386,20 @@ async function coldFixture() {
     };
     const original = { type: () => 'service_worker', url: () => expected.url, worker: async () => worker };
     const foreign = { ...original, url: () => expected.url + '?other' };
-    const targets = [original, installedPage(), foreign];
+    const page = { ...installedPage(), page: async () => ({ waitForFunction: async (_fn, options) => {
+        assert(options.timeout > 0 && options.timeout <= 15_000);
+        if (onReady) await onReady(targets);
+        return { dispose: async () => {} };
+    } }) };
+    const targets = [original, page, foreign];
+    const inventory = { releases: 0, read: () => targets, detach: async () => { inventory.releases++; },
+        async send(method) {
+            assert.equal(method, 'Target.getTargets');
+            return { targetInfos: inventory.read().map((t, i) => ({ type: t.type(), url: t.url(),
+                targetId: t === original ? 'original' : 'other-' + i, attached: t === original && !worker.client.detached })) };
+        }
+    };
+    browser.target = () => ({ createCDPSession: async () => inventory });
     browser.targets = () => [...targets];
     browser.waitForTarget = async matches => targets.find(matches) ?? new Promise(() => {});
     browser.close = async () => { calls.push('close-browser'); };
@@ -401,8 +414,11 @@ async function coldFixture() {
         browser.emit('targetcreated', next);
     };
     const wake = async () => { calls.push('wake'); create(); return 'verified'; };
-    const { coldStart } = await connectArcifyWorker(browser, expected, { forColdStart: true, reportFailure() {} });
-    return { browser, calls, worker, targets, original, foreign, destroy, create, wake, coldStart };
+    const reports = [];
+    const { coldStart } = await connectArcifyWorker(browser, expected, {
+        forColdStart: true, reportFailure() {}, reportColdFailure: receipt => reports.push(receipt)
+    });
+    return { browser, calls, worker, targets, original, foreign, destroy, create, wake, coldStart, inventory, reports };
 }
 
 test('cold handoff waits for both close and exact destruction, then one wake with a distinct worker', async () => {
@@ -438,7 +454,7 @@ test('cold handoff refuses stale, detached or ambiguous ownership without stoppi
 test('cold handoff rejects a failed close, surviving original or early replacement before wake', async () => {
     for (const change of [
         () => { throw Error('driver stop failed'); },
-        f => { f.destroy(); f.targets.push(f.original); },
+        f => { f.destroy(); f.targets.push(f.original); f.inventory.read = () => [f.original, { ...f.original }]; },
         f => { f.destroy(); f.create(); f.targets.pop(); }
     ]) {
         const f = await coldFixture();
@@ -492,4 +508,98 @@ test('cold handoff rejects a failed wake, original wrapper or ambiguous restart 
         assert.deepEqual(f.calls, ['stop', 'wake']);
         assert.deepEqual(f.browser.eventNames(), []);
     }
+});
+
+test('the cold install document cannot change while its readiness is being checked', async () => {
+    await assert.rejects(coldFixture({ onReady: targets => { targets[1] = installedPage(); } }), /unchanged/);
+});
+
+test('a stale cached wrapper can never prove or block a confirmed native restart', async () => {
+    const f = await coldFixture();
+    f.worker.close = async () => {
+        f.calls.push('stop');
+        f.worker.client.detached = true;
+        // No driver destruction event. Only the native inventory loses the old ID.
+        f.inventory.read = () => f.targets.filter(t => t !== f.original);
+    };
+    assert.equal(await f.coldStart(f.wake), 'verified');
+    assert.deepEqual(f.calls, ['stop', 'wake']);
+    assert.equal(f.inventory.releases, 1);
+    assert.deepEqual(f.browser.eventNames(), []);
+});
+
+test('driver destruction cannot conceal a surviving native ID or authorize an early wake', async t => {
+    const f = await coldFixture();
+    f.worker.close = async () => {
+        f.calls.push('stop');
+        f.destroy();
+        f.inventory.read = () => [f.original];
+    };
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const failed = assert.rejects(f.coldStart(f.wake), /destroy/);
+    await advanceToDeadline(t);
+    await failed;
+    assert.deepEqual(f.calls, ['stop']);
+    assert.equal(f.inventory.releases, 1);
+    assert.deepEqual(f.reports, [{ phase: 'confirm-stop', closed: true, originalPresent: true,
+        attached: false, count: 1, premature: false }]);
+    assert.deepEqual(f.browser.eventNames(), []);
+});
+
+test('stale or competing native target IDs prevent a wake even after storage verification', async () => {
+    for (const cached of [true, false]) {
+        const f = await coldFixture();
+        f.worker.close = async () => { f.calls.push('stop'); f.destroy(); };
+        const check = async () => { f.inventory.read = () => [cached ? f.original : { ...f.original }]; };
+        await assert.rejects(f.coldStart(f.wake, check), /before wake/);
+        assert.deepEqual(f.calls, ['stop']);
+        assert.equal(f.inventory.releases, 1);
+    }
+});
+
+test('a new wrapper cannot hide reuse of the original native ID', async () => {
+    const f = await coldFixture();
+    f.worker.close = async () => { f.calls.push('stop'); f.destroy(); };
+    await assert.rejects(f.coldStart(async () => {
+        await f.wake();
+        f.inventory.read = () => [f.original];
+    }), /distinct/);
+    assert.deepEqual(f.calls, ['stop', 'wake']);
+    assert.equal(f.inventory.releases, 1);
+});
+
+test('the final worker inventory must confirm one stable replacement even if discovery is delayed', async () => {
+    for (const mode of ['late', 'missing', 'changed']) {
+        const f = await coldFixture();
+        f.worker.close = async () => { f.calls.push('stop'); f.destroy(); };
+        const request = f.coldStart(async () => {
+            const value = await f.wake();
+            let reads = 0;
+            f.inventory.read = () => {
+                if (mode === 'missing' || (mode === 'late' && !reads++)) return [];
+                if (mode === 'changed' && reads++) return [f.targets.at(-1)];
+                return f.targets;
+            };
+            return value;
+        });
+        if (mode === 'late') assert.equal(await request, 'verified');
+        else await assert.rejects(request, /distinct/);
+        assert.deepEqual(f.calls, ['stop', 'wake']);
+        assert.equal(f.inventory.releases, 1);
+    }
+});
+
+test('session acquisition after the deadline releases the observer without stopping a worker', async t => {
+    const f = await coldFixture();
+    let deliver;
+    f.browser.target = () => ({ createCDPSession: () => new Promise(resolve => { deliver = resolve; }) });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const failed = assert.rejects(f.coldStart(f.wake), /destroy/);
+    await advanceToDeadline(t);
+    await failed;
+    deliver(f.inventory);
+    await nextTurn();
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.inventory.releases, 1);
+    assert.deepEqual(f.browser.eventNames(), []);
 });
