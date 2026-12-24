@@ -37,9 +37,44 @@ async function bounded(operation, ms, message) {
     finally { clearTimeout(timer); }
 }
 
+// This is cached local driver state, not a browser command or liveness proof.
+// Missing, unsupported or throwing interfaces report unknown.
+function contextSnapshot(worker) {
+    try {
+        const result = worker?.mainRealm?.()?.hasContext?.();
+        return typeof result === 'boolean' ? result : null;
+    } catch { return null; }
+}
+
+// Puppeteer Core 24.37.1 formats pending callbacks as errors, even before
+// expiry. Inspect only the selected session's local registry. A pending call
+// does not prove Chrome received it. Never retain the messages or traces.
+function pendingSnapshot(worker) {
+    try {
+        const client = worker?.client;
+        const pending = client?.getPendingProtocolErrors?.();
+        if (!Array.isArray(pending)) return null;
+        const labels = new Set();
+        for (const error of pending) {
+            const message = error?.message;
+            const match = typeof message === 'string' && /^(\w+\.\w+) timed out\. Trace: /.exec(message);
+            if (!match) return null;
+            labels.add(match[1]);
+        }
+        const detached = client.detached;
+        return { enable: labels.has('Runtime.enable'), callFunctionOn: labels.has('Runtime.callFunctionOn'),
+            detached: typeof detached === 'boolean' ? detached : null };
+    } catch { return null; }
+}
+
 // Board a single, already launched disposable browser. Predicate is synchronous:
 // neither open a management page nor attach to an unrelated extension to guess.
-export async function connectArcifyWorker(browser, expected, { timeout = 15_000 } = {}) {
+export async function connectArcifyWorker(browser, expected, {
+    timeout = 15_000,
+    reportFailure = receipt => console.warn('[arcify-worker-startup]', JSON.stringify(receipt))
+} = {}) {
+    // Only report a fixed phase, sample count and local driver flags.
+    let phase = 'wait-target', completedBindingSamples = 0, selectedWorker, contextAtReadStart;
     const matches = t => t.type() === 'service_worker' && t.url() === expected.url;
     try {
         await bounded((async () => {
@@ -49,16 +84,30 @@ export async function connectArcifyWorker(browser, expected, { timeout = 15_000 
                 assert.equal(found.length, 1, 'Expected exactly one worker for the packaged Arcify identity.');
                 assert.equal(found[0], target, 'Packaged Arcify worker was replaced during its identity check.');
             };
+            phase = 'verify-initial-target';
             unique();
+            phase = 'attach-worker';
             const worker = await target.worker();
             assert(worker, 'Packaged Arcify worker is unavailable.');
-            const proof = await waitForExtensionWorkerIdentity(worker, expected.id, undefined,
+            phase = 'read-bindings';
+            selectedWorker = worker;
+            contextAtReadStart = contextSnapshot(worker);
+            const proof = await waitForExtensionWorkerIdentity(worker, expected.id, () => { completedBindingSamples++; },
                 { timeout, evaluationTimeout: timeout });
+            phase = 'verify-manifest';
             assert.deepEqual(selectors(proof.manifest), expected.identity, 'Loaded worker manifest does not match the packaged Arcify build.');
+            phase = 'verify-final-target';
             unique();
         })(), timeout, 'Timed out confirming the exact packaged Arcify extension worker.');
         return { browser, extensionId: expected.id };
     } catch (error) {
+        const receipt = { phase, completedBindingSamples };
+        if (phase === 'read-bindings') {
+            receipt.contextAtReadStart = contextAtReadStart;
+            receipt.contextAtFailure = contextSnapshot(selectedWorker);
+            if (completedBindingSamples === 0) receipt.pendingAtFailure = pendingSnapshot(selectedWorker);
+        }
+        try { reportFailure(receipt); } catch { /* Diagnostics must not mask the failure or skip cleanup. */ }
         try { await bounded(browser.close(), 5_000, 'Timed out closing the failed disposable browser.'); }
         catch (cleanup) { throw new AggregateError([error, cleanup], 'Arcify startup and browser cleanup both failed.', { cause: error }); }
         throw error;

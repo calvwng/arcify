@@ -19,16 +19,20 @@ test('unpacked path matches the actual Linux hosted Chrome Arcify registry; Wind
     assert.throws(() => expectedArcifyPackage(path, { ...manifest, name: 'Arcify Spotlight' }), /Arcify MV3/);
 });
 
-function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTargets = false, waitError, closeError, stall } = {}) {
+function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTargets = false, waitError, closeError, stall, localContext, client } = {}) {
+    const failures = [];
     const count = { waits: 0, observed: 0, closes: 0, timeout: null, snapshots: 0 };
     const worker = { evaluate: async () => {
         count.observed++;
+        if (stall === 'evaluation') return new Promise(() => {});
         const r = reports.length > 1 ? reports.shift() : reports[0];
         if (r instanceof Error) throw r;
         return r;
     } };
+    if (localContext) worker.mainRealm = () => ({ hasContext: localContext });
+    if (client) worker.client = client;
     const own = { type: () => 'service_worker', url: () => expected.url,
-        worker: async () => stall ? await new Promise(() => {}) : worker };
+        worker: async () => stall === 'attach' ? await new Promise(() => {}) : worker };
     const foreign = { type: () => 'service_worker', url: () => 'chrome-extension://' + 'a'.repeat(32) + '/background.js',
         worker: async () => assert.fail('Do not enter the wrong extension.') };
     const wrongType = { type: () => 'page', url: () => expected.url };
@@ -37,6 +41,7 @@ function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTarg
     let available = delayedTargets ? all.slice(0, 3) : all;
     const browser = { waitForTarget: async (predicate, { timeout }) => {
         count.waits++; count.timeout = timeout;
+        if (stall === 'target') return new Promise(() => {});
         assert.equal(predicate(foreign), false); assert.equal(predicate(wrongScript), false); assert.equal(predicate(wrongType), false);
         if (waitError) throw waitError;
         if (delayedTargets) {
@@ -49,12 +54,14 @@ function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTarg
         if (changeAfterRead && count.observed) return available.filter(t => t !== own);
         return candidates === 'duplicate' ? [...available, { ...own }] : available;
     }, close: async () => { count.closes++; if (closeError) throw closeError; } };
-    return { count, browser, connect: (timeout = 1_000) => connectArcifyWorker(browser, expected, { timeout }) };
+    return { count, browser, failures, connect: (timeout = 1_000, reportFailure = receipt => failures.push(receipt)) =>
+        connectArcifyWorker(browser, expected, { timeout, reportFailure }) };
 }
 
 test('late exact worker and temporarily missing bindings succeed without probing unrelated extensions or closing the browser', async () => {
     const f = fixture({ delayedTargets: true, reports: [missing(), valid()] });
     assert.deepEqual(await f.connect(), { browser: f.browser, extensionId: expected.id });
+    assert.deepEqual(f.failures, []);
     assert.equal(f.count.waits, 1); assert.equal(f.count.closes, 0); assert.equal(f.count.observed, 2);
 });
 for (const [name, options, pattern] of [
@@ -67,7 +74,7 @@ for (const [name, options, pattern] of [
     ['worker disappeared after verification', { changeAfterRead: true }, /exactly one/],
     ['driver failure', { reports: [new Error('driver failed')] }, /driver failed/],
     ['no matching worker event', { waitError: new Error('target wait expired') }, /target wait expired/],
-    ['unresponsive worker attachment', { stall: true }, /Timed out confirming/],
+    ['unresponsive worker attachment', { stall: 'attach' }, /Timed out confirming/],
 ]) test('startup rejects ' + name + ' and closes only this disposable browser once', async () => {
     const f = fixture(options); await assert.rejects(f.connect(options.stall ? 10 : 1_000), pattern);
     assert.equal(f.count.waits, 1); assert.equal(f.count.closes, 1);
@@ -77,5 +84,110 @@ test('cleanup failure preserves setup as the cause and both errors as evidence',
     const primary = new Error('no target'), cleanup = new Error('cannot close');
     const f = fixture({ waitError: primary, closeError: cleanup });
     await assert.rejects(f.connect(), error => error.cause === primary && error.errors[1] === cleanup);
+    assert.equal(f.count.closes, 1);
+});
+
+for (const [name, options, phase, completedBindingSamples] of [
+    ['missing worker target', { stall: 'target' }, 'wait-target', 0],
+    ['unresponsive selected target', { stall: 'attach' }, 'attach-worker', 0],
+    ['unresponsive evaluation', { stall: 'evaluation' }, 'read-bindings', 0],
+    ['completed evaluation without bindings', { reports: [missing()] }, 'read-bindings', 1],
+]) test('a bounded startup failure records a distinct phase or sample count for ' + name, async () => {
+    const f = fixture(options);
+    await assert.rejects(f.connect(10), /Timed out confirming/);
+    assert.deepEqual(f.failures, [{ phase, completedBindingSamples,
+        ...(phase === 'read-bindings' ? { contextAtReadStart: null, contextAtFailure: null } : {}),
+        ...(phase === 'read-bindings' && !completedBindingSamples ? { pendingAtFailure: null } : {}) }]);
+    assert.equal(f.count.waits, 1); assert.equal(f.count.closes, 1);
+});
+
+test('the last check rejects a replaced target and telemetry cannot mask cleanup or the setup cause', async () => {
+    const f = fixture({ changeAfterRead: true });
+    await assert.rejects(f.connect(), /exactly one/);
+    assert.deepEqual(f.failures, [{ phase: 'verify-final-target', completedBindingSamples: 1 }]);
+    const primary = new Error('setup failed'), cleanup = new Error('close failed');
+    const g = fixture({ waitError: primary, closeError: cleanup });
+    await assert.rejects(g.connect(1_000, () => { throw Error('reporter failed'); }),
+        error => error.cause === primary && error.errors[1] === cleanup);
+    assert.equal(g.count.closes, 1);
+});
+
+for (const [start, end] of [[false, false], [false, true], [true, true], [true, false], [false, null]]) {
+    test(`zero-sample read reports its two local driver snapshots: ${start}/${end}`, async () => {
+        let reads = 0;
+        const f = fixture({ stall: 'evaluation', localContext: () => {
+            if (++reads === 1) return start;
+            if (end === null) throw Error('disconnected driver');
+            return end;
+        } });
+        await assert.rejects(f.connect(10), /Timed out confirming/);
+        assert.deepEqual(f.failures, [{ phase: 'read-bindings', completedBindingSamples: 0,
+            contextAtReadStart: start, contextAtFailure: end, pendingAtFailure: null }]);
+        assert.equal(reads, 2); assert.equal(f.count.observed, 1); assert.equal(f.count.closes, 1);
+    });
+}
+
+test('a diagnostic getter is never used as an identity substitute or required for success', async () => {
+    let reads = 0;
+    const f = fixture({ localContext: () => { reads++; throw Error('snapshot unavailable'); } });
+    assert.deepEqual(await f.connect(), { browser: f.browser, extensionId: expected.id });
+    assert.deepEqual(f.failures, []); assert.equal(reads, 1); assert.equal(f.count.observed, 1);
+});
+
+for (const [name, labels, enable, callFunctionOn] of [
+    ['before dispatch', ['Runtime.enable'], true, false],
+    ['both outstanding', ['Runtime.enable', 'Runtime.callFunctionOn'], true, true],
+    ['only the read outstanding', ['Runtime.callFunctionOn'], false, true],
+    ['unrelated callback', ['Runtime.evaluate'], false, false],
+    ['no callbacks', [], false, false]
+]) test('zero-sample failure reports only selected worker callback flags: ' + name, async () => {
+    let snapshots = 0;
+    const client = { detached: false, getPendingProtocolErrors() {
+        snapshots++;
+        return labels.map(label => new Error(label + ' timed out. Trace: private Runtime.callFunctionOn timed out. Trace: private'));
+    } };
+    const f = fixture({ stall: 'evaluation', client });
+    await assert.rejects(f.connect(20), /Timed out confirming/);
+    assert.deepEqual(f.failures, [{ phase: 'read-bindings', completedBindingSamples: 0,
+        contextAtReadStart: null, contextAtFailure: null, pendingAtFailure: { enable, callFunctionOn, detached: false } }]);
+    assert.equal(snapshots, 1);
+    assert.equal(f.count.observed, 1);
+    assert.equal(f.count.closes, 1);
+});
+
+test('unavailable or unfamiliar callback state is unknown and cannot mask timeout or cleanup', async () => {
+    for (const client of [
+        { getPendingProtocolErrors: () => [new Error('unknown driver format')] },
+        { getPendingProtocolErrors: () => null },
+        { getPendingProtocolErrors() { throw new Error('driver closed'); } }
+    ]) {
+        const f = fixture({ stall: 'evaluation', client });
+        await assert.rejects(f.connect(20), /Timed out confirming/);
+        assert.equal(f.failures[0].pendingAtFailure, null);
+        assert.equal(f.count.closes, 1);
+    }
+});
+
+test('callback snapshot runs before close only on a failed first read', async () => {
+    let snapshots = 0;
+    const client = { detached: true, getPendingProtocolErrors() {
+        snapshots++;
+        return [];
+    } };
+    const success = fixture({ client });
+    await success.connect();
+    const missingBindings = fixture({ client, reports: [missing()] });
+    await assert.rejects(missingBindings.connect(20), /Timed out confirming/);
+    assert.equal(snapshots, 0);
+    const f = fixture({ client, stall: 'evaluation' });
+    let closedAtReport;
+    await assert.rejects(f.connect(20, receipt => {
+        closedAtReport = f.count.closes;
+        f.failures.push(receipt);
+        throw new Error('reporter failed');
+    }), /Timed out confirming/);
+    assert.equal(f.failures[0].pendingAtFailure.detached, true);
+    assert.equal(closedAtReport, 0);
+    assert.equal(snapshots, 1);
     assert.equal(f.count.closes, 1);
 });
