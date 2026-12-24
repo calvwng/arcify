@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { waitForExtensionWorkerIdentity } from '../../../scripts/paired-chrome-worker.mjs';
 
 const arcifyName = 'Arcify: Arc like vertical tab spaces';
@@ -67,6 +68,29 @@ function pendingSnapshot(worker) {
     } catch { return null; }
 }
 
+// Race each operation against the same deadline. Racing the whole setup instead
+// lets a late target, attachment or evaluation continue after cleanup has begun.
+function startupBudget(timeout) {
+    const stop = new AbortController();
+    const deadline = performance.now() + timeout;
+    const failure = new Error('Timed out confirming the exact packaged Arcify extension worker.');
+    let timer;
+    const expired = new Promise((_, reject) => { timer = setTimeout(() => reject(failure), timeout); });
+    const remaining = () => {
+        const ms = deadline - performance.now();
+        if (stop.signal.aborted || ms <= 0) throw failure;
+        return Math.ceil(ms);
+    };
+    return {
+        async run(operation) {
+            const value = await Promise.race([expired, operation({ timeout: remaining(), signal: stop.signal })]);
+            remaining();
+            return value;
+        },
+        end() { clearTimeout(timer); stop.abort(); }
+    };
+}
+
 // Board a single, already launched disposable browser. Predicate is synchronous:
 // neither open a management page nor attach to an unrelated extension to guess.
 export async function connectArcifyWorker(browser, expected, {
@@ -76,42 +100,45 @@ export async function connectArcifyWorker(browser, expected, {
     // Only report a fixed phase, sample count and local driver flags.
     let phase = 'wait-target', completedBindingSamples = 0, selectedWorker, contextAtReadStart;
     const matches = t => t.type() === 'service_worker' && t.url() === expected.url;
+    const budget = startupBudget(timeout);
+    const waitFor = predicate => budget.run(options => browser.waitForTarget(predicate, options));
     try {
-        await bounded((async () => {
-            const target = await browser.waitForTarget(matches, { timeout });
-            const unique = () => {
-                const found = browser.targets().filter(matches);
-                assert.equal(found.length, 1, 'Expected exactly one worker for the packaged Arcify identity.');
-                assert(found[0] === target, 'Packaged Arcify worker was replaced during its identity check.');
-            };
-            phase = 'verify-initial-target';
-            unique();
-            // These suites launch a fresh profile. Arcify's onInstalled handler opens
-            // this page after reading the manifest and storage. A worker target alone
-            // can appear before the script runs. Never create or navigate a page here.
-            phase = 'wait-install';
-            const installUrl = `chrome-extension://${expected.id}/installation-onboarding.html`;
-            const installed = t => t.type() === 'page' && t.url() === installUrl;
-            const page = await browser.waitForTarget(installed, { timeout });
-            const pages = browser.targets().filter(installed);
-            assert(pages.length === 1 && pages[0] === page, 'Expected one unchanged Arcify install page.');
-            phase = 'verify-ready-target';
-            unique();
-            phase = 'attach-worker';
-            const worker = await target.worker();
-            assert(worker, 'Packaged Arcify worker is unavailable.');
-            phase = 'read-bindings';
-            selectedWorker = worker;
-            contextAtReadStart = contextSnapshot(worker);
-            const proof = await waitForExtensionWorkerIdentity(worker, expected.id, () => { completedBindingSamples++; },
-                { timeout, evaluationTimeout: timeout });
-            phase = 'verify-manifest';
-            assert.deepEqual(selectors(proof.manifest), expected.identity, 'Loaded worker manifest does not match the packaged Arcify build.');
-            phase = 'verify-final-target';
-            unique();
-        })(), timeout, 'Timed out confirming the exact packaged Arcify extension worker.');
+        const target = await waitFor(matches);
+        const unique = () => {
+            const found = browser.targets().filter(matches);
+            assert.equal(found.length, 1, 'Expected exactly one worker for the packaged Arcify identity.');
+            assert(found[0] === target, 'Packaged Arcify worker was replaced during its identity check.');
+        };
+        phase = 'verify-initial-target';
+        unique();
+        // These suites launch a fresh profile. Arcify's onInstalled handler opens
+        // this page after reading the manifest and storage. A worker target alone
+        // can appear before the script runs. Never create or navigate a page here.
+        phase = 'wait-install';
+        const installUrl = `chrome-extension://${expected.id}/installation-onboarding.html`;
+        const installed = t => t.type() === 'page' && t.url() === installUrl;
+        const page = await waitFor(installed);
+        const pages = browser.targets().filter(installed);
+        assert(pages.length === 1 && pages[0] === page, 'Expected one unchanged Arcify install page.');
+        phase = 'verify-ready-target';
+        unique();
+        phase = 'attach-worker';
+        const worker = await budget.run(() => target.worker());
+        assert(worker, 'Packaged Arcify worker is unavailable.');
+        phase = 'read-bindings';
+        selectedWorker = worker;
+        contextAtReadStart = contextSnapshot(worker);
+        const reader = { evaluate: fn => budget.run(() => worker.evaluate(fn)) };
+        const proof = await waitForExtensionWorkerIdentity(reader, expected.id, () => { completedBindingSamples++; },
+            { timeout, evaluationTimeout: timeout, sleep: ms => budget.run(({ signal }) => delay(ms, undefined, { signal })) });
+        phase = 'verify-manifest';
+        assert.deepEqual(selectors(proof.manifest), expected.identity, 'Loaded worker manifest does not match the packaged Arcify build.');
+        phase = 'verify-final-target';
+        unique();
+        budget.end();
         return { browser, extensionId: expected.id };
     } catch (error) {
+        budget.end();
         const receipt = { phase, completedBindingSamples };
         if (phase === 'read-bindings') {
             receipt.contextAtReadStart = contextAtReadStart;

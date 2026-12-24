@@ -238,3 +238,66 @@ test('callback snapshot runs before close only on a failed first read', async ()
     assert.equal(snapshots, 1);
     assert.equal(f.count.closes, 1);
 });
+
+for (const stage of ['worker', 'install', 'attach', 'read']) {
+    test('startup expiring during ' + stage + ' prevents more work while cleanup is pending', async () => {
+        let resume, finishClose, closing;
+        const held = new Promise(resolve => { resume = resolve; });
+        const closed = new Promise(resolve => { finishClose = resolve; });
+        const startedClose = new Promise(resolve => { closing = resolve; });
+        const steps = [], reports = [], signals = [];
+        const page = installedPage();
+        const worker = { evaluate: async () => {
+            steps.push('read');
+            if (stage === 'read') await held;
+            return valid();
+        } };
+        const target = { type: () => 'service_worker', url: () => expected.url, worker: async () => {
+            steps.push('attach');
+            if (stage === 'attach') await held;
+            return worker;
+        } };
+        const browser = {
+            waitForTarget: async (matches, { signal }) => {
+                const step = matches(target) ? 'worker' : 'install';
+                steps.push(step);
+                signals.push(signal);
+                if (stage === step) await held;
+                return step === 'worker' ? target : page;
+            },
+            targets: () => { steps.push('snapshot'); return [target, page]; },
+            close: async () => { steps.push('close'); closing(); await closed; }
+        };
+        const opening = connectArcifyWorker(browser, expected, { timeout: 40, reportFailure: r => reports.push(r) });
+        await startedClose;
+        const atClose = [...steps];
+        resume();
+        await new Promise(resolve => setImmediate(resolve));
+        finishClose();
+        await assert.rejects(opening, /Timed out confirming/);
+        assert.equal(atClose.filter(step => step === 'close').length, 1);
+        assert(atClose.includes(stage));
+        assert.deepEqual(steps, atClose);
+        assert.equal(reports.length, 1);
+        assert(signals.every(signal => signal.aborted));
+    });
+}
+
+test('expiry interrupts binding polling even if browser cleanup is slow', async () => {
+    const f = fixture({ reports: [missing(), valid()] });
+    let finish, closing;
+    const closed = new Promise(resolve => { finish = resolve; });
+    const startedClose = new Promise(resolve => { closing = resolve; });
+    const close = f.browser.close;
+    f.browser.close = async () => { await close(); closing(); await closed; };
+    const opening = f.connect(40);
+    await startedClose;
+    // Let the normal 100 ms polling interval elapse while teardown is blocked.
+    await new Promise(resolve => setTimeout(resolve, 120));
+    finish();
+    await assert.rejects(opening, /Timed out confirming/);
+    assert.equal(f.count.observed, 1);
+    assert.equal(f.count.closes, 1);
+    assert.deepEqual(f.failures, [{ phase: 'read-bindings', completedBindingSamples: 1,
+        contextAtReadStart: null, contextAtFailure: null }]);
+});
