@@ -265,6 +265,30 @@ test('post-observer context rollover only repeats identity reads, never creates 
     assert.equal(calls.receipt.contextRollovers, 1); assert.equal(calls.receipt.observations, 2);
 });
 
+for (const phase of ['discovery', 'confirmation']) {
+    const pending = committed({ pendingUrl: readerUrl });
+    const start = phase === 'discovery' ? [pending] : [committed(), pending];
+
+    test('same-URL reload during ' + phase + ' needs a fresh pair of settled reads', async () => {
+        const { calls, run, page } = readerTest([...start, committed(), committed()]);
+        assert.equal((await run()).page, page);
+        assert.deepEqual(calls.creates, [{ windowId: 70, url: readerUrl, active: false }]);
+        assert.equal(calls.receipt.observations, 2);
+        assert.equal(calls.reads, start.length + 2);
+        assert.equal(calls.receipt.confirmed, true);
+        assert.deepEqual(calls.receipt.native, committed());
+    });
+
+    test('persistent same-URL reload during ' + phase + ' cannot confirm a complete old document', async () => {
+        const { calls, run, page } = readerTest([...start]);
+        await assert.rejects(run, /Observation deadline/);
+        assert.equal(calls.creates.length, 1);
+        assert.deepEqual(calls.observed, phase === 'discovery' ? [] : [page]);
+        assert.equal(calls.receipt.confirmed, false);
+        assert.equal(calls.receipt.native, undefined);
+    });
+}
+
 for (const [rationale, observation] of [
     ['different tab in the same window', committed({ id: 700 })],
     ['different native URL', committed({ url: readerUrl + '?wrong' })],
@@ -283,6 +307,7 @@ test('exact tab in wrong native window, ambiguous targets, unknown failure, and 
     for (const [fixture, pattern] of [
         [readerTest([committed({ windowId: 99 })]), /another native window/],
         [readerTest([committed()], { extraTargets: [[committed()]] }), /Ambiguous/],
+        [readerTest([committed()], { extraTargets: [[committed({ pendingUrl: readerUrl })]] }), /Ambiguous/],
         [readerTest([new Error('Target closed')]), /Target closed/],
         [readerTest([committed()], { created: { id: 701, windowId: 98 } }), /98 !== 70/]
     ]) {

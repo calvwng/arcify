@@ -168,7 +168,7 @@ export async function openFavoriteRestartReader({ api, browser, windowId, url, o
                 if (location.href !== expectedUrl) return null;
                 const current = await chrome.tabs.getCurrent();
                 return current && { id: current.id, windowId: current.windowId, url: current.url,
-                    pendingUrl: current.pendingUrl || null, status: current.status, documentUrl: location.href,
+                    pendingUrl: current.pendingUrl ?? null, status: current.status, documentUrl: location.href,
                     readyState: document.readyState };
             }, url);
         } catch (error) {
@@ -177,27 +177,32 @@ export async function openFavoriteRestartReader({ api, browser, windowId, url, o
             return null;
         }
     };
-    const valid = observation => {
+    const matchesReader = observation => {
         if (observation?.id !== tab.id) return false;
         assert.equal(observation.windowId, windowId, 'Exact reader moved to another native window.');
-        return observation.url === url && observation.documentUrl === url &&
-            (!observation.pendingUrl || observation.pendingUrl === url) &&
-            observation.status === 'complete' && observation.readyState === 'complete';
+        return true;
     };
+    // The old document can still report complete while a reload of the same URL is pending.
+    const settled = observation => observation.pendingUrl === null &&
+        observation.url === url && observation.documentUrl === url &&
+        observation.status === 'complete' && observation.readyState === 'complete';
     let resolved;
     await poll(async () => {
         receipt.observations++;
-        const exact = [];
+        let exact;
         for (const target of browser.targets()) {
             if (target.type() !== 'page' || target.url() !== url) continue;
             const page = await target.page();
-            if (page && valid(await read(page))) exact.push(page);
+            if (!page) continue;
+            const observation = await read(page);
+            if (!matchesReader(observation)) continue;
+            assert(!exact, 'Ambiguous browser targets for the same native restart reader.');
+            exact = { page, observation };
         }
-        assert(exact.length <= 1, 'Ambiguous browser targets for the same native restart reader.');
-        if (exact.length !== 1) return false;
-        const page = await observePage(exact[0]);
+        if (!exact || !settled(exact.observation)) return false;
+        const page = await observePage(exact.page);
         const confirmed = await read(page);
-        if (!valid(confirmed)) return false;
+        if (!matchesReader(confirmed) || !settled(confirmed)) return false;
         receipt.confirmed = true;
         receipt.native = confirmed;
         resolved = page;
