@@ -176,3 +176,22 @@ test('actual boundary refuses malformed/replaced fixture, ambiguous, retired, wr
     ]){const f=boundaryHarness();mutate(f);const res=await f.run();assert.equal(res.kind,kind);assert.ok(!('key' in res));}
     const f=boundaryHarness();assert.deepEqual(await f.run({...scope,pinTabIds:[21,21]}),{kind:'unavailable'});assert.deepEqual(f.calls,[]);
 });
+
+test('ordinary control rows never preempt the first transition or cross document and case limits', async () => {
+    const page=new Page(); let which=9;
+    const obs=observe({peerId:'b'.repeat(32),getCaseIndex:()=>which});
+    await obs.bind(page);
+    const side={value:plain,pins:'unknown',boundToStamp:null,hasPeer:false,hasChrome:false};
+    const sample={sample:1,old:side,next:side,sameEpoch:true};
+    const send=(data,nonce=page.active)=>page.emit('console',{type:()=>'debug',
+        text:()=>'arcify-ordinary-control:'+nonce+' '+JSON.stringify(data)});
+    const first=page.active; send(sample); which=39;send(sample); which=14;
+    send(sample,'invalid'); send({...sample,secret:'never'}); assert.equal(obs.report.ordinaryControls,undefined);
+    send(sample);assert.equal(obs.report.ordinaryControls.length,1);
+    assert.equal(obs.report.ordinaryControls[0].receiptCaseIndex,14);assert.equal(obs.report.observation,null);
+    page.document();await tick();send(sample,first);assert.equal(obs.report.ordinaryControls.length,1);
+    for(let i=0;i<85;i++) send(sample);
+    assert.equal(obs.report.ordinaryControls.length,80);
+    page.send(observed); await tick(); assert.equal(obs.report.status,'observed');
+    assert.equal(page.listenerCount('console'),0);
+});

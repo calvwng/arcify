@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import {webcrypto} from 'node:crypto';
 import {installLayoutTransitionProbe, stopLayoutTransitionProbe} from '../../scripts/paired-chrome-layout-transition-page.mjs';
 import {sealDurableLayout} from '../../durable-today-layout.js';
-import {decodeTransitionSummary} from '../../scripts/paired-chrome-layout-transition.mjs';
+import {decodeTransitionSummary,decodeOrdinaryControl} from '../../scripts/paired-chrome-layout-transition.mjs';
 import {createSpaceContinuityStamp,createSpaceRankCheckpoint} from '../../space-continuity.js';
 
 const plain={slots:7,placed:5,epoch:'browser',knownSeven:true,overrides:0,successors:0,prefix:null};
@@ -42,7 +42,9 @@ function fixture(opts={}) {
     const nativeTabs=[11,12,13,14,15,16,17].map(n=>tab(n,fixtureOrigin+'/duplicate'));
     nativeTabs.push(tab(90,'chrome-extension://'+ext+'/options.html'),tab(91,fixtureOrigin+'/long-lived-ordinary'),tab(92,'https://unknown.invalid/private'));
     const captured=vm.createContext({URL,TextEncoder,crypto:webcrypto,chrome:api,location:{href:'chrome-extension://'+ext+'/options.html'},
-        console:{debug:x=>logs.push(x)},clearTimeout,setTimeout:(f,ms)=>{const t=setTimeout(f,ms);timers.push({f,ms,t});return t;}});
+        console:{debug:x=>logs.push(x)},
+        clearTimeout:t=>{const entry=timers.find(item=>item.t===t);if(entry)entry.cleared=true;clearTimeout(t);},
+        setTimeout:(f,ms)=>{const t=opts.manual && ms===1000 ? {} : setTimeout(f,ms);timers.push({f,ms,t});return t;}});
     vm.runInContext('globalThis.top=globalThis.self=globalThis',captured);
     const install=vm.runInContext('('+installLayoutTransitionProbe.toString()+')',captured);
     const stop=vm.runInContext('('+stopLayoutTransitionProbe.toString()+')',captured);
@@ -162,10 +164,16 @@ test('invalid or excessive native samples, oversized digest and missing bindings
 });
 
 test('a hung native query times out without suppressing the sealed, independent evidence',async t=>{
-    const f=fixture({query:()=>new Promise(()=>{}),pins:{pinnedTabStatesById:{16:{unexpected:true}}}});t.after(f.clean);
+    const f=fixture({manual:true,query:()=>new Promise(()=>{}),pins:{pinnedTabStatesById:{16:{unexpected:true}}}});t.after(f.clean);
     f.install(s);f.storage.emit(await delta(),'local');
-    await new Promise(r=>setTimeout(r,20));
-    for (const {t:handle,f:fn,ms} of f.timers) if(ms===1000){clearTimeout(handle);fn();}
+    // Simulate only the hung operation's deadline. Firing the other clocks
+    // before WebCrypto resolves can erase the very evidence being tested.
+    const pending=()=>f.timers.filter(timer=>timer.ms===1000&&!timer.cleared);
+    assert.equal(pending().length,7);
+    for(let i=0;i<100&&pending().length>1;i++)await new Promise(r=>setTimeout(r,10));
+    assert.equal(pending().length,1);
+    assert.equal(f.logs.length,0);
+    pending()[0].f();
     const out=await f.finding();assert.equal(out.oldSeal,'digest-match');assert.equal(out.newPinPrefix,'matched');
     assert.equal(out.originalSlotsPresent,null);assert.equal(out.extraCreatedObserved,null);assert.equal(out.currentPinMapMatches,null);
 });
@@ -279,4 +287,36 @@ test('first earlier mixed transition is observed even before all seven survivors
     assert.equal(out.originalSlotsPresent,6);
     assert.equal(out.extraSlots,4);
     assert.deepEqual(decodeTransitionSummary(out),out);
+});
+
+test('ordinary controls use only available event values, with no API calls, free text or secrets', async t => {
+    const f=fixture(); t.after(f.clean);
+    f.install({...s,peerId,sampleControls:true});
+    const ev=await rankEvent(), values=ev.spaceDurableTodayLayout;
+    const c=structuredClone(values.newValue.cohorts[0]);
+    delete c.contextSubset;
+    c.binding.epoch={kind:'session',epoch:'a-private-session-identifier'};
+    values.newValue=await sealDurableLayout(2,[c],values.newValue.snapshotProof);
+    ev.spaceContinuityStamp={oldValue:await createSpaceContinuityStamp({epoch,generation},ev.spaceTabSnapshot.oldValue.slice(0,-1))};
+    f.storage.emit(ev,'sync');
+    f.storage.emit(ev,'local');
+    for(let i=0;i<50&&!f.logs.length;i++)await new Promise(resolve=>setTimeout(resolve,10));
+    assert.deepEqual(f.calls,[]);assert.equal(f.logs.length,1);
+    const mark='arcify-ordinary-control:'+s.token+' ';
+    assert(f.logs[0].startsWith(mark));
+    for(const secret of [fixtureOrigin,peerId,'private','secret',epoch,generation])assert(!f.logs[0].includes(secret));
+    const record=JSON.parse(f.logs[0].slice(mark.length));
+    assert.deepEqual(decodeOrdinaryControl(record),record);
+    assert.equal(record.old.value.prefix.matchedPins,2);
+    assert.equal(record.old.boundToStamp,true); assert.equal(record.next.boundToStamp,null);
+    assert.equal(record.next.pins,'unknown'); assert.equal(record.sameEpoch,false);
+    assert.equal(record.next.value.prefix.placedWitness,4); assert.equal(record.next.value.prefix.placedRootAndEpoch,0);
+    for (const mutation of [{extra:'secret'},{sample:81},{sameEpoch:true},{old:{...record.old,pins:'secret'}},
+            {next:{...record.next,boundToStamp:true}},{next:{...record.next,value:{...record.next.value,secret:1}}}])
+        assert.equal(decodeOrdinaryControl({...record,...mutation}),null);
+    const broken=structuredClone(ev);broken.spaceDurableTodayLayout.oldValue.fingerprint='a'.repeat(64);
+    f.storage.emit(broken,'local');
+    f.storage.emit(ev,'local');f.stop();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(f.logs.length,1);assert.deepEqual(f.calls,[]);
 });

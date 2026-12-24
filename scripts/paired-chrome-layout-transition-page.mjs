@@ -216,10 +216,46 @@ export function installLayoutTransitionProbe(scope) {
             let t; return Promise.race([Promise.resolve().then(fn).catch(()=>fallback),
                 new Promise(resolve => { t = setTimeout(()=>resolve(fallback),1000); })]).finally(()=>clearTimeout(t));
         };
+        // A healthy run can have no subset transition. Sample seven-member
+        // controls and the adjacent creation/close edges from event values
+        // only. Never issue new reads, wake a worker or wait at an input.
+        let observations = 0;
+        const control = changes => {
+            const change = changes?.spaceDurableTodayLayout;
+            if (scope.sampleControls !== true || !scope.peerId || observations >= 80 || !change ||
+                !version(change.oldValue) || !version(change.newValue)) return;
+            const pick = l => l.cohorts.filter(c => target(c, false));
+            const a = pick(change.oldValue), b = pick(change.newValue);
+            if (a.length !== 1 || b.length !== 1 || a[0].id !== b[0].id ||
+                ![a[0],b[0]].some(c => context(c).knownSeven)) return;
+            if (![a[0],b[0]].every(c => c.signature.length <= 12)) return;
+            const sample = ++observations;
+            const before = a[0], after = b[0];
+            const side = async (c, ledger, field) => {
+                const value = context(c);
+                const stamp = changes.spaceContinuityStamp?.[field];
+                const [proof, pins] = await Promise.all([
+                    seal(ledger), prefix(stamp, changes.spaceTabSnapshot?.[field])
+                ]);
+                if (proof !== 'digest-match') return null;
+                value.prefix = await rankPrefix(changes,field,ledger,c,null,null);
+                const peer = c.signature.findIndex(s => s.url === 'chrome-extension://' + scope.peerId + '/newtab.html');
+                const browser = c.signature.findIndex(s => s.url === 'chrome://newtab/');
+                return { value, pins, boundToStamp: pins === 'matched' && c.binding.epoch.kind === 'browser'
+                        ? same(c.binding.epoch,stamp,['epoch','generation']) : null,
+                    hasPeer:peer >= 0, hasChrome:browser >= 0 };
+            };
+            void Promise.all([side(before,change.oldValue,'oldValue'),side(after,change.newValue,'newValue')])
+                .then(([old,next]) => {
+                    if (stopped || matched || !old || !next) return;
+                    const out = { sample, old, next, sameEpoch:same(before.binding.epoch,after.binding.epoch,epochKeys) };
+                    console.debug('arcify-ordinary-control:'+scope.token+' '+JSON.stringify(out));
+                }).catch(()=>{});
+        };
         const changed = (changes, area) => {
             if (matched || stopped || area !== 'local') return;
             const hit = first(changes?.spaceDurableTodayLayout);
-            if (!hit) return;
+            if (!hit) { try { control(changes); } catch { /* optional observation */ } return; }
             matched = true; off();
             // Copy the bounded observer-only evidence now, even if an already-dispatched
             // tab listener arrives later. Native sampling is independently asynchronous.

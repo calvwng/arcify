@@ -143,6 +143,29 @@ export function decodeTransitionSummary(value) {
     return { ...Object.fromEntries(keys.map(key => [key,value[key]])),oldContext,newContext };
 }
 
+// Event-side counts only. A missing prefix or stamp is unknown, not a
+// negative answer. Neither a worker's heap nor the peer is sampled.
+export function decodeOrdinaryControl(raw) {
+    const only = (obj, fields) => obj && typeof obj === 'object' && !Array.isArray(obj)
+        && Object.keys(obj).length === fields.length && fields.every(k => Object.hasOwn(obj,k));
+    const parse = obj => {
+        if (!only(obj,['value','pins','boundToStamp','hasPeer','hasChrome'])
+            || !['unknown','matched','not-matched'].includes(obj.pins)
+            || typeof obj.hasPeer !== 'boolean' || typeof obj.hasChrome !== 'boolean') return;
+        const value = decodeContext(obj.value,'digest-match');
+        if (!value || value.slots > 12 || (value.prefix && value.prefix.source !== 'event')
+            || (obj.pins === 'matched' && value.epoch === 'browser'
+                ? typeof obj.boundToStamp !== 'boolean' : obj.boundToStamp !== null)) return;
+        return { value, pins:obj.pins, boundToStamp:obj.boundToStamp, hasPeer:obj.hasPeer, hasChrome:obj.hasChrome };
+    };
+    if (!only(raw,['sample','old','next','sameEpoch']) || !count(raw.sample) || raw.sample < 1 || raw.sample > 80
+        || typeof raw.sameEpoch !== 'boolean') return null;
+    const old = parse(raw.old), next = parse(raw.next);
+    if (!old || !next || (!old.value.knownSeven && !next.value.knownSeven)
+        || (raw.sameEpoch && old.value.epoch !== next.value.epoch)) return null;
+    return { sample:raw.sample, old, next, sameEpoch:raw.sameEpoch };
+}
+
 export function createLayoutTransitionObserver({ extensionId, peerId, fixture, getCaseIndex, token = randomBytes(16).toString('hex'), timeoutMs = 1500 }) {
     const ids = fixture?.duplicateTabs || [], bookmarkIds = [fixture?.bookmarks?.one, fixture?.bookmarks?.two];
     if (!/^[a-p]{32}$/.test(extensionId) || !/^[a-f0-9]{32}$/.test(token) || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(fixture?.base || '')
@@ -150,7 +173,7 @@ export function createLayoutTransitionObserver({ extensionId, peerId, fixture, g
         || !Number.isSafeInteger(fixture?.windowA) || fixture.windowA < 1 || ids.length !== 2 || ids[0] === ids[1]
         || !ids.every(n => Number.isSafeInteger(n) && n > 0) || !bookmarkIds.every(s => typeof s === 'string' && s.length > 0 && s.length <= 128)
         || bookmarkIds[0] === bookmarkIds[1] || typeof fixture.spaces?.work !== 'string' || !fixture.spaces.work.length || fixture.spaces.work.length > 128) throw Error('Invalid isolated layout fixture.');
-    const scope = { extensionId, peerId, windowId: fixture.windowA, pinTabIds: [...ids], bookmarkIds, spaceId: fixture.spaces.work, fixtureOrigin: fixture.base, token };
+    const scope = { extensionId, peerId, sampleControls:true, windowId: fixture.windowA, pinTabIds: [...ids], bookmarkIds, spaceId: fixture.spaces.work, fixtureOrigin: fixture.base, token };
     const url = optionUrl(scope);
     const report = { schemaVersion: 2, scope: 'two-seeded-pins-in-disposable-window', status: 'not-observed', documentCoverage: 'may-miss-reload-gaps',
         successfulInstalls: 0, unavailableInstalls: 0, boundaryPairs: 0, unmatchedGaps: 0, observation: null };
@@ -191,7 +214,16 @@ export function createLayoutTransitionObserver({ extensionId, peerId, fixture, g
             try {
                 if (event.type() !== 'debug') return;
                 const tag = `arcify-layout-transition-v2:${b.docToken} `;
-                const text = event.text(); if (typeof text !== 'string' || !text.startsWith(tag) || text.length > 4096) return;
+                const text = event.text(); if (typeof text !== 'string' || text.length > 4096) return;
+                const control = 'arcify-ordinary-control:'+b.docToken+' ';
+                if (text.startsWith(control)) {
+                    const index = receiptCaseIndex();
+                    if (index === null || index < 10 || index > 38 || (report.ordinaryControls?.length || 0) >= 80) return;
+                    const row = decodeOrdinaryControl(JSON.parse(text.slice(control.length)));
+                    if (row) (report.ordinaryControls ||= []).push({ receiptCaseIndex:index, document:report.successfulInstalls, ...row });
+                    return;
+                }
+                if (!text.startsWith(tag)) return;
                 const data = decodeTransitionSummary(JSON.parse(text.substring(tag.length))); if (!data) return;
                 report.observation = { kind: 'storage-change', receiptCaseIndex: receiptCaseIndex(), ...data };
                 report.status = 'observed'; void stop();
