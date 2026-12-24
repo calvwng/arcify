@@ -745,7 +745,7 @@ export class SpaceStore {
         return this.run(() => this.applyAction(message));
     }
     // Internal only: callers already holding run() may compose the existing operations.
-    async applyAction(message) {
+    async applyAction(message, { beforeAssign = null } = {}) {
         // A newer explicit Space operation supersedes pending attachment consent,
         // even if a later operation moves the page back to the same placement.
         if (message.action !== 'get') this.favoriteStore?.attachment?.invalidate();
@@ -862,6 +862,9 @@ export class SpaceStore {
                     const tab = nativeTabs.find(tab => tab.id === message.tabId);
                     if (this.isTransientTab(tab || message.tabId)) break;
                     assertNotNativeSplit(tab);
+                    // A queued pin open must retain its exact binding across
+                    // the native read and the eventual checkpoint write.
+                    if (beforeAssign) await beforeAssign();
                     this.provisional.delete(message.tabId);
                     this.recoveryCandidates.delete(message.tabId);
                     for (const space of this.spaces) for (const key of sections) space[key] = space[key].filter(id => id !== message.tabId);
@@ -895,7 +898,7 @@ export class SpaceStore {
             }
             default: throw new Error('Unknown space action');
         }
-        if (message.action !== 'get') await this.persist();
+        if (message.action !== 'get') await this.persist({ beforeWrite: beforeAssign });
         this.forgetTransientOwnership();
         return clone(this.spaces);
     }

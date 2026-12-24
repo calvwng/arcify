@@ -19,6 +19,22 @@ import { observeStartupPinInputs, planStartupPins, startupSavedBookmarks } from 
 import { Logger } from './logger.js';
 import { getSpaceBookmarkFolder } from './space-bookmarks.js';
 
+function requestPinOpen(request) {
+    return new Promise((resolve, reject) => {
+        const port = chrome.runtime.connect({ name: 'openSidebarPin' });
+        port.onDisconnect.addListener(() => {
+            void chrome.runtime.lastError;
+            reject(new Error('The sidebar lost its connection. Check Pinned before trying again.'));
+        });
+        port.onMessage.addListener(response => {
+            if (response?.success) resolve(response);
+            else reject(new Error(response?.error || 'Could not open the saved pin.'));
+            port.disconnect();
+        });
+        port.postMessage(request);
+    });
+}
+
 export const BookmarkUtils = {
 
     /**
@@ -150,67 +166,27 @@ export const BookmarkUtils = {
      */
     async openBookmarkAsTab(bookmarkData, targetSpaceId, replaceElement = null, context, isPinned) {
         if (isSplitPinUrl(bookmarkData.url)) throw new Error('Open this Split View from its pinned row in the Arcify sidebar.');
-        const {
-            spaces,
-            activeSpaceId,
-            currentWindow,
-            saveSpaces,
-            createTabElement,
-            activateTabInDOM,
-            Utils,
-            persistSpaceTabOrder
-        } = context;
-
-        Logger.log('[BookmarkUtils] Opening bookmark as tab:', bookmarkData.url, targetSpaceId);
-
-        // Create the bookmark tab and assign its target space
-        const newTab = await chrome.tabs.create({
-            url: bookmarkData.url,
-            active: true,
-            windowId: currentWindow.id
-        });
-
-        // If bookmark has a custom name, set tab name override
-        if (bookmarkData.title && newTab.title !== bookmarkData.title) {
-            await Utils.setTabNameOverride(newTab.id, bookmarkData.url, bookmarkData.title);
-        }
-
+        const { spaces, currentWindow, createTabElement, activateTabInDOM, Utils } = context;
+        const windowId = currentWindow.id;
+        let newTab;
         if (isPinned) {
-            // Track pinned URL/bookmarkId for Arc-like "Back to Pinned URL" behavior.
-            if (Utils && typeof Utils.setPinnedTabState === 'function') {
-                await Utils.setPinnedTabState(newTab.id, {
-                    pinnedUrl: bookmarkData.url,
-                    bookmarkId: bookmarkData.bookmarkId || null
-                });
-            }
-        }
-
-        // Assign the new tab in extension storage
-        const assigned = await spaceRequest('assign', { tabId: newTab.id, spaceId: targetSpaceId,
-            pinned: isPinned, ...(!isPinned ? { newTodayTab: true } : {}) });
-        if (!isPinned) {
-            // Keep the background's exact Today placement, including concurrent
-            // rows, rather than following assignment with a stale local append.
-            spaces.splice(0, spaces.length, ...assigned);
-        } else for (const space of spaces) {
-            space.spaceBookmarks = space.spaceBookmarks.filter(id => id !== newTab.id);
-            space.temporaryTabs = space.temporaryTabs.filter(id => id !== newTab.id);
-        }
-
-        if (isPinned) {
-            // Update space data - add to spaceBookmarks for pinned tabs
             const space = spaces.find(s => s.id === targetSpaceId);
-            if (space) {
-                if (!space.spaceBookmarks.includes(newTab.id)) {
-                    space.spaceBookmarks.push(newTab.id);
-                }
-                saveSpaces();
-            }
-        }
-
-        // Persist the bookmark section order independently of the native tab strip.
-        if (isPinned && typeof persistSpaceTabOrder === 'function') {
-            await persistSpaceTabOrder(targetSpaceId, { source: 'arcify', movedTabId: newTab.id });
+            const response = await requestPinOpen({
+                windowId, spaceId: targetSpaceId, bookmarkFolderId: space?.bookmarkFolderId,
+                bookmarkId: bookmarkData.bookmarkId, url: bookmarkData.url
+            });
+            newTab = response.tab;
+            // An assignment can be superseded while this reply travels.
+            // The caller refreshes the panel and its patch base together.
+            if (response.aliasFailed) context.reportPinError?.('The saved pin opened, but its custom tab name could not be confirmed.');
+        } else {
+            newTab = await chrome.tabs.create({ url: bookmarkData.url, active: true, windowId });
+            if (bookmarkData.title && newTab.title !== bookmarkData.title)
+                await Utils.setTabNameOverride(newTab.id, bookmarkData.url, bookmarkData.title);
+            const assigned = await spaceRequest('assign', { tabId: newTab.id, spaceId: targetSpaceId,
+                pinned: isPinned, newTodayTab: true });
+            // Preserve the worker's exact Today order, including concurrent rows.
+            spaces.splice(0, spaces.length, ...assigned);
         }
 
         // Replace bookmark-only element with active tab element if provided
