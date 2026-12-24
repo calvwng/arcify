@@ -190,12 +190,53 @@ export function installLayoutTransitionProbe(scope) {
             }
             return prefix;
         }
+        // Disposable case 35. Compare browser events with the first reported
+        // snapshot and witness field, without reading or waking the worker.
+        // Delivery order in Options cannot establish a worker read boundary.
+        const selections = new Set(['one','two','four','five','six'].map(x => scope.fixtureOrigin + '/today-selection-' + x));
+        const navigation = new Map();
+        const role = url => !url ? 'empty' : url === 'about:blank' ? 'blank' : selections.has(url) ? 'seed' : 'other';
+        const note = (entry, kind, url, pending, status) => {
+            if (entry.length >= 12) return;
+            entry.push([kind,role(url),pending && pending === url ? 'same' : role(pending),
+                status === 'loading' || status === 'complete' ? status : 'unknown']);
+        };
+        const observeUpdate = (n, change, tab) => {
+            if (stopped || matched || !navigation.has(n)) return;
+            if (tab?.id !== n || tab.incognito !== false || tab.pinned !== false || tab.windowId !== scope.windowId) {
+                navigation.delete(n); return;
+            }
+            const kind = change?.url !== undefined ? 'url' : change?.status !== undefined ? 'status' : null;
+            if (kind) note(navigation.get(n),kind,tab.url,tab.pendingUrl,tab.status);
+        };
+        const observeSnapshot = rows => {
+            if (!navigation.size || !Array.isArray(rows) || rows.length > 256) return;
+            for (const row of rows) {
+                const entry = navigation.get(row?.tabId);
+                if (!entry || row.section !== 'temporaryTabs') continue;
+                const kind = row.currentOwnership ? 'witness-field' : 'snapshot';
+                if (!entry.some(([k]) => k === kind)) note(entry,kind,row.url);
+            }
+        };
+        let emitted = 0;
+        const finish = n => {
+            const entry = navigation.get(n);
+            navigation.delete(n);
+            if (!entry || stopped || emitted >= 6 || !entry.some(([,url,pending]) => url === 'seed' || pending === 'seed')) return;
+            emitted++;
+            try { console.debug('arcify-seed-loading:'+scope.token+' '+JSON.stringify(entry)); } catch { /* optional */ }
+        };
         const born = new Set();
         let birthsAvailable = false;
         const watchBirth = tab => {
-            if (tab?.windowId !== scope.windowId || !id(tab.id) || tab.incognito !== false) return;
+            if (stopped || matched || tab?.windowId !== scope.windowId || !id(tab.id) || tab.incognito !== false) return;
             if (born.size >= 128) { birthsAvailable = false; born.clear(); return; }
             if (birthsAvailable) born.add(tab.id);
+            if (scope.sampleControls === true && birthsAvailable && tab.pinned === false && navigation.size < 64) {
+                const entry = [];
+                note(entry,'created',tab.url,tab.pendingUrl,tab.status);
+                navigation.set(tab.id,entry);
+            }
         };
         const native = (tabs, ids, observedBirths, observedBirthsAvailable) => {
             if (!Array.isArray(tabs) || tabs.length === 0 || tabs.length > 128 || !tabs.every(t => t?.windowId === scope.windowId &&
@@ -254,9 +295,11 @@ export function installLayoutTransitionProbe(scope) {
         };
         const changed = (changes, area) => {
             if (matched || stopped || area !== 'local') return;
+            try { observeSnapshot(changes?.spaceTabSnapshot?.newValue); } catch { /* optional */ }
             const hit = first(changes?.spaceDurableTodayLayout);
             if (!hit) { try { control(changes); } catch { /* optional observation */ } return; }
             matched = true; off();
+            for (const n of navigation.keys()) finish(n);
             // Copy the bounded observer-only evidence now, even if an already-dispatched
             // tab listener arrives later. Native sampling is independently asynchronous.
             const observedBirths = new Set(born), observedBirthsAvailable = birthsAvailable;
@@ -313,7 +356,10 @@ export function installLayoutTransitionProbe(scope) {
         };
         if (!listen(api.storage?.onChanged,changed)) return 'unavailable';
         birthsAvailable = !!(listen(api.tabs?.onCreated,watchBirth) &&
-            listen(api.tabs?.onRemoved,id=>born.delete(id)) && listen(api.tabs?.onReplaced,(added,removed)=>{ born.delete(added); born.delete(removed); }));
+            listen(api.tabs?.onRemoved,id=>{born.delete(id);finish(id);}) && listen(api.tabs?.onReplaced,(added,removed)=>{
+                born.delete(added);born.delete(removed);navigation.delete(added);navigation.delete(removed);
+            }));
+        if (scope.sampleControls === true && birthsAvailable) listen(api.tabs?.onUpdated,observeUpdate);
         globalThis[slot] = {token:scope.token,stop};
         timer = setTimeout(stop,30*60*1000); timer?.unref?.();
         return 'installed';

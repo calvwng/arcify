@@ -166,6 +166,23 @@ export function decodeOrdinaryControl(raw) {
     return { sample:raw.sample, old, next, sameEpoch:raw.sameEpoch };
 }
 
+// Options event order only. No raw strings, native IDs or clock values.
+export function decodeSeedLoading(raw) {
+    if (!Array.isArray(raw) || !raw.length || raw.length > 12) return;
+    const rows = [];
+    for (const row of raw) {
+        if (!Array.isArray(row) || row.length !== 4) return;
+        const [kind,url,pending,status] = row;
+        if (!(rows.length ? ['url','status','snapshot','witness-field'] : ['created']).includes(kind)
+            || !['seed','blank','empty','other'].includes(url)
+            || !['seed','blank','empty','other','same'].includes(pending)
+            || !['loading','complete','unknown'].includes(status)
+            || (['snapshot','witness-field'].includes(kind) && (pending !== 'empty' || status !== 'unknown'))) return;
+        rows.push([kind,url,pending,status]);
+    }
+    if (rows.some(([,url,pending])=>url==='seed'||pending==='seed')) return rows;
+}
+
 export function createLayoutTransitionObserver({ extensionId, peerId, fixture, getCaseIndex, token = randomBytes(16).toString('hex'), timeoutMs = 1500 }) {
     const ids = fixture?.duplicateTabs || [], bookmarkIds = [fixture?.bookmarks?.one, fixture?.bookmarks?.two];
     if (!/^[a-p]{32}$/.test(extensionId) || !/^[a-f0-9]{32}$/.test(token) || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(fixture?.base || '')
@@ -215,6 +232,13 @@ export function createLayoutTransitionObserver({ extensionId, peerId, fixture, g
                 if (event.type() !== 'debug') return;
                 const tag = `arcify-layout-transition-v2:${b.docToken} `;
                 const text = event.text(); if (typeof text !== 'string' || text.length > 4096) return;
+                const loading = 'arcify-seed-loading:'+b.docToken+' ';
+                if (text.startsWith(loading)) {
+                    if (receiptCaseIndex() !== 35 || (report.seedLoading?.length || 0) >= 6) return;
+                    const events = decodeSeedLoading(JSON.parse(text.slice(loading.length)));
+                    if (events) (report.seedLoading ||= []).push({document:report.successfulInstalls,events});
+                    return;
+                }
                 const control = 'arcify-ordinary-control:'+b.docToken+' ';
                 if (text.startsWith(control)) {
                     const index = receiptCaseIndex();

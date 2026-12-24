@@ -30,13 +30,13 @@ async function delta(mutate=()=>{}) {
         spaceContinuityStamp:{oldValue:stamp,newValue:structuredClone(stamp)}};
 }
 function fixture(opts={}) {
-    const logs=[],calls=[],timers=[]; const storage=mkEvent(),created=mkEvent(),removed=mkEvent(),replaced=mkEvent();
+    const logs=[],calls=[],timers=[]; const storage=mkEvent(),created=mkEvent(),updated=mkEvent(),removed=mkEvent(),replaced=mkEvent();
     const api={
         runtime:{id:ext,sendMessage(){throw Error('must not wake a worker');}},
         storage:{onChanged:storage,local:{async get(k){calls.push(['local',k]);return opts.pins??{pinnedTabStatesById:Object.fromEntries(s.pinTabIds.map((n,i)=>[n,row(n,i).pinnedState]))};}},
             session:{async get(k){calls.push(['session',k]);return opts.receipt??{favoriteContinuityReceipt:{version:1,schema:'exact-global-favorites-v2',
                 epoch,generation,revision:0,fingerprint:'f'.repeat(64)}};}}},
-        tabs:{onCreated:created,onRemoved:removed,onReplaced:replaced,async query(q){calls.push(['tabs',q.windowId]);
+        tabs:{onCreated:created,onUpdated:updated,onRemoved:removed,onReplaced:replaced,async query(q){calls.push(['tabs',q.windowId]);
             return opts.query?opts.query():nativeTabs;}}};
     const tab=(id,url,windowId=56)=>({id,url,windowId,incognito:false});
     const nativeTabs=[11,12,13,14,15,16,17].map(n=>tab(n,fixtureOrigin+'/duplicate'));
@@ -51,7 +51,7 @@ function fixture(opts={}) {
     const finding=async()=>{for(let i=0;i<100&&!logs.length;i++) await new Promise(r=>setTimeout(r,10));
         assert.equal(logs.length,1); const prefix='arcify-layout-transition-v2:'+s.token+' ';
         assert.ok(logs[0].startsWith(prefix)); return JSON.parse(logs[0].slice(prefix.length));};
-    return {install,stop,captured,storage,created,removed,replaced,calls,logs,timers,nativeTabs,tab,finding,
+    return {install,stop,captured,storage,created,updated,removed,replaced,calls,logs,timers,nativeTabs,tab,finding,
         clean:()=>{stop();timers.forEach(({t})=>clearTimeout(t));}};
 }
 test('serializable passive observation runs once; native ordinary extra remains untouched',async t=>{
@@ -319,4 +319,59 @@ test('ordinary controls use only available event values, with no API calls, free
     f.storage.emit(ev,'local');f.stop();
     await new Promise(resolve=>setImmediate(resolve));
     assert.equal(f.logs.length,1);assert.deepEqual(f.calls,[]);
+});
+
+test('selection navigation records only local event order and field presence, with no new reads', t => {
+    const f=fixture(); t.after(f.clean); assert.equal(f.install({...s,sampleControls:true}),'installed');
+    const url=fixtureOrigin+'/today-selection-one', initial={...f.tab(88,'about:blank'),pinned:false,status:'loading'};
+    f.created.emit(initial);
+    f.updated.emit(88,{status:'loading'},{...initial,pendingUrl:url});
+    f.storage.emit({spaceTabSnapshot:{newValue:[{section:'temporaryTabs',tabId:88,url:'about:blank'}]}},'local');
+    f.updated.emit(88,{url},{...initial,url});
+    f.updated.emit(88,{status:'complete'},{...initial,url,status:'complete'});
+    const change={spaceTabSnapshot:{newValue:[{section:'temporaryTabs',tabId:88,url,currentOwnership:{incarnation:'private-marker'}}]}};
+    f.storage.emit(change,'local');f.storage.emit(change,'local');
+    assert.equal(f.logs.length,0);
+    f.removed.emit(88); f.removed.emit(88);
+    assert.deepEqual(f.logs,['arcify-seed-loading:'+s.token+' '+JSON.stringify([
+        ['created','blank','empty','loading'],['status','blank','seed','loading'],['snapshot','blank','empty','unknown'],
+        ['url','seed','empty','loading'],['status','seed','empty','complete'],['witness-field','seed','empty','unknown']])]);
+    assert.deepEqual(f.calls,[]);
+    f.stop(); assert.equal(f.updated.count,0);
+});
+
+test('selection navigation discards unobserved, unrelated, private, moved and replaced tabs and caps each sequence',t=>{
+    const f=fixture();t.after(f.clean);f.install({...s,sampleControls:true});
+    const seed={...f.tab(91,fixtureOrigin+'/today-selection-one'),status:'complete',pinned:false};
+    for(const tab of [{...seed,incognito:true},{...seed,pinned:true},{...seed,windowId:77},{...seed,url:seed.url+'?private'}]){
+        f.created.emit(tab);f.removed.emit(91);
+    }
+    f.updated.emit(91,{url:seed.url},seed);f.removed.emit(91);
+    f.created.emit(seed);f.updated.emit(91,{status:'complete'},{...seed,windowId:77});f.removed.emit(91);
+    f.created.emit(seed);f.replaced.emit(92,91);f.removed.emit(91);
+    assert.deepEqual(f.logs,[]);
+    for(let i=0;i<9;i++){
+        const tab={...seed,id:200+i};
+        f.created.emit(tab);
+        for(let j=0;j<20;j++)f.updated.emit(tab.id,{status:'complete'},tab);
+        f.removed.emit(tab.id);
+    }
+    assert.equal(f.logs.length,6);
+    for(const line of f.logs)assert.equal(JSON.parse(line.split(' ')[1]).length,12);
+    assert.deepEqual(f.calls,[]);
+});
+
+test('an unavailable navigation log cannot prevent the first layout transition receipt', async t => {
+    const f=fixture();t.after(f.clean);f.install({...s,sampleControls:true});
+    f.created.emit({...f.tab(90,fixtureOrigin+'/today-selection-four'),pinned:false});
+    const late=f.created.queued()[0];
+    f.captured.console.debug = line => {
+        if(line.startsWith('arcify-seed-loading:'))throw Error('optional log unavailable');
+        f.logs.push(line);
+    };
+    f.storage.emit(await delta(),'local');
+    late({...f.tab(91,fixtureOrigin+'/today-selection-five'),pinned:false});
+    const first=await f.finding();
+    assert.equal(first.oldSeal,'digest-match');assert.equal(first.extraCreatedObserved,1);
+    assert.equal(f.updated.count,0);
 });

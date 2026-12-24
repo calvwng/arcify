@@ -195,3 +195,21 @@ test('ordinary control rows never preempt the first transition or cross document
     page.send(observed); await tick(); assert.equal(obs.report.status,'observed');
     assert.equal(page.listenerCount('console'),0);
 });
+
+test('only the six bounded case 35 browser event summaries enter the isolated report',async()=>{
+    const page=new Page();let which=34;
+    const obs=observe({peerId:'b'.repeat(32),getCaseIndex:()=>which});
+    await obs.bind(page);const old=page.active;
+    const send=(rows,nonce=page.active)=>page.emit('console',{type:()=>'debug',
+        text:()=>'arcify-seed-loading:'+nonce+' '+JSON.stringify(rows)});
+    const seed=[['created','seed','same','loading'],['status','seed','empty','complete']];
+    send(seed);which=36;send(seed);which=35;page.document();await tick();send(seed,old);
+    for(const invalid of [null,[],[seed[1]],['private'],[...seed,['snapshot','seed','other','complete']],
+        [seed[0],['status','private','empty','complete']],Array.from({length:14},(_,i)=>seed[i?1:0]),
+        [['created','blank','empty','unknown']],[[...seed[0],88]]])send(invalid);
+    assert.equal(obs.report.seedLoading,undefined);
+    for(let i=0;i<10;i++)send(seed);
+    assert.equal(obs.report.seedLoading.length,6);assert.deepEqual(obs.report.seedLoading[0].events,seed);
+    assert.equal(obs.report.observation,null);page.send(observed);await tick();
+    assert.equal(obs.report.status,'observed');assert.equal(page.listenerCount('console'),0);
+});
