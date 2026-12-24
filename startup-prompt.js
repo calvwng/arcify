@@ -27,6 +27,7 @@ export function registerStartupPrompt(browser = globalThis.chrome, {
     const skip = value => { reason = value; };
 
     const observedActive = new Map();
+    const activationChangedBeforeCapture = new Set();
     const observedNavigation = new Map();
     const navigationBeforeCapture = new Set();
     // Session restoration can announce the current URL without navigating away.
@@ -48,6 +49,7 @@ export function registerStartupPrompt(browser = globalThis.chrome, {
         candidate = value;
         if (!candidate) return;
         capturedAt = now();
+        if (activationChangedBeforeCapture.has(candidate.windowId)) changed = true;
         // The first eligible snapshot is the opted-in startup baseline. A matching
         // URL announcement may be session restore or immediate user navigation;
         // the API cannot distinguish those. Reconcile once, never rebaseline.
@@ -63,11 +65,18 @@ export function registerStartupPrompt(browser = globalThis.chrome, {
         if (candidate && id !== candidate.windowId) changed = true;
     });
     browser.windows.onRemoved.addListener(id => { if (id === candidate?.windowId) changed = true; });
-    browser.tabs.onActivated.addListener(value => {
+    browser.tabs.onActivated.addListener(({ windowId, tabId }) => {
         if (!observing) return;
-        if (observedActive.has(value.windowId) && observedActive.get(value.windowId) !== value.tabId) changed = true;
-        observedActive.set(value.windowId, value.tabId);
-        if (value.windowId === candidate?.windowId && value.tabId !== candidate.tabId) changed = true;
+        // onActivated reports the active tab within one window, not whether
+        // that window gained focus. Keep early evidence until we know the
+        // actual candidate; after capture never attribute another window's
+        // restoration to it. Window changes are checked independently above.
+        if (candidate && windowId !== candidate.windowId) return;
+        const moved = observedActive.has(windowId) && observedActive.get(windowId) !== tabId;
+        observedActive.set(windowId, tabId);
+        if (candidate) {
+            if (moved || tabId !== candidate.tabId) changed = true;
+        } else if (moved) activationChangedBeforeCapture.add(windowId);
     });
     browser.tabs.onUpdated.addListener((id, update) => {
         if (!observing || !(Object.hasOwn(update, 'url') || Object.hasOwn(update, 'pendingUrl'))) return;

@@ -289,3 +289,117 @@ test('background first-read URL events do not contaminate the target baseline', 
  await app.controller.start(); assert.equal(app.state.creates.length, 1);
  assert.equal(app.state.session.arcifyStartupPromptDiagnostic.initialNavigationAccepted, false);
 });
+
+function twoWindowStartup() {
+    const app = fixture();
+    const background = { id: 2, type: 'normal', incognito: false, focused: false,
+        tabs: [{ id: 20, windowId: 2, active: true, url: 'https://other-window.test/first' },
+            { id: 21, windowId: 2, active: false, url: 'https://other-window.test/restored' }] };
+    const snapshots = () => [structuredClone(app.state.window), structuredClone(background)];
+    app.browser.windows.getAll = async () => snapshots();
+    const activate = (window, tabId) => {
+        for (const tab of window.tabs) tab.active = tab.id === tabId;
+        app.browser.tabs.onActivated.emit({ windowId: window.id, tabId });
+    };
+    const focus = windowId => {
+        app.state.window.focused = windowId === app.state.window.id;
+        background.focused = windowId === background.id;
+        app.browser.windows.onFocusChanged.emit(windowId);
+    };
+    const restoreOther = () => { activate(background, 20); activate(background, 21); };
+    return { ...app, background, snapshots, restoreOther, activate, focus };
+}
+
+for (const stage of ['known before capture', 'unknown before capture', 'after capture during settle']) {
+    test('unfocused other-window tab activation changes must not suppress the startup prompt: ' + stage, async () => {
+        const app = twoWindowStartup();
+        const sameCandidate = () => {
+            assert.equal(app.state.window.focused, true);
+            assert.deepEqual(app.state.window.tabs, [{ id: 10, windowId: 1, active: true, url: 'https://example.test/' }]);
+        };
+        if (stage === 'after capture during settle') {
+            app.state.onPrepare = () => app.activate(app.background, 20);
+            app.state.onWait = () => app.activate(app.background, 21);
+            await app.controller.start();
+        } else {
+            const snapshot = stage.startsWith('known') ? app.snapshots() : [structuredClone(app.state.window)];
+            let release;
+            app.browser.windows.getAll = async () => !release
+                ? new Promise(resolve => { release = () => resolve(snapshot); }) : app.snapshots();
+            const startup = app.controller.start();
+            sameCandidate();
+            app.state.time += 85;
+            app.restoreOther();
+            app.browser.tabs.onUpdated.emit(10, { url: 'https://example.test/' });
+            release();
+            await startup;
+        }
+        sameCandidate();
+        assert.equal(app.background.focused, false);
+        assert.equal(app.background.tabs.find(tab => tab.active).id, 21);
+        const claim = app.state.session[STARTUP_PROMPT_SESSION], diagnostic = app.state.session.arcifyStartupPromptDiagnostic;
+        assert.equal(app.state.creates.length, 1, `One prompt belongs to the unchanged focused startup tab (${diagnostic.phase}/${diagnostic.reason})`);
+        assert.equal(claim.status, 'open');
+        assert.equal(claim.windowId, 1);
+        assert.equal(claim.tabId, 10);
+        assert.equal(claim.url, 'https://example.test/');
+        assert.equal(diagnostic.reason, 'created');
+        assert.equal(diagnostic.changed, false);
+        assert.equal(diagnostic.initialNavigationAccepted, stage !== 'after capture during settle');
+    });
+}
+
+test('pre-capture activity must still cancel for the initially unknown window that becomes the candidate', async () => {
+    const app = twoWindowStartup();
+    app.state.window.focused = false;
+    let finish;
+    const firstRead = new Promise(resolve => { finish = resolve; });
+    let reads = 0;
+    app.browser.windows.getAll = async () => ++reads === 1 ? firstRead : app.snapshots();
+    const startup = app.controller.start();
+    app.restoreOther();
+    app.focus(2);
+    finish([structuredClone(app.state.window)]);
+    await startup;
+    assert.equal(app.state.creates.length, 0);
+    assert.equal(app.state.session.arcifyStartupPromptDiagnostic.candidateFound, true);
+    assert.equal(app.state.session.arcifyStartupPromptDiagnostic.reason, 'initial-candidate-not-stable');
+});
+
+for (const interaction of ['genuine window focus switch', 'same-window navigation returns to original URL']) {
+    test(interaction + ' alongside other-window updates still cancels silently', async () => {
+        const app = twoWindowStartup();
+        app.state.onWait = () => {
+            app.restoreOther();
+            if (interaction.startsWith('genuine')) { app.focus(2); app.focus(1); }
+            else {
+                app.browser.tabs.onUpdated.emit(10, { url: 'https://new-navigation.test/' });
+                app.browser.tabs.onUpdated.emit(10, { url: 'https://example.test/' });
+            }
+        };
+        await app.controller.start();
+        assert.equal(app.state.creates.length, 0);
+        assert.equal(app.state.session.arcifyStartupPromptDiagnostic.changed, true);
+    });
+}
+
+test('same-window active tab away and back across the initial capture boundary remains a cancellation', async () => {
+    const app = twoWindowStartup();
+    app.state.window.tabs.push({ id: 11, windowId: 1, active: false, url: 'https://other-tab.test/' });
+    const initial = app.snapshots();
+    let release;
+    app.browser.windows.getAll = async () => !release
+        ? new Promise(resolve => { release = () => resolve(initial); }) : app.snapshots();
+    const get = app.browser.storage.session.get;
+    app.browser.storage.session.get = async (...args) => {
+        app.activate(app.state.window, 10); // Return during claim, after capture has resolved.
+        return get(...args);
+    };
+    const startup = app.controller.start();
+    app.activate(app.state.window, 11);
+    release();
+    await startup;
+    assert.equal(app.state.window.tabs.find(tab => tab.active).id, 10);
+    assert.equal(app.state.creates.length, 0);
+    assert.equal(app.state.session.arcifyStartupPromptDiagnostic.changed, true);
+});
