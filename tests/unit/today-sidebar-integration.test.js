@@ -664,12 +664,45 @@ test('native update refresh does not invalidate a freshly opened keyboard End me
     assert.equal(document.activeElement, live(101));
 });
 
+// Dismissal releases a debounced Space read. Observe the committed replacement
+// of the exact Today row, including when the old row is removed before repaint.
+async function waitForSplitMenuReplacement(root, original, exit, deadline = 1500) {
+    const id = original.dataset.tabId;
+    let observer, timer;
+    try {
+        return await new Promise((resolve, reject) => {
+            const check = () => {
+                if (original.isConnected || !root.isConnected || !root.closest('.space.active')) return;
+                const rows = root.querySelectorAll(`[data-tab-type="temporary"] .tab[data-tab-id="${id}"]`);
+                if (rows.length === 1 && rows[0].isConnected) resolve(rows[0]);
+            };
+            observer = new root.ownerDocument.defaultView.MutationObserver(check);
+            observer.observe(root, { childList: true, subtree: true });
+            timer = setTimeout(() => reject(new Error(`${exit} releases pending refresh: Today tab ${id} was not replaced`)), deadline);
+            check();
+        });
+    } finally {
+        observer?.disconnect();
+        clearTimeout(timer);
+    }
+}
+
+test('Split menu replacement rejects a missing Today row despite unrelated mutations', async () => {
+    const { document: probe } = parseHTML('<html><body><div class="space active"><div data-tab-type="temporary"><div class="tab" data-tab-id="101"></div></div></div></body></html>');
+    const root = probe.querySelector('.space'), original = root.querySelector('.tab');
+    const waiting = waitForSplitMenuReplacement(root, original, 'probe', 25);
+    const other = original.cloneNode();
+    other.dataset.tabId = '102';
+    original.replaceWith(other);
+    await assert.rejects(waiting, /probe releases pending refresh: Today tab 101 was not replaced/);
+});
+
 test('Split menu cancellation resumes queued refresh without a native action', async () => {
     const before = nativeSplitCalls.length;
     for (const exit of ['Escape', 'outside', 'superseding', 'removed', 'blur', 'hidden', 'pagehide']) {
         clear(); event(live(101), 'click', { ctrlKey: true }); event(live(102), 'click', { ctrlKey: true });
         await splitKeyboardMenu(101);
-        const original = live(101); assert(menuItem('createSplitView'));
+        const root = content(), original = live(101); assert(menuItem('createSplitView'));
         await chrome.tabs.onUpdated.emit(101, { splitViewId: -1 }, structuredClone(tabs.find(tab => tab.id === 101)));
         await wait(160); assert.equal(live(101), original, 'Frozen rows stay connected during the menu interaction');
         if (exit === 'Escape') clear();
@@ -682,7 +715,8 @@ test('Split menu cancellation resumes queued refresh without a native action', a
         }
         if (exit === 'removed') document.getElementById('tab-context-menu').remove();
         if (['blur', 'hidden', 'pagehide'].includes(exit)) leaveSidebar(exit);
-        await wait(260);
+        const replacement = await waitForSplitMenuReplacement(root, original, exit);
+        assert.equal(live(101), replacement);
         if (['blur', 'hidden', 'pagehide'].includes(exit)) assert.equal(document.activeElement, document.getElementById('newTabBtn'));
         assert.notEqual(live(101), original, `${exit} releases pending refresh`);
         clear();
