@@ -19,7 +19,7 @@ function harness(heldRead) {
         windows: { getCurrent(_opts, fn) { windowCallback = fn; } } };
     const context = vm.createContext({ document, chrome: api, URL,
         displayChanges: observeDisplayChanges(api), committedDisplayIsCurrent: () => true,
-        nativeFavoriteConversions: new Set(), isOpeningBookmark: false, spaces: [],
+        nativeFavoriteConversions: new Set(), pendingBookmarkOpens: 0, spaces: [],
         Logger: { log() {} }, refreshCoordinator: { invalidateActiveView() { invalidations++; } },
         Utils: { getTabNameOverrides: () => heldRead === 'overrides' ? wait.promise : Promise.resolve({}),
             getPinnedTabState: () => heldRead === 'pinned' ? wait.promise : Promise.resolve(null),
