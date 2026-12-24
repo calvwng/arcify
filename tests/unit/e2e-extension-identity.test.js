@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { expectedArcifyPackage, connectArcifyWorker } from '../e2e/helpers/extension-identity.js';
@@ -372,4 +373,123 @@ test('expiry interrupts binding polling even if browser cleanup is slow', async 
     assert.equal(f.count.closes, 1);
     assert.deepEqual(f.failures, [{ phase: 'read-bindings', completedBindingSamples: 1,
         contextAtReadStart: null, contextAtFailure: null }]);
+});
+
+// Only the cold-store fixture keeps its own verified worker until one stop.
+async function coldFixture() {
+    const browser = new EventEmitter();
+    const calls = [];
+    const worker = {
+        evaluate: async () => valid(),
+        client: { detached: false, detach: async () => assert.fail('Detached before cold setup') },
+        close: async () => { calls.push('stop'); }
+    };
+    const original = { type: () => 'service_worker', url: () => expected.url, worker: async () => worker };
+    const foreign = { ...original, url: () => expected.url + '?other' };
+    const targets = [original, installedPage(), foreign];
+    browser.targets = () => [...targets];
+    browser.waitForTarget = async matches => targets.find(matches) ?? new Promise(() => {});
+    browser.close = async () => { calls.push('close-browser'); };
+    const destroy = () => {
+        targets.splice(targets.indexOf(original), 1);
+        worker.client.detached = true;
+        browser.emit('targetdestroyed', original);
+    };
+    const create = () => {
+        const next = { ...original };
+        targets.push(next);
+        browser.emit('targetcreated', next);
+    };
+    const wake = async () => { calls.push('wake'); create(); return 'verified'; };
+    const { coldStart } = await connectArcifyWorker(browser, expected, { forColdStart: true, reportFailure() {} });
+    return { browser, calls, worker, targets, original, foreign, destroy, create, wake, coldStart };
+}
+
+test('cold handoff waits for both close and exact destruction, then one wake with a distinct worker', async () => {
+    for (const destructionFirst of [true, false]) {
+        const f = await coldFixture();
+        let release;
+        const held = new Promise(resolve => { release = resolve; });
+        if (destructionFirst) f.worker.close = async () => { f.calls.push('stop'); f.destroy(); await held; };
+        const result = f.coldStart(f.wake);
+        await nextTurn();
+        f.browser.emit('targetdestroyed', f.foreign);
+        await nextTurn();
+        assert.deepEqual(f.calls, ['stop']);
+        if (destructionFirst) release();
+        else f.destroy();
+        assert.equal(await result, 'verified');
+        await assert.rejects(f.coldStart(f.wake), /once/);
+        assert.deepEqual(f.calls, ['stop', 'wake']);
+        assert.deepEqual(f.browser.eventNames(), []);
+    }
+});
+
+test('cold handoff refuses stale, detached or ambiguous ownership without stopping a worker', async () => {
+    for (const change of [f => f.worker.client.detached = true, f => f.create(), f => { f.destroy(); f.create(); }]) {
+        const f = await coldFixture();
+        change(f);
+        await assert.rejects(f.coldStart(f.wake), /session|exactly one|replaced/);
+        assert.deepEqual(f.calls, []);
+        assert.deepEqual(f.browser.eventNames(), []);
+    }
+});
+
+test('cold handoff rejects a failed close, surviving original or early replacement before wake', async () => {
+    for (const change of [
+        () => { throw Error('driver stop failed'); },
+        f => { f.destroy(); f.targets.push(f.original); },
+        f => { f.destroy(); f.create(); f.targets.pop(); }
+    ]) {
+        const f = await coldFixture();
+        f.worker.close = async () => { f.calls.push('stop'); change(f); };
+        await assert.rejects(f.coldStart(f.wake), /stop failed|before wake/);
+        assert.deepEqual(f.calls, ['stop']);
+        assert.deepEqual(f.browser.eventNames(), []);
+    }
+});
+
+test('cold handoff requires an intact seed and no replacement during the read-only check', async () => {
+    for (const mode of ['changed', 'early', 'discovered', 'valid']) {
+        const f = await coldFixture();
+        f.worker.close = async () => { f.calls.push('stop'); f.destroy(); };
+        const request = f.coldStart(f.wake, async () => {
+            assert(!f.targets.includes(f.original));
+            f.calls.push('read');
+            if (mode === 'changed') throw Error('seed changed');
+            if (mode === 'early') f.create();
+            f.browser.emit('targetdiscovered', { type: 'page', url: expected.url });
+            f.browser.emit('targetdiscovered', { type: 'service_worker', url: mode === 'discovered' ? expected.url : f.foreign.url() });
+        });
+        if (mode === 'valid') assert.equal(await request, 'verified');
+        else await assert.rejects(request, /seed changed|before wake/);
+        assert.deepEqual(f.calls, mode === 'valid' ? ['stop', 'read', 'wake'] : ['stop', 'read']);
+        assert.deepEqual(f.browser.eventNames(), []);
+    }
+});
+
+test('cold handoff never wakes on a late destruction after timeout', async t => {
+    const f = await coldFixture();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const failed = assert.rejects(f.coldStart(f.wake), /destroy/);
+    await advanceToDeadline(t);
+    await failed;
+    f.destroy();
+    await nextTurn();
+    assert.deepEqual(f.calls, ['stop']);
+    assert.deepEqual(f.browser.eventNames(), []);
+});
+
+test('cold handoff rejects a failed wake, original wrapper or ambiguous restart without replay', async () => {
+    for (const change of [
+        () => { throw Error('read failed'); },
+        f => f.targets.push(f.original),
+        f => { f.create(); f.create(); }
+    ]) {
+        const f = await coldFixture();
+        f.worker.close = async () => { f.calls.push('stop'); f.destroy(); };
+        await assert.rejects(f.coldStart(async () => { f.calls.push('wake'); change(f); }), /read failed|distinct/);
+        assert.deepEqual(f.calls, ['stop', 'wake']);
+        assert.deepEqual(f.browser.eventNames(), []);
+    }
 });

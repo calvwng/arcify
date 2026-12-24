@@ -91,10 +91,51 @@ function startupBudget(timeout) {
     };
 }
 
+// Only the cold-store fixture takes ownership of the verified worker. Puppeteer
+// caches a detached wrapper, so it cannot reacquire one later for worker.close().
+function coldStartOnce(browser, target, worker, matches, unique) {
+    let used = false;
+    return async (wake, checkColdState) => {
+        assert(!used, 'A cold start can run only once.');
+        used = true;
+        unique();
+        assert.equal(worker.client.detached, false, 'Cold worker session was lost before close.');
+        let destroyed, premature = false;
+        const gone = new Promise(resolve => { destroyed = t => { if (t === target) resolve(); }; });
+        const observe = t => { if (t !== target && matches(t)) premature = true; };
+        // Core 24 can discover a worker before its public targetcreated event.
+        // This extra local signal can only veto a wake, never authorize one.
+        const url = target.url();
+        const discovered = info => { if (info.type === 'service_worker' && info.url === url) premature = true; };
+        browser.on('targetdiscovered', discovered);
+        browser.on('targetdestroyed', destroyed);
+        browser.on('targetcreated', observe);
+        browser.on('targetchanged', observe);
+        try {
+            // A stopped status alone can leave the original target visible.
+            // WebWorker.close() owns both the target close and session detach.
+            await bounded(Promise.all([worker.close(), gone]), 15_000, 'Timed out waiting for the cold worker target to be destroyed.');
+            if (checkColdState) await bounded(checkColdState(), 15_000, 'Timed out checking the cold restore seed.');
+            assert(!premature && !browser.targets().some(matches), 'Expected no Arcify worker before wake.');
+        } finally {
+            browser.off('targetdiscovered', discovered);
+            browser.off('targetdestroyed', destroyed);
+            browser.off('targetcreated', observe);
+            browser.off('targetchanged', observe);
+        }
+        const result = await wake();
+        const next = await browser.waitForTarget(matches, { timeout: 15_000 });
+        const current = browser.targets().filter(matches);
+        assert(next !== target && current.length === 1 && current[0] === next, 'Expected one distinct Arcify worker after wake.');
+        return result;
+    };
+}
+
 // Board a single, already launched disposable browser. Predicate is synchronous:
 // neither open a management page nor attach to an unrelated extension to guess.
 export async function connectArcifyWorker(browser, expected, {
     timeout = 15_000,
+    forColdStart = false,
     reportFailure = receipt => console.warn('[arcify-worker-startup]', JSON.stringify(receipt))
 } = {}) {
     // Only report a fixed phase, sample count and local driver flags.
@@ -135,6 +176,11 @@ export async function connectArcifyWorker(browser, expected, {
         assert.deepEqual(selectors(proof.manifest), expected.identity, 'Loaded worker manifest does not match the packaged Arcify build.');
         phase = 'verify-final-target';
         unique();
+        if (forColdStart) {
+            assert.equal(worker.client.detached, false, 'Cold worker session lost during startup.');
+            budget.end();
+            return { browser, extensionId: expected.id, coldStart: coldStartOnce(browser, target, worker, matches, unique) };
+        }
         // An attached Puppeteer session keeps an MV3 worker alive, including
         // during a cold-start test. Release only this launcher's observer.
         // Puppeteer caches the detached wrapper on this target, so hand off

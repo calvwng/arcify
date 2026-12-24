@@ -2,21 +2,22 @@ import { launchBrowserWithExtension } from './helpers/extension-helper.js';
 
 // Exercise the production bundle and real Chrome events, not a mocked API.
 describe('Upstream integration regressions', () => {
-    let browser, extensionId, page, reportColdFailure;
-    beforeEach(async () => {
-        ({ browser, extensionId } = await launchBrowserWithExtension());
+    let browser, extensionId, page;
+    async function openOptions(options) {
+        const launch = await launchBrowserWithExtension(options);
+        ({ browser, extensionId } = launch);
         page = await browser.newPage();
         await page.goto(`chrome-extension://${extensionId}/options.html`);
-    });
+        return launch;
+    }
     afterEach(async () => {
-        // Jest can time out a pending promise without unwinding the test body.
-        // Read only cached driver state before closing this disposable browser.
-        try { reportColdFailure?.(); } catch { /* Never mask the test or cleanup. */ }
-        reportColdFailure = undefined;
-        await browser?.close();
+        const current = browser;
+        browser = undefined;
+        await current?.close();
     });
 
     test('rapid open-close-open renders one archive row and one set of controls', async () => {
+        await openOptions();
         await page.goto(`chrome-extension://${extensionId}/sidebar.html`);
         await page.bringToFront();
         const button = await page.waitForSelector('.space .sidebar-button', { visible: true });
@@ -49,6 +50,7 @@ describe('Upstream integration regressions', () => {
     });
 
     test('two synced groups settle without repeated native tab moves', async () => {
+        await openOptions();
         const ids = await page.evaluate(async () => {
             const request = async (action, extra = {}) => (await chrome.runtime.sendMessage({ type: 'spaceStore', action, ...extra })).spaces;
             const before = await request('get');
@@ -80,20 +82,7 @@ describe('Upstream integration regressions', () => {
     });
 
     test('cold store initialization restores duplicate URL ownership and metadata by window context', async () => {
-        const workerUrl = `chrome-extension://${extensionId}/background.js`;
-        const workers = () => {
-            try { return browser.targets().filter(t => t.type() === 'service_worker' && t.url() === workerUrl); }
-            catch { return null; }
-        };
-        const initial = workers();
-        const snapshot = () => {
-            const current = workers();
-            return current && { count: current.length, original: initial?.length === 1 ? current.includes(initial[0]) : null };
-        };
-        let phase = 'seed', beforeStop = null, afterStop = null, lastStatus = null;
-        reportColdFailure = () => console.warn('[arcify-cold-restore]', JSON.stringify({
-            phase, initial: initial?.length ?? null, beforeStop, afterStop, atFailure: snapshot(), lastStatus
-        }));
+        const { coldStart } = await openOptions({ forColdStart: true });
         const setup = await page.evaluate(async () => {
             const request = async (action, extra = {}) => (await chrome.runtime.sendMessage({ type: 'spaceStore', action, ...extra })).spaces;
             const before = await request('get');
@@ -111,40 +100,29 @@ describe('Upstream integration regressions', () => {
                 pinnedTabStatesById: { [b.id]: { bookmarkId: 'restore-favorite', pinnedUrl: same } } });
             return { a: a.id, b: b.id, spaceA: before[0].id, spaceB: second.id };
         });
-        phase = 'snapshot';
         await page.waitForFunction(async ({ a, b }) => {
             const { spaceTabSnapshot } = await chrome.storage.local.get('spaceTabSnapshot');
             return spaceTabSnapshot?.some(t => t.tabId === a && t.nameOverride === 'A duplicate')
                 && spaceTabSnapshot?.some(t => t.tabId === b && t.pinnedState?.bookmarkId === 'restore-favorite');
         }, { polling: 100 }, setup);
-        phase = 'rewrite-and-clear';
         await page.evaluate(async () => {
             const { spaceTabSnapshot } = await chrome.storage.local.get('spaceTabSnapshot');
             // Old IDs and snapshot enumeration must not determine the restored identity.
             await chrome.storage.local.set({ spaceTabSnapshot: spaceTabSnapshot.reverse().map((t, i) => ({ ...t, tabId: -100 - i })) });
             await chrome.storage.session.clear();
         });
-        phase = 'page-session';
-        const cdp = await page.createCDPSession();
-        // The existing session reports these events until detach. Never send a
-        // probe, retain identifiers or use a notification as restore evidence.
-        cdp.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
-            for (const { scriptURL, runningStatus } of versions) {
-                if (scriptURL === workerUrl && ['starting', 'running', 'stopping', 'stopped'].includes(runningStatus)) {
-                    lastStatus = runningStatus;
-                }
+        // A pending checkpoint could overwrite the seed after its local row
+        // became visible. Check it read-only after stop, before the only wake.
+        const checkColdState = () => page.evaluate(async () => {
+            const [session, { spaceTabSnapshot }] = await Promise.all([
+                chrome.storage.session.get('spaceSession'), chrome.storage.local.get('spaceTabSnapshot')
+            ]);
+            if (Object.hasOwn(session, 'spaceSession') || !spaceTabSnapshot?.length
+                || !spaceTabSnapshot.every((t, i) => t.tabId === -100 - i)) {
+                throw Error('Cold restore seed changed before wake.');
             }
         });
-        phase = 'enable';
-        await cdp.send('ServiceWorker.enable');
-        beforeStop = snapshot();
-        phase = 'stop';
-        await cdp.send('ServiceWorker.stopAllWorkers');
-        afterStop = snapshot();
-        phase = 'detach';
-        await cdp.detach();
-        phase = 'cold-read';
-        const restored = await page.evaluate(async ({ a, b }) => {
+        const wake = () => page.evaluate(async ({ a, b }) => {
             const response = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' });
             if (!response.success) throw new Error(response.error);
             const metadata = await chrome.storage.local.get(['tabNameOverridesById', 'pinnedTabStatesById']);
@@ -153,9 +131,8 @@ describe('Upstream integration regressions', () => {
                 nameA: metadata.tabNameOverridesById[a], nameB: metadata.tabNameOverridesById[b],
                 bookmarkB: metadata.pinnedTabStatesById[b]?.bookmarkId };
         }, setup);
-        phase = 'assert';
+        const restored = await coldStart(wake, checkColdState);
         expect(restored).toEqual({ ownerA: setup.spaceA, ownerB: setup.spaceB,
             nameA: 'A duplicate', nameB: 'B duplicate', bookmarkB: 'restore-favorite' });
-        reportColdFailure = undefined;
     });
 });

@@ -14,7 +14,8 @@ const __dirname = path.dirname(__filename);
 /**
  * Launch Chrome with the extension loaded
  * @param {Object} options - Launch options
- * @returns {Promise<{browser: Browser, extensionId: string}>}
+ * @param {boolean} [options.forColdStart] Hold the verified worker for the cold-store test's single stop and wake.
+ * @returns {Promise<{browser: Browser, extensionId: string, coldStart?: Function}>}
  */
 export async function launchBrowserWithExtension(options = {}) {
   const extensionPath = await realpath(options.extensionPath || process.env.ARCIFY_TEST_EXTENSION_PATH || path.resolve(__dirname, '../../../dist'));
@@ -39,7 +40,7 @@ export async function launchBrowserWithExtension(options = {}) {
     devtools: false,
   });
 
-  return connectArcifyWorker(browser, expected);
+  return connectArcifyWorker(browser, expected, { forColdStart: options.forColdStart === true });
 }
 
 /**
