@@ -376,21 +376,25 @@ test('expiry interrupts binding polling even if browser cleanup is slow', async 
 });
 
 // Only the cold-store fixture keeps its own verified worker until one stop.
-async function coldFixture({ onReady } = {}) {
+async function coldFixture({ onReady, preflight, tab, trace = [] } = {}) {
     const browser = new EventEmitter();
     const calls = [];
     const worker = {
-        evaluate: async () => valid(),
+        evaluate: async fn => {
+            if (fn.name === 'readInstallTab') {
+                trace.push('tab');
+                return tab ? tab() : { count: 1, complete: true, navigating: false };
+            }
+            trace.push('proof');
+            return valid();
+        },
         client: { detached: false, detach: async () => assert.fail('Detached before cold setup') },
         close: async () => { calls.push('stop'); }
     };
-    const original = { type: () => 'service_worker', url: () => expected.url, worker: async () => worker };
+    const original = { type: () => 'service_worker', url: () => expected.url,
+        worker: async () => { trace.push('attach'); return worker; } };
     const foreign = { ...original, url: () => expected.url + '?other' };
-    const page = { ...installedPage(), page: async () => ({ waitForFunction: async (_fn, options) => {
-        assert(options.timeout > 0 && options.timeout <= 15_000);
-        if (onReady) await onReady(targets);
-        return { dispose: async () => {} };
-    } }) };
+    const page = installedPage();
     const targets = [original, page, foreign];
     const inventory = { releases: 0, read: () => targets, detach: async () => { inventory.releases++; },
         async send(method) {
@@ -399,7 +403,23 @@ async function coldFixture({ onReady } = {}) {
                 targetId: t === original ? 'original' : 'other-' + i, attached: t === original && !worker.client.detached })) };
         }
     };
-    browser.target = () => ({ createCDPSession: async () => inventory });
+    let first = true;
+    const startup = {
+        async send(method) {
+            assert.equal(method, 'Target.getTargets');
+            trace.push('inspect');
+            const rows = [{ type: 'service_worker', url: expected.url, targetId: 'original', attached: false },
+                { type: 'page', url: installedUrl, targetId: 'page', title: 'Welcome to Arcify' }];
+            if (preflight) preflight(rows);
+            return { targetInfos: rows };
+        },
+        async detach() { trace.push('detach'); if (onReady) await onReady(targets); }
+    };
+    browser.target = () => ({ createCDPSession: async () => {
+        if (!first) return inventory;
+        first = false;
+        return startup;
+    } });
     browser.targets = () => [...targets];
     browser.waitForTarget = async matches => targets.find(matches) ?? new Promise(() => {});
     browser.close = async () => { calls.push('close-browser'); };
@@ -512,6 +532,61 @@ test('cold handoff rejects a failed wake, original wrapper or ambiguous restart 
 
 test('the cold install document cannot change while its readiness is being checked', async () => {
     await assert.rejects(coldFixture({ onReady: targets => { targets[1] = installedPage(); } }), /unchanged/);
+});
+
+test('manual attachment follows exact page discovery and release of any automatic attachment', async () => {
+    let reads = 0, tabs = 0;
+    const trace = [];
+    await coldFixture({ trace, preflight: rows => {
+        if (++reads === 1) rows[1].title = '';
+        if (reads === 2) rows[0].attached = true;
+    }, tab: () => ({ count: 1, complete: ++tabs === 2, navigating: false }) });
+    assert.deepEqual(trace, ['inspect', 'inspect', 'inspect', 'detach', 'attach', 'proof', 'tab', 'tab']);
+});
+
+test('the cold preflight releases its observer when the automatic attachment outlives startup', async t => {
+    const trace = [];
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const failed = assert.rejects(coldFixture({ trace, preflight: rows => { rows[0].attached = true; } }), /Timed out/);
+    await advanceToDeadline(t);
+    await failed;
+    assert.deepEqual(trace, ['inspect', 'detach']);
+});
+
+test('missing, duplicate or replaced cold-start targets cannot authorize attachment', async () => {
+    for (const change of [
+        rows => rows.pop(), rows => rows.push({ ...rows[0] }),
+        rows => { rows[0].targetId = ''; }, rows => { rows[0].targetId = 'changed'; },
+        rows => { rows[1].targetId = 'changed'; }
+    ]) {
+        const trace = [];
+        let reads = 0;
+        const preflight = rows => {
+            if (++reads === 1) rows[0].attached = true;
+            else change(rows);
+        };
+        await assert.rejects(coldFixture({ trace, preflight }), /one worker|identity|replaced/);
+        assert.deepEqual(trace, ['inspect', 'inspect', 'detach']);
+    }
+});
+
+test('a missing, ambiguous or navigating install tab fails after the full worker proof', async () => {
+    for (const count of [0, 1, 2]) {
+        const trace = [];
+        await assert.rejects(coldFixture({ trace, tab: () => ({ count, complete: true, navigating: count === 1 }) }),
+            /stable Arcify installation/);
+        assert.deepEqual(trace, ['inspect', 'detach', 'attach', 'proof', 'tab']);
+    }
+});
+
+test('changed native identity between startup and stop cannot be hidden by the original wrapper', async () => {
+    const f = await coldFixture();
+    f.inventory.send = async () => ({ targetInfos: [
+        { targetId: 'different', type: 'service_worker', url: expected.url, attached: true }
+    ] });
+    await assert.rejects(f.coldStart(f.wake), /changed before stop/);
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.inventory.releases, 1);
 });
 
 test('a stale cached wrapper can never prove or block a confirmed native restart', async () => {

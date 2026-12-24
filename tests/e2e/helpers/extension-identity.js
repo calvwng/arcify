@@ -91,10 +91,56 @@ function startupBudget(timeout, message = 'Timed out confirming the exact packag
     };
 }
 
+// A page target can be announced while Chrome is still attaching it to
+// the extension worker. Avoid a second, overlapping attachment. Keep the
+// private Chrome IDs here and in the cold fixture, never in diagnostics.
+async function waitForColdAttachment(browser, url, installUrl, budget, state) {
+    const opening = browser.target().createCDPSession();
+    let session, firstWorker, firstPage;
+    try {
+        session = await budget.run(() => opening);
+        while (true) {
+            const { targetInfos } = await budget.run(() => session.send('Target.getTargets'));
+            const workers = targetInfos.filter(t => t.type === 'service_worker' && t.url === url);
+            const pages = targetInfos.filter(t => t.type === 'page' && t.url === installUrl);
+            assert(workers.length === 1 && pages.length === 1, 'Expected one worker and one exact install tab.');
+            const [worker] = workers, [page] = pages;
+            assert(typeof worker.targetId === 'string' && worker.targetId && typeof page.targetId === 'string'
+                && page.targetId && worker.targetId !== page.targetId, 'Missing startup target identity.');
+            firstWorker ??= worker.targetId;
+            firstPage ??= page.targetId;
+            assert(firstWorker === worker.targetId && firstPage === page.targetId, 'Startup target was replaced before attachment.');
+            state.attached = typeof worker.attached === 'boolean' ? worker.attached : null;
+            state.titled = page.title === 'Welcome to Arcify';
+            if (state.titled && state.attached === false) return firstWorker;
+            await budget.run(({ signal }) => delay(50, undefined, { signal }));
+        }
+    } finally {
+        if (!session) opening.then(late => late.detach()).catch(() => {});
+        else {
+            // Attempt release even after expiry. The failed browser is closed
+            // by the caller if there is no budget left to await completion.
+            const release = session.detach();
+            release.catch(() => {});
+            await budget.run(() => release);
+        }
+    }
+}
+
+async function readInstallTab() {
+    const url = chrome.runtime.getURL('installation-onboarding.html');
+    const tabs = (await chrome.tabs.query({})).filter(t => t.url === url || t.pendingUrl === url);
+    return {
+        count: tabs.length,
+        complete: tabs.length === 1 && tabs[0].url === url && tabs[0].status === 'complete',
+        navigating: tabs.some(t => Boolean(t.pendingUrl && t.pendingUrl !== url))
+    };
+}
+
 // A terminated worker's Puppeteer wrapper can outlive its Chrome target. Read
 // the disposable browser's target inventory just as the paired fixtures do.
 // Never accept a cached wrapper or a stopped notification as proof of exit.
-function coldStartOnce(browser, target, worker, matches, unique, reportFailure) {
+function coldStartOnce(browser, target, worker, matches, unique, reportFailure, originalId) {
     let used = false;
     return async (wake, checkColdState) => {
         assert(!used, 'A cold start can run only once.');
@@ -102,7 +148,7 @@ function coldStartOnce(browser, target, worker, matches, unique, reportFailure) 
         unique();
         assert.equal(worker.client.detached, false, 'Cold worker session was lost before close.');
         const url = target.url();
-        let observer, opening, waking = false, premature = false, originalId, originalPresent = null, attached = null, count = null;
+        let observer, opening, waking = false, premature = false, originalPresent = null, attached = null, count = null;
         let phase = 'before-stop', closed = false, failed;
         const read = async () => {
             const { targetInfos } = await observer.send('Target.getTargets');
@@ -129,7 +175,7 @@ function coldStartOnce(browser, target, worker, matches, unique, reportFailure) 
             observer = await budget.run(() => opening);
             const before = await budget.run(read);
             assert(before.length === 1 && before[0].attached === true, 'Expected exactly one attached Arcify worker before stop.');
-            originalId = before[0].targetId;
+            assert(before[0].targetId === originalId, 'Cold worker changed before stop.');
             unique();
             assert(!premature && !worker.client.detached, 'Cold worker session changed before stop.');
             phase = 'stop';
@@ -190,6 +236,7 @@ export async function connectArcifyWorker(browser, expected, {
     reportFailure = receipt => console.warn('[arcify-worker-startup]', JSON.stringify(receipt))
 } = {}) {
     // Only report a fixed phase, sample count and local driver flags.
+    const coldState = {};
     let phase = 'wait-target', completedBindingSamples = 0, selectedWorker, contextAtReadStart;
     const matches = t => t.type() === 'service_worker' && t.url() === expected.url;
     const budget = startupBudget(timeout);
@@ -215,15 +262,10 @@ export async function connectArcifyWorker(browser, expected, {
             assert(pages.length === 1 && pages[0] === page, 'Expected one unchanged Arcify install page.');
         };
         samePage();
+        let originalId;
         if (forColdStart) {
-            // Avoid overlapping this long-lived manual attachment with the
-            // installation page's own automatic worker attachment.
-            phase = 'install-document';
-            const view = await budget.run(() => page.page());
-            const ready = await budget.run(options => view.waitForFunction(() =>
-                document.readyState === 'complete' && document.querySelector('#start')?.disabled === false,
-                { ...options, polling: 50 }));
-            await budget.run(() => ready.dispose());
+            phase = 'wait-unattached-worker';
+            originalId = await waitForColdAttachment(browser, expected.url, installUrl, budget, coldState);
             samePage();
         }
         phase = 'verify-ready-target';
@@ -242,9 +284,20 @@ export async function connectArcifyWorker(browser, expected, {
         phase = 'verify-final-target';
         unique();
         if (forColdStart) {
+            // Read through the already authenticated worker. Do not open,
+            // initialize or drive the onboarding renderer to infer readiness.
+            phase = 'verify-install-tab';
+            while (true) {
+                const tab = await reader.evaluate(readInstallTab);
+                assert(tab?.count === 1 && tab.navigating === false, 'Expected one stable Arcify installation tab.');
+                if (tab.complete === true) break;
+                await budget.run(({ signal }) => delay(50, undefined, { signal }));
+            }
+            samePage();
+            unique();
             assert.equal(worker.client.detached, false, 'Cold worker session lost during startup.');
             budget.end();
-            return { browser, extensionId: expected.id, coldStart: coldStartOnce(browser, target, worker, matches, unique, reportColdFailure) };
+            return { browser, extensionId: expected.id, coldStart: coldStartOnce(browser, target, worker, matches, unique, reportColdFailure, originalId) };
         }
         // An attached Puppeteer session keeps an MV3 worker alive, including
         // during a cold-start test. Release only this launcher's observer.
@@ -262,6 +315,7 @@ export async function connectArcifyWorker(browser, expected, {
     } catch (error) {
         budget.end();
         const receipt = { phase, completedBindingSamples };
+        if (phase === 'wait-unattached-worker') Object.assign(receipt, coldState);
         if (phase === 'read-bindings') {
             receipt.contextAtReadStart = contextAtReadStart;
             receipt.contextAtFailure = contextSnapshot(selectedWorker);
