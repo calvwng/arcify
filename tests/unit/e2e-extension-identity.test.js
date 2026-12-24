@@ -534,6 +534,13 @@ test('the cold install document cannot change while its readiness is being check
     await assert.rejects(coldFixture({ onReady: targets => { targets[1] = installedPage(); } }), /unchanged/);
 });
 
+test('cold preflight preserves both inventory and observer release errors', async () => {
+    const primary = Error('inventory'), cleanup = Error('release'), trace = [];
+    await assert.rejects(coldFixture({ trace, preflight() { throw primary; }, onReady() { throw cleanup; } }),
+        error => error.cause === primary && error.errors[0] === primary && error.errors[1] === cleanup);
+    assert.deepEqual(trace, ['inspect', 'detach']);
+});
+
 test('manual attachment follows exact page discovery and release of any automatic attachment', async () => {
     let reads = 0, tabs = 0;
     const trace = [];

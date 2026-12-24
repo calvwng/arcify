@@ -96,7 +96,7 @@ function startupBudget(timeout, message = 'Timed out confirming the exact packag
 // private Chrome IDs here and in the cold fixture, never in diagnostics.
 async function waitForColdAttachment(browser, url, installUrl, budget, state) {
     const opening = browser.target().createCDPSession();
-    let session, firstWorker, firstPage;
+    let session, firstWorker, firstPage, failed;
     try {
         session = await budget.run(() => opening);
         while (true) {
@@ -115,14 +115,23 @@ async function waitForColdAttachment(browser, url, installUrl, budget, state) {
             if (state.titled && state.attached === false) return firstWorker;
             await budget.run(({ signal }) => delay(50, undefined, { signal }));
         }
+    } catch (error) {
+        failed = error;
+        throw error;
     } finally {
-        if (!session) opening.then(late => late.detach()).catch(() => {});
-        else {
-            // Attempt release even after expiry. The failed browser is closed
-            // by the caller if there is no budget left to await completion.
-            const release = session.detach();
-            release.catch(() => {});
-            await budget.run(() => release);
+        if (!session) {
+            opening.then(late => late.detach()).catch(() => {});
+        } else {
+            try {
+                // Attempt release even after expiry. The caller closes the
+                // browser if no budget remains to await completion.
+                const release = session.detach();
+                release.catch(() => {});
+                await budget.run(() => release);
+            } catch (cleanup) {
+                if (!failed || cleanup === failed) throw cleanup;
+                throw new AggregateError([failed, cleanup], 'Worker preflight and observer release failed.', { cause: failed });
+            }
         }
     }
 }
