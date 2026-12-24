@@ -62,8 +62,27 @@ function fixture({ reports = [valid()], candidates, changeAfterRead, delayedTarg
         if (changeAfterRead && count.observed) return available.filter(t => t !== own);
         return candidates === 'duplicate' ? [...available, { ...own }] : available;
     }, close: async () => { count.closes++; if (closeError) throw closeError; } };
-    return { count, browser, failures, connect: (timeout = 1_000, reportFailure = receipt => failures.push(receipt)) =>
+    return { count, browser, failures, connect: (timeout, reportFailure = receipt => failures.push(receipt)) =>
         connectArcifyWorker(browser, expected, { timeout, reportFailure }) };
+}
+
+// The test clock advances only after the asynchronous fixture reaches its
+// blocked step. Slow CI scheduling must not decide which phase times out.
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+async function advanceToDeadline(t) {
+    // The total deadline starts before the per-evaluation timeout.
+    t.mock.timers.tick(1);
+    await nextTurn();
+    t.mock.timers.tick(14_999);
+}
+
+async function expire(t, f, reportFailure) {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+        const rejected = assert.rejects(f.connect(undefined, reportFailure), /Timed out confirming/);
+        await advanceToDeadline(t);
+        await rejected;
+    } finally { t.mock.timers.reset(); }
 }
 
 test('the exact fresh install page must appear before attachment and cannot stand in for worker identity', async () => {
@@ -80,14 +99,14 @@ test('the exact fresh install page must appear before attachment and cannot stan
     assert.equal(f.count.closes, 0);
 });
 
-test('unrelated install pages, lookalike URLs and non-page targets do not trigger attachment', async () => {
+test('unrelated install pages, lookalike URLs and non-page targets do not trigger attachment', async t => {
     const f = fixture({ installPages: [
         { type: () => 'page', url: () => installedUrl.replace(expected.id, 'a'.repeat(32)) },
         { type: () => 'page', url: () => installedUrl + '?other' },
         { type: () => 'page', url: () => installedUrl + '#other' },
         { type: () => 'service_worker', url: () => installedUrl }
     ] });
-    await assert.rejects(f.connect(40), /Timed out confirming/);
+    await expire(t, f);
     assert.deepEqual(f.failures, [{ phase: 'wait-install', completedBindingSamples: 0 }]);
     assert.equal(f.count.attaches, 0);
     assert.equal(f.count.closes, 1);
@@ -122,8 +141,10 @@ for (const [name, options, pattern] of [
     ['driver failure', { reports: [new Error('driver failed')] }, /driver failed/],
     ['no matching worker event', { waitError: new Error('target wait expired') }, /target wait expired/],
     ['unresponsive worker attachment', { stall: 'attach' }, /Timed out confirming/],
-]) test('startup rejects ' + name + ' and closes only this disposable browser once', async () => {
-    const f = fixture(options); await assert.rejects(f.connect(options.stall ? 10 : 1_000), pattern);
+]) test('startup rejects ' + name + ' and closes only this disposable browser once', async t => {
+    const f = fixture(options);
+    if (options.stall) await expire(t, f);
+    else await assert.rejects(f.connect(), pattern);
     assert.equal(f.count.waits, 1); assert.equal(f.count.closes, 1);
 });
 
@@ -139,9 +160,9 @@ for (const [name, options, phase, completedBindingSamples] of [
     ['unresponsive selected target', { stall: 'attach' }, 'attach-worker', 0],
     ['unresponsive evaluation', { stall: 'evaluation' }, 'read-bindings', 0],
     ['completed evaluation without bindings', { reports: [missing()] }, 'read-bindings', 1],
-]) test('a bounded startup failure records a distinct phase or sample count for ' + name, async () => {
+]) test('a bounded startup failure records a distinct phase or sample count for ' + name, async t => {
     const f = fixture(options);
-    await assert.rejects(f.connect(10), /Timed out confirming/);
+    await expire(t, f);
     assert.deepEqual(f.failures, [{ phase, completedBindingSamples,
         ...(phase === 'read-bindings' ? { contextAtReadStart: null, contextAtFailure: null } : {}),
         ...(phase === 'read-bindings' && !completedBindingSamples ? { pendingAtFailure: null } : {}) }]);
@@ -160,14 +181,14 @@ test('the last check rejects a replaced target and telemetry cannot mask cleanup
 });
 
 for (const [start, end] of [[false, false], [false, true], [true, true], [true, false], [false, null]]) {
-    test(`zero-sample read reports its two local driver snapshots: ${start}/${end}`, async () => {
+    test(`zero-sample read reports its two local driver snapshots: ${start}/${end}`, async t => {
         let reads = 0;
         const f = fixture({ stall: 'evaluation', localContext: () => {
             if (++reads === 1) return start;
             if (end === null) throw Error('disconnected driver');
             return end;
         } });
-        await assert.rejects(f.connect(10), /Timed out confirming/);
+        await expire(t, f);
         assert.deepEqual(f.failures, [{ phase: 'read-bindings', completedBindingSamples: 0,
             contextAtReadStart: start, contextAtFailure: end, pendingAtFailure: null }]);
         assert.equal(reads, 2); assert.equal(f.count.observed, 1); assert.equal(f.count.closes, 1);
@@ -187,14 +208,14 @@ for (const [name, labels, enable, callFunctionOn] of [
     ['only the read outstanding', ['Runtime.callFunctionOn'], false, true],
     ['unrelated callback', ['Runtime.evaluate'], false, false],
     ['no callbacks', [], false, false]
-]) test('zero-sample failure reports only selected worker callback flags: ' + name, async () => {
+]) test('zero-sample failure reports only selected worker callback flags: ' + name, async t => {
     let snapshots = 0;
     const client = { detached: false, getPendingProtocolErrors() {
         snapshots++;
         return labels.map(label => new Error(label + ' timed out. Trace: private Runtime.callFunctionOn timed out. Trace: private'));
     } };
     const f = fixture({ stall: 'evaluation', client });
-    await assert.rejects(f.connect(20), /Timed out confirming/);
+    await expire(t, f);
     assert.deepEqual(f.failures, [{ phase: 'read-bindings', completedBindingSamples: 0,
         contextAtReadStart: null, contextAtFailure: null, pendingAtFailure: { enable, callFunctionOn, detached: false } }]);
     assert.equal(snapshots, 1);
@@ -202,20 +223,20 @@ for (const [name, labels, enable, callFunctionOn] of [
     assert.equal(f.count.closes, 1);
 });
 
-test('unavailable or unfamiliar callback state is unknown and cannot mask timeout or cleanup', async () => {
+test('unavailable or unfamiliar callback state is unknown and cannot mask timeout or cleanup', async t => {
     for (const client of [
         { getPendingProtocolErrors: () => [new Error('unknown driver format')] },
         { getPendingProtocolErrors: () => null },
         { getPendingProtocolErrors() { throw new Error('driver closed'); } }
     ]) {
         const f = fixture({ stall: 'evaluation', client });
-        await assert.rejects(f.connect(20), /Timed out confirming/);
+        await expire(t, f);
         assert.equal(f.failures[0].pendingAtFailure, null);
         assert.equal(f.count.closes, 1);
     }
 });
 
-test('callback snapshot runs before close only on a failed first read', async () => {
+test('callback snapshot runs before close only on a failed first read', async t => {
     let snapshots = 0;
     const client = { detached: true, getPendingProtocolErrors() {
         snapshots++;
@@ -224,15 +245,15 @@ test('callback snapshot runs before close only on a failed first read', async ()
     const success = fixture({ client });
     await success.connect();
     const missingBindings = fixture({ client, reports: [missing()] });
-    await assert.rejects(missingBindings.connect(20), /Timed out confirming/);
+    await expire(t, missingBindings);
     assert.equal(snapshots, 0);
     const f = fixture({ client, stall: 'evaluation' });
     let closedAtReport;
-    await assert.rejects(f.connect(20, receipt => {
+    await expire(t, f, receipt => {
         closedAtReport = f.count.closes;
         f.failures.push(receipt);
         throw new Error('reporter failed');
-    }), /Timed out confirming/);
+    });
     assert.equal(f.failures[0].pendingAtFailure.detached, true);
     assert.equal(closedAtReport, 0);
     assert.equal(snapshots, 1);
@@ -240,7 +261,7 @@ test('callback snapshot runs before close only on a failed first read', async ()
 });
 
 for (const stage of ['worker', 'install', 'attach', 'read']) {
-    test('startup expiring during ' + stage + ' prevents more work while cleanup is pending', async () => {
+    test('startup expiring during ' + stage + ' prevents more work while cleanup is pending', async t => {
         let resume, finishClose, closing;
         const held = new Promise(resolve => { resume = resolve; });
         const closed = new Promise(resolve => { finishClose = resolve; });
@@ -268,11 +289,13 @@ for (const stage of ['worker', 'install', 'attach', 'read']) {
             targets: () => { steps.push('snapshot'); return [target, page]; },
             close: async () => { steps.push('close'); closing(); await closed; }
         };
-        const opening = connectArcifyWorker(browser, expected, { timeout: 40, reportFailure: r => reports.push(r) });
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const opening = connectArcifyWorker(browser, expected, { reportFailure: r => reports.push(r) });
+        await advanceToDeadline(t);
         await startedClose;
         const atClose = [...steps];
         resume();
-        await new Promise(resolve => setImmediate(resolve));
+        await nextTurn();
         finishClose();
         await assert.rejects(opening, /Timed out confirming/);
         assert.equal(atClose.filter(step => step === 'close').length, 1);
@@ -283,17 +306,20 @@ for (const stage of ['worker', 'install', 'attach', 'read']) {
     });
 }
 
-test('expiry interrupts binding polling even if browser cleanup is slow', async () => {
+test('expiry interrupts binding polling even if browser cleanup is slow', async t => {
     const f = fixture({ reports: [missing(), valid()] });
     let finish, closing;
     const closed = new Promise(resolve => { finish = resolve; });
     const startedClose = new Promise(resolve => { closing = resolve; });
     const close = f.browser.close;
     f.browser.close = async () => { await close(); closing(); await closed; };
-    const opening = f.connect(40);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const opening = f.connect();
+    await advanceToDeadline(t);
     await startedClose;
     // Let the normal 100 ms polling interval elapse while teardown is blocked.
-    await new Promise(resolve => setTimeout(resolve, 120));
+    t.mock.timers.tick(120);
+    await nextTurn();
     finish();
     await assert.rejects(opening, /Timed out confirming/);
     assert.equal(f.count.observed, 1);
