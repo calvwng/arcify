@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readDurableLayout } from '../durable-today-layout.js';
+import { sampleMoveGrouping } from './paired-chrome-move-grouping.mjs';
 import { clickBookmarkFixtureRow, finishBookmarkFixture } from './paired-chrome-bookmark-selection.mjs';
 import { readTodaySelection, assertTodaySelection, watchTodayInvalidation } from './paired-chrome-today-selection.mjs';
 import { assertReloadWindowSelection } from './paired-chrome-ordinary-favorites.mjs';
@@ -443,6 +444,14 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
     const base = `${fixture.base}/today-move/${nonce}`, owned = [], pages = new Map(), seed = [];
     let native, spotlight, pinId, primaryError;
     const evidence = { nonce, groupSync, inverted, nativePanel: true, checkpoints: [] };
+    // Trigger labels describe when the reads were requested. They do not fence
+    // browser events. Only completed aggregates reach subsequent checkpoints.
+    const samples = {};
+    evidence.groupingInputs = { schemaVersion: 1, atomic: false, runtimeProjectionDecision: 'not-observed', samples };
+    const observeGrouping = (phase, state) => {
+        samples[phase] = { status: 'pending' };
+        void sampleMoveGrouping({ page: apiPage, windowId, base, seed, state }).then(result => { samples[phase] = result; });
+    };
     const checkpoint = async (phase, data) => { evidence.checkpoints.push({ phase, ...data }); await record(structuredClone(evidence)); };
     const option = async (key, value) => {
         await ui(apiPage, `Set ${key} for Today Move`, async () => { if (key === 'syncTabGroups') await apiPage.waitForSelector('#syncTabGroups:not([disabled])'); if (await apiPage.$eval(`#${key}`, node => node.checked) !== value) await apiPage.click(`label.toggle-label[for="${key}"]`); });
@@ -508,7 +517,9 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
         await checkpoint(multi ? 'multi-moved' : 'active-single-moved', { before, after, proof, trace, nativeEvents }); return after;
     };
     try {
-        await option('syncTabGroups', groupSync); await option('invertTabOrder', groupSync);
+        await option('syncTabGroups', groupSync);
+        observeGrouping('syncSettingReadBack');
+        await option('invertTabOrder', groupSync);
         // Seed in canonical append order through the public prospective setting.
         // Today representation is frozen; never rewrite migration metadata.
         await option('todayNewTabsAtTop', inverted);
@@ -531,6 +542,7 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
         await search(spotlight.page, nonce);
         const searchBefore = await poll(() => spotlight.page.evaluate(readSpotlightRows), rows => rows.filter(row => row.type === 'open-tab' && row.title?.includes(nonce)).length === 7, 'seven exact live Move fixture results');
         const searchSurface = await spotlight.page.evaluate(watchTodayInvalidation, { windowId, peerId: arcifyId });
+        observeGrouping('fixtureReady');
         native = await nativeSidebar(); await native.page.evaluate(installTodayMoveTrace); await apiPage.evaluate(installTodayMoveNativeTrace);
         await input('Choose source Space for native Move', () => native.page.click(`#spaceSwitcher button[data-space-id="${source.id}"]`));
         const sourceScope = { spaceId: source.id, tabId: seed[0], windowId };
@@ -546,7 +558,9 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
         await checkpoint('first-source-row-trusted-receipt', { trace: firstSourceTrace });
         assertFirstTodaySourceClickTrace(firstSourceTrace, seed[0]);
         await poll(read, state => state.tabs.find(tab => tab.id === seed[0])?.active && state.activeSpaceId === source.id, 'exact source content tab active');
-        const beforeCancel = await read(); await picker(seed[0]);
+        const beforeCancel = await read();
+        observeGrouping('beforeChooser', beforeCancel);
+        await picker(seed[0]);
         await input('Back from destination chooser', () => native.page.click('#tab-context-menu [data-action="backToTabMenu"]'));
         await native.page.waitForSelector(TODAY_MOVE_ACTION, { visible: true }); await clear();
         assertTodayMoveUnchanged(beforeCancel, await read());
@@ -618,6 +632,7 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
         await poll(read, state => state.tabs.find(tab => tab.id === seed[4])?.active && state.activeSpaceId === source.id, 'source content remains active before helper cleanup');
         const closedHelper = await native.close(); native = null;
         const beforeReload = await waitForTodayMoveHelperCleanup({ read, poll, closedHelper });
+        observeGrouping('beforeReload', beforeReload);
         evidence.reload = { closedHelper, before: beforeReload, attempts: 0, lastObservation: null, lastAssertionFailure: null };
         await checkpoint('before-witnessed-extension-reload', { closedHelper, before: beforeReload });
         const reloaded = await reloadArcify(); apiPage = reloaded.arcifyOptions;
@@ -633,6 +648,7 @@ export async function exerciseTodayMove({ apiPage, nativeSidebar, newTabPage, pa
         }, value => value.verdict.passed, 'same native moved identities and canonical memberships survive witnessed extension reload');
         const afterReload = observed.state;
         assertTodayMoveReload(beforeReload, afterReload, retained);
+        observeGrouping('afterReload', afterReload);
         native = await nativeSidebar();
         const reloadedSource = await render(source.id, [seed[4]]);
         await checkpoint('witnessed-extension-reload', { lifecycle: reloaded.evidence, before: beforeReload, after: afterReload, reloadedSource });
