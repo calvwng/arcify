@@ -52,6 +52,31 @@ export function installManagementTrace({ activeTabId }) {
     }, { capture: true, passive: true });
 }
 
+// Sample the exact native panel folder, never a projected live copy of a child.
+export function readPinnedFolderPreview(folderId) {
+    const nodes = [...document.querySelectorAll('.space.active .folder[data-bookmark-id]')].filter(node => node.dataset.bookmarkId === folderId);
+    const folder = nodes[0], header = folder?.querySelector(':scope > .folder-header');
+    const button = header?.querySelector('.folder-toggle'), title = header?.querySelector('.folder-title');
+    return { count: nodes.length, folderId: folder?.dataset.bookmarkId, tag: button?.tagName,
+        collapsed: folder?.classList.contains('collapsed'), expanded: button?.getAttribute('aria-expanded'),
+        name: button?.getAttribute('aria-label'), description: button?.getAttribute('aria-description'),
+        buttonTitle: button?.getAttribute('title'), labelTitle: title?.getAttribute('title'),
+        focused: document.activeElement === button, hovered: button?.matches(':hover') };
+}
+
+export function assertPinnedFolderPreview(state, { folderId, title, child, collapsed, focused = false, hovered = false }) {
+    assert.equal(state.count, 1); assert.equal(state.folderId, folderId); assert.equal(state.tag, 'BUTTON');
+    assert.equal(state.collapsed, collapsed); assert.equal(state.expanded, String(!collapsed));
+    const name = (collapsed ? 'Expand folder: ' : 'Collapse folder: ') + title;
+    assert.equal(state.name, name);
+    const expected = collapsed ? '1 saved item: ' + child : null;
+    assert.equal(state.description, expected); assert.equal(state.labelTitle, expected);
+    assert.equal(state.buttonTitle, collapsed ? expected : name);
+    if (focused) assert.equal(state.focused, true);
+    if (hovered) assert.equal(state.hovered, true);
+    return state;
+}
+
 export function removeBookmarkRecord(nodes, id) {
     return nodes.filter(node => node.id !== id).map((node, index) => ({ ...node, index,
         ...(node.children ? { children: removeBookmarkRecord(node.children, id) } : {}) }));
@@ -215,11 +240,42 @@ export async function exerciseManagementScroll({ apiPage, nativeSidebar, ui, sna
         bookmarks.push(child);
         const folderSelector=`.space.active .folder[data-bookmark-id="${collapsedFolderId}"]`, toggle=`${folderSelector} > .folder-header .folder-toggle`;
         await page.waitForSelector(folderSelector);await scrollToRow(bookmarks[25].id);
+        const previewExpected = {folderId:collapsedFolderId,title:collapsedFolder.title,child:child.title};
+        const readPreview = () => page.evaluate(readPinnedFolderPreview, collapsedFolderId);
+        // First prove the child has been rendered; a folder creation and its first child can arrive separately.
+        await page.waitForSelector(`${folderSelector} > .folder-content .tab[data-bookmark-id="${child.id}"]`);
+        const previewState = () => apiPage.evaluate(async ({ folderId, windowId }) => ({
+            children: (await chrome.bookmarks.getChildren(folderId)).map(({id,parentId,index,title,url})=>({id,parentId,index,title,url})),
+            collapsedPreference: await chrome.storage.local.get('folderCollapsed:'+folderId),
+            activeSpace: (await chrome.storage.session.get('activeSpaces')).activeSpaces?.[windowId],
+            tabs: (await chrome.tabs.query({ windowId })).map(({id,windowId,url,active,pinned,incognito})=>
+                ({id,windowId,url,active,pinned,incognito})).sort((a,b)=>a.id-b.id)
+        }), {folderId:collapsedFolderId,windowId:fixture.windowA});
+        const beforePreview = await previewState();
+        assert.deepEqual(beforePreview.children,[{id:child.id,parentId:collapsedFolderId,index:0,title:child.title,url:child.url}]);
+        assert.equal(beforePreview.activeSpace,space.id);
+        assertPinnedFolderPreview(await readPreview(),{...previewExpected,collapsed:true});
+        let hover, keyboard;
+        await input('Read the collapsed folder hint via pointer and keyboard focus without activating it',async()=>{
+            await page.hover(toggle);
+            hover=assertPinnedFolderPreview(await readPreview(),{...previewExpected,collapsed:true,hovered:true});
+            await page.focus(toggle); // Start here; actual Tab and Shift+Tab below leave and return.
+            await page.keyboard.press('Tab');
+            assert.equal((await readPreview()).focused,false,'Forward Tab must leave the disclosure');
+            await page.keyboard.down('Shift');
+            try { await page.keyboard.press('Tab'); } finally { await page.keyboard.up('Shift'); }
+            keyboard=assertPinnedFolderPreview(await readPreview(),{...previewExpected,collapsed:true,focused:true});
+        });
+        assert.deepEqual(await previewState(),beforePreview,'Hover and focus must leave bookmark records, selection, native tabs and expansion preference unchanged');
+        await record({phase:'native-pinned-folder-preview',hover,keyboard,unchanged:true});
         if(await page.$eval(folderSelector,n=>n.classList.contains('collapsed')))await click(toggle,'Expand the exact synthetic folder for opening its pin');
         await page.waitForSelector(row(child.id),{visible:true});
+        assertPinnedFolderPreview(await readPreview(),{...previewExpected,collapsed:false});
         const projectedTabId=await activateBookmark(child);
         await click(toggle,'Collapse the synthetic folder while its pinned page is active');
         await page.waitForSelector(`${folderSelector}.collapsed > .folder-collapsed-tabs .tab[data-bookmark-id="${child.id}"]`,{visible:true});
+        const projectedPreview=assertPinnedFolderPreview(await readPreview(),{...previewExpected,collapsed:true});
+        await record({phase:'native-pinned-folder-preview-live-copy-not-double-counted',preview:projectedPreview});
         await apiPage.evaluate(id=>chrome.tabs.update(id,{active:true}),activeTabId);
         await poll(()=>observe(bookmarks[0].id),s=>s.activeVisible,'original active bookmark revealed');
         await scrollToRow(child.id);await settle();

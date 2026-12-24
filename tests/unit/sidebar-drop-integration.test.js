@@ -1021,3 +1021,175 @@ for (const [route, superseded] of [['direct',true],['chooser',true],['direct-err
         }
     });
 }
+
+function directFolderPreview(id) {
+    const folder = row(id), header = folder.querySelector(':scope > .folder-header');
+    return { folder, title: header.querySelector('.folder-title'), toggle: header.querySelector('.folder-toggle') };
+}
+function assertDirectFolderPreview(id, { label, summary }) {
+    const { folder, title, toggle } = directFolderPreview(id);
+    assert.equal(toggle.getAttribute('aria-label'), label);
+    assert.equal(toggle.getAttribute('aria-description'), summary ?? null);
+    assert.equal(title.getAttribute('title'), summary ?? null);
+    assert.equal(toggle.getAttribute('title'), summary ?? label);
+    assert.equal(toggle.getAttribute('aria-expanded'), String(!folder.classList.contains('collapsed')));
+    return { folder, title, toggle };
+}
+test('real collapsed pinned-folder hint counts live projected bookmark once, and hover/focus do not expand or write', async () => {
+    await reset();
+    const { folder, title, toggle } = assertDirectFolderPreview('f', { label: 'Expand folder: Folder', summary:'2 saved items: b; closed' });
+    assertDirectFolderPreview('g', { label: 'Expand folder: Empty', summary:'0 saved items' });
+    assert.equal(row('b').parentElement.className, 'folder-collapsed-tabs');
+    const modelBefore = structuredClone(storedSpaces);
+    let folderWrites = 0, bookmarkReads = 0;
+    hooks.storageSet = next => { if ('folderCollapsed:f' in next) folderWrites++; };
+    hooks.bookmarkGet = () => bookmarkReads++;
+    try {
+        for (const element of [title, toggle]) {
+            drag(element, 'mouseenter');
+            drag(element, 'pointerenter');
+            drag(element, 'focus');
+        }
+        await wait(50);
+        assert.equal(row('f'), folder);
+        assert.equal(toggle.getAttribute('aria-expanded'),'false');
+        assert.equal(folderWrites,0); assert.equal(bookmarkReads,0); assert.deepEqual(writes,[]);
+        assert.deepEqual(storedSpaces,modelBefore);
+        // The existing button action still uses the existing header toggle;
+        // focus and hover above never invoked it.
+        drag(toggle,'click');
+        assertDirectFolderPreview('f',{ label:'Collapse folder: Folder' });
+        await until(()=>local['folderCollapsed:f']===false,'persist expansion');
+        assert.equal(row('b').parentElement.className,'folder-content');
+        drag(directFolderPreview('f').toggle,'click');
+        assertDirectFolderPreview('f',{ label:'Expand folder: Folder',summary:'2 saved items: b; closed' });
+        await until(()=>local['folderCollapsed:f']===true,'persist collapse');
+        assert.deepEqual(writes,[]);
+    } finally {hooks={}; await reset();}
+});
+
+for (const inverted of [false,true]) test(`real pinned-folder previews derive immediate saved children in display order, after bookmark changes (inverted=${inverted})`, async () => {
+    await reset({inverted});
+    const recipe = '12345678-1234-4123-8123-123456789abc';
+    getNode('f').children.push({id:'nested',title:'Nested',children:[{id:'secret',title:'Secret descendant',url:'https://hidden.test/secret'}]},
+        {id:'url-as-title',title:'https://private.test/token?secret', url:'https://private.test/token?secret'},
+        {id:'saved-pair',title:'Raw recipe name',url:chrome.runtime.getURL(`saved-split.html#${recipe}`)});
+    getNode('g').children.push({id:'only-pair',title:'Recipe private',url:chrome.runtime.getURL(`saved-split.html#${recipe}`)});
+    local['folderCollapsed:nested']=true;
+    await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged'});
+    const initial = inverted ? '5 saved items: Saved Split View; Saved bookmark; Nested (folder); 2 more'
+        : '5 saved items: b; closed; Nested (folder); 2 more';
+    try {
+        await until(()=>directFolderPreview('f').toggle.getAttribute('aria-description')===initial,'updated actual tree hint');
+        assertDirectFolderPreview('f',{label:'Expand folder: Folder',summary:initial});
+        assertDirectFolderPreview('g',{label:'Expand folder: Empty',summary:'1 saved item: Saved Split View'});
+        assertDirectFolderPreview('nested',{label:'Expand folder: Nested',summary:'1 saved item: Secret descendant'});
+        // A rename changes only saved titles, not tab IDs or preview source.
+        const changedId=inverted?'nested':'closed';
+        getNode(changedId).title='Renamed';
+        await chrome.bookmarks.onChanged.emit(changedId,{title:'Renamed'});
+        await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged'});
+        const changed=inverted?'5 saved items: Saved Split View; Saved bookmark; Renamed (folder); 2 more'
+            :'5 saved items: b; Renamed; Nested (folder); 2 more';
+        await until(()=>directFolderPreview('f').toggle.getAttribute('aria-description')===changed,'child rename refresh');
+        assert.equal(document.querySelectorAll('#spacesList [data-bookmark-id="b"]').length,1);
+        assert.deepEqual(writes,[]);
+    } finally {delete local['folderCollapsed:nested']; await reset();}
+});
+
+test('existing real folder rename editor suppresses the hint, then restores current metadata after cancel or saved update', async () => {
+    await reset();
+    const originalUpdate=chrome.bookmarks.update;
+    chrome.bookmarks.update=async(id,changes)=>{Object.assign(getNode(id),changes);writes.push({kind:'update',id});return structuredClone(getNode(id));};
+    const edit=()=>{const f=directFolderPreview('f'); const input=f.folder.querySelector('.folder-name');input.select=()=>{};
+        drag(f.title,'dblclick');return input;};
+    try {
+        let input=edit();
+        assertDirectFolderPreview('f',{label:'Expand folder: Folder'});
+        input.value='Not committed'; drag(input,'keydown',100,{key:'Escape'});
+        await until(()=>directFolderPreview('f').toggle.getAttribute('aria-description')==='2 saved items: b; closed','cancel exits editor');
+        assertDirectFolderPreview('f',{label:'Expand folder: Folder',summary:'2 saved items: b; closed'});
+        assert.equal(getNode('f').title,'Folder');assert.deepEqual(writes,[]);
+        input=edit(); assertDirectFolderPreview('f',{label:'Expand folder: Folder'});
+        input.value='New folder name';drag(input,'keydown',100,{key:'Enter'});
+        await until(()=>directFolderPreview('f').toggle.getAttribute('aria-label')==='Expand folder: New folder name','committed name');
+        assertDirectFolderPreview('f',{label:'Expand folder: New folder name',summary:'2 saved items: b; closed'});
+        assert.deepEqual(writes,[{kind:'update',id:'f'}]);
+    } finally {chrome.bookmarks.update=originalUpdate;await reset();}
+});
+
+test('newly created empty folder exposes preview only after leaving its editor and explicitly collapsing', async () => {
+    await reset();
+    const create = document.querySelector('.space.active .new-folder-btn') || document.querySelector('.new-folder-btn');
+    const created = () => writes.find(write=>write.kind==='create')?.id;
+    try {
+        create.click();
+        await until(()=>created() && row(created()),'new real folder appended');
+        const id=created(), f=directFolderPreview(id);
+        assertDirectFolderPreview(id,{label:'Collapse folder: Untitled'});
+        const input=f.folder.querySelector('.folder-name');
+        input.value='Untitled';
+        drag(input,'keydown',100,{key:'Enter'});
+        await until(()=>input.style.display==='none','new folder editing completed');
+        drag(directFolderPreview(id).toggle,'click');
+        assertDirectFolderPreview(id,{label:'Expand folder: Untitled',summary:'0 saved items'});
+        await until(()=>local['folderCollapsed:'+id]===true,'new folder collapse persisted');
+        delete local['folderCollapsed:'+id];
+    } finally {await reset();}
+});
+
+test('real collapsed folder preview refreshes its count and order after child add/remove and invert settings', async () => {
+    await reset();
+    try {
+        const summary=()=>directFolderPreview('f').toggle.getAttribute('aria-description');
+        assert.equal(summary(),'2 saved items: b; closed');
+        getNode('f').children.push({id:'new-child',title:'Added',url:'https://new.test/'});
+        await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged',reason:'created'});
+        await until(()=>summary()==='3 saved items: b; closed; Added','child creation refresh');
+        settings.invertTabOrder=true;
+        await onChanged.emit({invertTabOrder:{oldValue:false,newValue:true}},'sync');
+        await until(()=>summary()==='3 saved items: Added; closed; b','inverted saved order refresh');
+        await chrome.bookmarks.remove('closed');
+        await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged',reason:'removed'});
+        await until(()=>summary()==='2 saved items: Added; b','child removal refresh');
+        assert.deepEqual(writes,[{kind:'remove',id:'closed'}]);
+    } finally {await reset();}
+});
+
+test('existing folder rename failure does not show a contents hint over the still-active editor', async () => {
+    await reset();
+    const originalUpdate=chrome.bookmarks.update;
+    chrome.bookmarks.update=async()=>{throw Error('fixture rename refused');};
+    try {
+        const f=directFolderPreview('f'), input=f.folder.querySelector('.folder-name');input.select=()=>{};
+        drag(f.title,'dblclick');
+        input.value='Uncommitted';drag(input,'keydown',100,{key:'Enter'});
+        await until(()=>alerts.includes('fixture rename refused'),'failed saved rename');
+        assertDirectFolderPreview('f',{label:'Expand folder: Folder'});
+        assert.equal(input.style.display,'inline-block');
+        assert.equal(getNode('f').title,'Folder');
+        assert.deepEqual(writes,[]);
+    } finally {chrome.bookmarks.update=originalUpdate;await reset();}
+});
+
+test('new empty folder rename failure restores its saved name and collapsed hint when explicitly toggled',async()=>{
+    await reset();
+    const originalUpdate=chrome.bookmarks.update;
+    chrome.bookmarks.update=async()=>{throw Error('fixture new rename refused');};
+    const create=document.querySelector('.space.active .new-folder-btn') || document.querySelector('.new-folder-btn');
+    const created=()=>writes.find(write=>write.kind==='create')?.id;
+    try {
+        create.click();
+        await until(()=>created()&&row(created()),'new empty folder appended');
+        const id=created(),f=directFolderPreview(id),input=f.folder.querySelector('.folder-name');
+        input.value='Uncommitted';drag(input,'keydown',100,{key:'Enter'});
+        await until(()=>alerts.includes('fixture new rename refused'),'new rename refused');
+        assert.equal(input.style.display,'none');
+        assertDirectFolderPreview(id,{label:'Collapse folder: Untitled'});
+        drag(directFolderPreview(id).toggle,'click');
+        assertDirectFolderPreview(id,{label:'Expand folder: Untitled',summary:'0 saved items'});
+        assert.equal(getNode(id).title,'Untitled');
+        await until(()=>local['folderCollapsed:'+id]===true,'new empty folder collapsed');
+        delete local['folderCollapsed:'+id];
+    } finally {chrome.bookmarks.update=originalUpdate;await reset();}
+});
