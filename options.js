@@ -90,16 +90,14 @@ async function saveOptions() {
     defaultSpaceName: defaultSpaceNameSelect?.value || 'Home',
     startupLauncherEnabled: getCheckboxValue(document.getElementById('startupLauncherEnabled'), false),
     startupPromptEnabled: getCheckboxValue(document.getElementById('startupPromptEnabled'), false),
-    ordinaryFavoriteTabs: getCheckboxValue(document.getElementById('ordinaryFavoriteTabs'), false),
-    invertTabOrder: getCheckboxValue(document.getElementById('invertTabOrder'), true),
-    todayNewTabsAtTop: getCheckboxValue(document.getElementById('todayNewTabsAtTop'), true),
     showAllOpenTabsInCollapsedFolders: getCheckboxValue(document.getElementById('showAllOpenTabsInCollapsedFolders'), false),
     colorOverrides: Object.keys(colorOverrides).length > 0 ? colorOverrides : null,
     debugLoggingEnabled: getCheckboxValue(document.getElementById('debugLoggingEnabled'), false)
   };
 
   try {
-    // Freeze the existing Today display before changing the legacy bookmark flag.
+    // Preserve the existing Today representation initialization. The legacy
+    // form no longer owns either saved ordering or prospective placement.
     await Utils.getTodayOrderInverted();
     await chrome.storage.sync.set(settings);
     Logger.log('Settings saved:', settings);
@@ -120,6 +118,22 @@ async function saveArchivePreference(patch) {
   } catch (error) {
     Logger.error('Could not confirm archive setting:', error);
     showToast('Could not confirm the archive setting. Reload Settings to check.');
+  }
+}
+
+// These choices affect future Favorite instances, saved display order or
+// future Today insertion. An unrelated stale form owns none of them.
+async function saveProspectivePreference(key, enabled) {
+  if (typeof enabled !== 'boolean' || !['ordinaryFavoriteTabs', 'invertTabOrder', 'todayNewTabsAtTop'].includes(key)) return;
+  try {
+    // Preserve the existing explicit saved-order setter's representation
+    // guard. It freezes the old Today orientation before the new saved flag.
+    if (key === 'invertTabOrder') await Utils.setInvertTabOrder(enabled);
+    else await chrome.storage.sync.set({ [key]: enabled });
+    showToast();
+  } catch (error) {
+    Logger.error('Could not confirm prospective setting:', error);
+    showToast('Could not confirm the setting. Reload Settings to check.');
   }
 }
 
@@ -255,8 +269,13 @@ function setupAutoSave() {
   addListenerIfExists('defaultSpaceName', 'change', saveOptions);
 
   // Auto-save for checkboxes (most just save immediately)
-  const checkboxIds = ['startupLauncherEnabled', 'startupPromptEnabled', 'ordinaryFavoriteTabs', 'invertTabOrder', 'todayNewTabsAtTop', 'showAllOpenTabsInCollapsedFolders', 'debugLoggingEnabled'];
+  const checkboxIds = ['startupLauncherEnabled', 'startupPromptEnabled', 'showAllOpenTabsInCollapsedFolders', 'debugLoggingEnabled'];
   checkboxIds.forEach(id => addListenerIfExists(id, 'change', saveOptions));
+
+  // Each explicit preference change captures only its own boolean.
+  for (const key of ['ordinaryFavoriteTabs', 'invertTabOrder', 'todayNewTabsAtTop']) {
+    const control = addListenerIfExists(key, 'change', () => saveProspectivePreference(key, control.checked));
+  }
 
   // Arcify may also be edited from the sidebar or another Options page.
   // Only an explicit edit owns its archive key. Don't replay either value
