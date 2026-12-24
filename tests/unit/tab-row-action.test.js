@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { getTabRowAction } from '../../tab-row-action.js';
+import { Utils } from '../../utils.js';
 import { removeSpacePin } from '../../space-bookmarks.js';
 import { captureSidebarViewport } from '../../sidebar-viewport.js';
 
@@ -26,10 +27,10 @@ test('default row remains a normal close control and removal is never described 
 // destructive branches in the test. Only Chrome/DOM collaborators are mocked.
 // This is unit coverage, not a claim that a browser row was clicked.
 const sidebarSource = await readFile(new URL('../../sidebar.js', import.meta.url), 'utf8');
-const start = sidebarSource.indexOf('async function closeTab(');
+const start = sidebarSource.indexOf('const pendingPinActions = ');
 const end = sidebarSource.indexOf('async function createTabElement(', start);
 assert(start >= 0 && end > start, 'Production closeTab handler must be available for effect tests');
-const makeCloseTab = new Function('isSplitPinUrl', 'Logger', 'spaces', 'removeSpacePin', 'chrome', 'updatePinnedSectionPlaceholders', 'captureSidebarViewport', `${sidebarSource.slice(start, end)}\nreturn closeTab;`);
+const makeCloseTab = new Function('isSplitPinUrl', 'Logger', 'spaces', 'removeSpacePin', 'chrome', 'updatePinnedSectionPlaceholders', 'captureSidebarViewport', 'Utils', 'currentWindow', 'activeSpaceId', `${sidebarSource.slice(start, end)}\nreturn closeTab;`);
 
 function fixture(bookmarkId = 'bound', spaceId = 'space-a') {
     const nodes = [
@@ -45,7 +46,7 @@ function fixture(bookmarkId = 'bound', spaceId = 'space-a') {
     const spaces = [{ id: 'space-a', bookmarkFolderId: 'folder-a', spaceBookmarks: [7] }, { id: 'space-b', bookmarkFolderId: 'folder-b', spaceBookmarks: [] }];
     globalThis.chrome = {
         storage: { local: { async get() { return { pinnedTabStatesById: { 7: { bookmarkId: 'bound', pinnedUrl: 'https://same.test/' } } }; } } },
-        tabs: { async remove(id) { effects.closedTabs.push(id); } },
+        tabs: { async query() { return []; }, async remove(id) { effects.closedTabs.push(id); } },
         bookmarks: {
             ...Object.fromEntries(['onMoved', 'onRemoved', 'onChanged'].map(name => [name, { addListener() {}, removeListener() {} }])),
             async get(id) { return structuredClone(nodes.filter(node => node.id === id)); },
@@ -54,8 +55,8 @@ function fixture(bookmarkId = 'bound', spaceId = 'space-a') {
             async remove(id) { effects.removedBookmarks.push(id); const index = nodes.findIndex(node => node.id === id); if (index >= 0) nodes.splice(index, 1); }
         }
     };
-    const row = { dataset: { bookmarkId }, closest(selector) { if (selector === '.space-content') return null; assert.equal(selector, '.space'); return { dataset: { spaceId } }; }, remove() { effects.removedRows++; } };
-    const close = makeCloseTab(isSplitPinUrl, { log() {} }, spaces, removeSpacePin, chrome, () => { effects.placeholderRefreshes++; }, captureSidebarViewport);
+    const row = { isConnected: true, dataset: { bookmarkId }, closest(selector) { if (selector === '.space-content') return null; assert.equal(selector, '.space'); return { dataset: { spaceId } }; }, remove() { effects.removedRows++; } };
+    const close = makeCloseTab(isSplitPinUrl, { log() {} }, spaces, removeSpacePin, chrome, () => { effects.placeholderRefreshes++; }, captureSidebarViewport, Utils, { id: 1 }, spaceId);
     return { nodes, effects, row, close };
 }
 

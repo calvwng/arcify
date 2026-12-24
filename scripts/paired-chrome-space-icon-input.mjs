@@ -188,8 +188,8 @@ export function assertSpaceNameAppearance(state, { spaces, activeSpaceId, hidden
     for (const [index, chip] of state.chips.entries()) {
         const space = spaces[index];
         assert.equal(chip.name, space.name); assert.equal(chip.headerName, space.name); assert.equal(chip.nameVisible, !hidden);
-        assert.equal(chip.title, `${space.name}\nDrag to reorder. Keyboard: Alt+Shift+Left or Right. Right-click or Shift+F10 for Space options.`);
-        assert.equal(chip.aria, `Switch to space ${space.name}`); assert.equal(chip.shortcuts, 'Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Shift+F10');
+        assert.equal(chip.title, `${space.name}\nDrag to reorder. Keyboard: Left/Right or Home/End to focus; Enter/Space to switch; Alt+Shift+Left or Right to reorder. Right-click or Shift+F10 for Space options.`);
+        assert.equal(chip.aria, `Switch to space ${space.name}`); assert.equal(chip.shortcuts, 'ArrowLeft ArrowRight Home End Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Shift+F10');
         assert.equal(chip.tag, 'BUTTON'); assert.equal(chip.disabled, false); assert.equal(chip.draggable, true); assert.equal(chip.tabIndex, 0);
         assert.equal(chip.active, chip.id === activeSpaceId);
         assert.equal(chip.glyph, space.icon ? PRESET_GLYPHS[space.icon] || space.icon : null);

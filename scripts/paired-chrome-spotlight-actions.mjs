@@ -573,6 +573,7 @@ export async function exerciseSpotlightActions({ apiPage, spotlightOptions, newT
     let sourcePage, helper, primaryError, revoked = false, pinnedId;
     const checkpoint = async (phase, data = {}) => { evidence.checkpoints.push({ phase, ...data }); await record(structuredClone(evidence)); };
     const option = value => ui(apiPage, 'Set native group projection for isolated Space-action acceptance', async () => {
+        await apiPage.waitForSelector('#syncTabGroups:not([disabled])');
         if (await apiPage.$eval('#syncTabGroups', node => node.checked) !== value) await apiPage.click('label.toggle-label[for="syncTabGroups"]');
         await poll(() => apiPage.evaluate(() => chrome.storage.sync.get('syncTabGroups')), state => Boolean(state.syncTabGroups) === value, 'group-sync fixture setting saved');
     });

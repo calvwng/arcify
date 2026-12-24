@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
+import { RefreshCoordinator } from '../../refresh-coordinator.js';
+import { attachPinPort } from '../fixtures/sidebar-pin-port.js';
 import { BookmarkUtils } from '../../bookmark-utils.js';
 
 // Use the actual bookmark-opening workflow and DOM activation helper. Only
@@ -20,6 +22,7 @@ function fixture() {
     };
     globalThis.chrome = {
         tabs: {
+            async get(id) { return structuredClone(tabs.find(t => t.id === id)); },
             async create(properties) {
                 effects.push(['create', structuredClone(properties)]);
                 const tab = { id: 42, title: 'D', ...properties }; tabs.push(tab);
@@ -37,8 +40,10 @@ function fixture() {
                 return structuredClone(tabs.filter(tab => tab.windowId === query.windowId && (!query.active || tab.active)));
             }
         },
-        windows: { async update(...args) { effects.push(['focus-window', ...args]); } },
-        runtime: { async sendMessage(message) {
+        windows: { async get(id) { return { id, type: 'normal', incognito: false }; },
+            async update(...args) { effects.push(['focus-window', ...args]); } },
+        runtime: { id: 'arcify', getURL: path => 'chrome-extension://arcify/' + path,
+            async sendMessage(message) {
             effects.push(['request', structuredClone(message)]); await hooks.assign?.(); return { success: true, spaces: [] };
         } }
     };
@@ -46,7 +51,7 @@ function fixture() {
     const replace = original.replaceWith.bind(original);
     original.replaceWith = element => { replacements.push({ active: element.classList.contains('active') }); replace(element); };
     const context = {
-        spaces: [{ id: 's', spaceBookmarks: [], temporaryTabs: [9] }], activeSpaceId: 's', currentWindow: { id: 10 },
+        spaces: [{ id: 's', bookmarkFolderId: 'root', spaceBookmarks: [], temporaryTabs: [9] }], activeSpaceId: 's', currentWindow: { id: 10 },
         async saveSpaces() { effects.push(['save']); },
         Utils: {
             async setTabNameOverride() { effects.push(['name']); },
@@ -62,6 +67,51 @@ function fixture() {
         },
         activateTabInDOM(id) { highlights.push(id); activateTabInDOM(id); }
     };
+    const nodes = [
+        { id: 'arcify', title: 'Arcify' }, { id: 'root', parentId: 'arcify' },
+        { id: 'd', parentId: 'root', title: 'D', url: 'https://d.test/' }
+    ];
+    chrome.bookmarks = {
+        async get(id) { return structuredClone(nodes.filter(node => node.id === id)); },
+        async search() { return [nodes[0]]; }
+    };
+    const local = {};
+    chrome.storage = { local: {
+        async get(key) { return { [key]: structuredClone(local[key]) }; },
+        async set(update) {
+            if (update.pinnedTabStatesById) await context.Utils.setPinnedTabState(42, update.pinnedTabStatesById[42]);
+            Object.assign(local, structuredClone(update));
+        }
+    } };
+    const store = {
+        spaces: structuredClone(context.spaces), active: { 10: 's' },
+        run: operation => operation(), isGlobalTab: () => false, isTransientTab: () => false, isTransientWindow: () => false,
+        async applyAction(message) {
+            assert.deepEqual(message, { action: 'assign', tabId: 42, spaceId: 's', pinned: true });
+            await hooks.assign?.();
+            store.spaces[0].spaceBookmarks.push(message.tabId);
+            return structuredClone(store.spaces);
+        }
+    };
+    // The worker now owns ordering. Hold its authoritative response in flight
+    // at the old order boundary, after assignment and before row replacement.
+    attachPinPort(store, { tabs, beforeReply: () => hooks.order?.() });
+    async function open() {
+        const coordinator = new RefreshCoordinator({
+            readSpaces: async () => structuredClone(store.spaces),
+            adoptSpaces: async next => { context.spaces = next; },
+            render: async () => true
+        });
+        try {
+            const tab = await BookmarkUtils.openBookmarkAsTab({ title: 'D', url: 'https://d.test/', bookmarkId: 'd' },
+                's', original, context, true);
+            assert.deepEqual(context.spaces[0].spaceBookmarks, [], 'a delayed reply cannot publish an optimistic patch');
+            assert.deepEqual(store.spaces[0].spaceBookmarks, [42], 'the worker persisted exact assignment');
+            coordinator.invalidateRender();
+            await coordinator.drain();
+            return tab;
+        } finally { coordinator.destroy(); }
+    }
     function gate(phase) {
         let release, entered;
         const blocked = new Promise(resolve => { release = resolve; });
@@ -72,7 +122,7 @@ function fixture() {
     return { document, tabs, effects, hooks, highlights, replacements, context, choose, gate,
         active: () => tabs.filter(tab => tab.windowId === 10 && tab.active).map(tab => tab.id),
         highlighted: () => [...document.querySelectorAll('.tab.active, .pinned-favicon.active')].map(row => Number(row.dataset.tabId)),
-        open: () => BookmarkUtils.openBookmarkAsTab({ title: 'D', url: 'https://d.test/', bookmarkId: 'd' }, 's', original, context, true) };
+        open };
 }
 
 test('ordinary bookmark opening activates once at creation and highlights the actual source-window tab', async () => {

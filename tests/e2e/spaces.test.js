@@ -113,6 +113,33 @@ describe('Space Management', () => {
       }
     });
 
+    test('a duplicate Space submission leaves subsequent native Today tabs visible without a sidebar reload', async () => {
+      const page = sidebarPage;
+      await page.bringToFront();
+      const original = await page.$eval('.space.active', space => ({
+        id: space.dataset.spaceId, name: space.querySelector('.space-name').value
+      }));
+      const initialCount = (await getSidebarSpaces(page)).length;
+      await page.click('#addSpaceBtn');
+      await page.type('#newSpaceName', original.name.toUpperCase());
+      await page.click('#createSpaceBtn');
+      await page.waitForFunction(() => document.querySelector('#addSpaceInputContainer .error-popup')?.textContent.includes('already exists'), { polling: 50 });
+      await page.click('#addSpaceBtn');
+      const tabId = await page.evaluate(async () => (await chrome.tabs.create({
+        active: false, url: 'data:text/html,<title>After duplicate Space</title>'
+      })).id);
+      try {
+        await page.waitForFunction(async ({ spaceId, tabId }) => {
+          const { spaces = [] } = await chrome.storage.local.get('spaces');
+          return spaces.filter(s => s.temporaryTabs.includes(tabId)).map(s => s.id).join() === spaceId &&
+            !!document.querySelector(`.space.active[data-space-id="${spaceId}"] .tab[data-tab-id="${tabId}"]`);
+        }, { polling: 50 }, { spaceId: original.id, tabId });
+        expect((await getSidebarSpaces(page)).length).toBe(initialCount);
+      } finally {
+        await page.evaluate(id => chrome.tabs.remove(id), tabId);
+      }
+    });
+
     test('should create a new space', async () => {
       try {
         logTestStep('Creating new space...');

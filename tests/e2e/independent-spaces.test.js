@@ -61,6 +61,7 @@ describe('Independent spaces', () => {
             const response = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' });
             return response.spaces.find(s => s.id === spaceId).temporaryTabs;
         }, setup.spaceId)).toEqual(expectedOrder);
+        await helper.waitForSelector('#syncTabGroups:not([disabled])');
         expect(await helper.$eval('#syncTabGroups', el => el.checked)).toBe(false);
         await helper.$eval('#syncTabGroups', input => input.click());
         await helper.waitForFunction(async ({ tabId, child, expectedOrder }) => {
@@ -70,6 +71,8 @@ describe('Independent spaces', () => {
             return (await chrome.tabGroups.get(a.groupId)).title === 'Independent Work'
                 && members.map(t => t.id).join(',') === expectedOrder.join(',');
         }, { polling: 100 }, { ...setup, child, expectedOrder });
+        await helper.waitForSelector('#syncTabGroups:not([disabled])');
+        expect(await helper.$eval('#syncTabGroups', el => el.checked)).toBe(true);
         await helper.$eval('#syncTabGroups', input => input.click());
         await helper.waitForFunction(async () => !(await chrome.storage.sync.get('syncTabGroups')).syncTabGroups, { polling: 100 });
         await helper.evaluate(() => chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' }));

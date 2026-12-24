@@ -271,6 +271,67 @@ describe('Options Page', () => {
         throw error;
       }
     });
+
+    test('Group Sync changes only its shared key and updates another already-open Settings document', async () => {
+      const other = await openOptionsPage(browser, extensionId);
+      const ready = async page => {
+        await page.waitForSelector('#syncTabGroups:not([disabled])');
+        await page.waitForFunction(() => Boolean(document.getElementById('defaultSpaceName')?.value), { polling: 50 });
+      };
+      const stored = () => optionsPage.evaluate(() => chrome.storage.sync.get(null));
+      const observe = (page, expected) => page.waitForFunction(async expected => {
+        const control = document.getElementById('syncTabGroups');
+        const sync = await chrome.storage.sync.get('syncTabGroups');
+        return control && !control.disabled && control.checked === expected && Boolean(sync.syncTabGroups) === expected;
+      }, { polling: 50 }, expected);
+      await Promise.all([ready(optionsPage), ready(other)]);
+      const identity = page => page.evaluate(async () => {
+        const tab = await chrome.tabs.getCurrent();
+        if (!tab || tab.url !== chrome.runtime.getURL('options.html') || tab.incognito !== false) throw Error('Expected the existing ordinary Settings tab');
+        return { id:tab.id,windowId:tab.windowId,url:tab.url,documentStart:performance.timeOrigin };
+      });
+      const sameDocuments = await Promise.all([identity(optionsPage),identity(other)]);
+      expect(sameDocuments[0].id).not.toBe(sameDocuments[1].id);
+      const assertSameDocuments = async () => expect(await Promise.all([identity(optionsPage),identity(other)])).toEqual(sameDocuments);
+      const before = await stored(), original = Boolean(before.syncTabGroups), chosen = !original;
+      try {
+        await Promise.all([observe(optionsPage, original), observe(other, original)]);
+        await optionsPage.bringToFront();
+        await optionsPage.click('label.toggle-label[for="syncTabGroups"]');
+        await Promise.all([observe(optionsPage, chosen), observe(other, chosen)]);
+        await assertSameDocuments();
+        expect(await stored()).toEqual({ ...before, syncTabGroups: chosen });
+
+        // The other document was open before this choice. Editing a legacy
+        // debug control must not replay its previous Group Sync value.
+        await other.bringToFront();
+        const debug = await other.$eval('#debugLoggingEnabled', input => input.checked);
+        await other.evaluate(() => document.getElementById('debugLoggingEnabled').click());
+        await other.waitForFunction(async expected => (await chrome.storage.sync.get('debugLoggingEnabled')).debugLoggingEnabled === expected,
+          { polling: 50 }, !debug);
+        await Promise.all([observe(optionsPage, chosen), observe(other, chosen)]);
+        await assertSameDocuments();
+        const afterDebug = await stored();
+        expect(afterDebug.syncTabGroups).toBe(chosen);
+
+        await other.click('label.toggle-label[for="syncTabGroups"]');
+        await Promise.all([observe(optionsPage, original), observe(other, original)]);
+        await assertSameDocuments();
+        expect(await stored()).toEqual({ ...afterDebug, syncTabGroups: original });
+      } finally {
+        // Test-only disposable profile: restore exact presence/value of the
+        // two fixture-owned settings without overwriting unrelated keys.
+        await optionsPage.evaluate(async before => {
+          const set = {}, remove = [];
+          for (const key of ['syncTabGroups', 'debugLoggingEnabled']) {
+            if (Object.hasOwn(before, key)) set[key] = before[key]; else remove.push(key);
+          }
+          if (Object.keys(set).length) await chrome.storage.sync.set(set);
+          if (remove.length) await chrome.storage.sync.remove(remove);
+        }, before);
+        await other.close();
+      }
+    });
   });
 
   // ---------------------------------------------------------------------------

@@ -58,6 +58,146 @@ test('same selected pending destination remains eligible', async () => {
 test('remove rejection is uncertain and never retried',async()=>{const f=fixture();f.hooks.remove=id=>{if(id===2)throw Error('API failure')};const r=await f.run();assert.deepEqual(r.completed,[1]);assert.equal(r.uncertain,true);assert.deepEqual(f.removed,[1,2])});
 test('ownership change during last tab read aborts',async()=>{const f=fixture();f.hooks.get=id=>{if(id===1)f.store.active[10]='other'};assert.equal((await f.run()).success,false);assert.deepEqual(f.removed,[])});
 test('duplicate IDs are rejected',async()=>{const f=fixture();f.request.entries.push(f.request.entries[0]);assert.equal((await f.run()).success,false);assert.deepEqual(f.removed,[])});
+
+function todayRowClose() {
+    const f = fixture(), effects = [];
+    f.request.entries = [f.request.entries[0]];
+    Object.assign(f.request, { keepTodayFocus: true, reverseTodayOrder: false });
+    f.tabs.get(1).active = true;
+    f.tabs.set(4, { id: 4, windowId: 10, url: 'https://other.test/' });
+    f.store.spaces.push({ id: 'other', bookmarkFolderId: 'other-root', temporaryTabs: [4], spaceBookmarks: [] });
+    const events = new Set();
+    chrome.tabs.onActivated = { addListener(fn) { events.add(fn); }, removeListener(fn) { events.delete(fn); } };
+    const activate = (tabId, windowId = 10) => {
+        for (const t of f.tabs.values()) if (t.windowId === windowId) t.active = t.id === tabId;
+        for (const fn of events) fn({ tabId, windowId });
+    };
+    chrome.tabs.query = async ({windowId}) => [...f.tabs.values()].filter(t => t.windowId === windowId).map(t => ({...t}));
+    chrome.tabs.update = async (id, change) => {
+        effects.push(['select', id]); assert.deepEqual(change, {active:true});
+        activate(id); await f.hooks.afterSelect?.(); return {...f.tabs.get(id)};
+    };
+    f.hooks.remove = id => {
+        effects.push(['close', id]);
+        if (f.tabs.get(id).active) activate(4); // Model a native successor in the other Space.
+    };
+    return {...f, effects, events, activate};
+}
+
+test('the explicit active Today row close selects its in-Space neighbor before remove', async () => {
+    const f = todayRowClose(); assert.equal((await f.run()).success, true);
+    assert.deepEqual(f.effects, [['select', 3], ['close', 1]]);
+    assert.equal(f.tabs.get(3).active, true); assert.equal(f.events.size, 0);
+});
+
+test('the explicit row close uses displayed next then previous Today rows', async () => {
+    for (const reverse of [false, true]) {
+        const f = todayRowClose(); f.request.reverseTodayOrder = reverse;
+        f.tabs.set(5, {id:5,windowId:10,url:'https://a.test/5'});
+        f.store.spaces[0].temporaryTabs = [5, 1, 3];
+        assert.equal((await f.run()).success, true);
+        assert.deepEqual(f.effects, [['select', reverse ? 5 : 3], ['close', 1]]);
+    }
+});
+
+for (const kind of ['inactive source', 'other window sibling', 'saved split sibling', 'no Today sibling', 'recovered sibling']) {
+    test('leaves native successor untouched for '+kind, async () => {
+        const f = todayRowClose();
+        if (kind === 'inactive source') f.activate(4);
+        if (kind === 'other window sibling') f.tabs.get(3).windowId=20;
+        if (kind === 'saved split sibling') f.tabs.get(3).splitViewId=77;
+        if (kind === 'no Today sibling') f.store.spaces[0].temporaryTabs=[1];
+        if (kind === 'recovered sibling') f.store.recoveryCandidates=new Set([3]);
+        assert.equal((await f.run()).success, true);
+        assert.deepEqual(f.effects, [['close', 1]]);
+        assert.equal(f.events.size, 0);
+    });
+}
+
+function lastTodayRow() {
+    const f = todayRowClose(), url = 'chrome-extension://test/empty-space.html';
+    f.store.spaces[0].temporaryTabs = [1];
+    f.tabs.delete(3);
+    chrome.runtime = { getURL: () => url };
+    chrome.tabs.create = async params => {
+        assert.deepEqual(params, {windowId:10, active:false, url});
+        f.effects.push(['create', 5]);
+        const tab = {id:5,windowId:10,active:false,url};
+        f.tabs.set(5,tab);
+        await f.hooks.afterCreate?.(tab);
+        return {...tab};
+    };
+    return {...f,url};
+}
+
+test('last Today close shows an unowned empty page instead of a different Space', async () => {
+    const f = lastTodayRow();
+    assert.equal((await f.run()).success, true);
+    assert.deepEqual(f.effects,[['create',5],['select',5],['close',1]]);
+    assert.equal(f.tabs.get(5).active,true);
+    assert.equal(f.store.active[10],'s');
+    assert.equal(f.store.spaces.some(s => s.temporaryTabs.includes(5)),false);
+    assert(f.tabs.has(4));
+});
+
+test('last Today close reuses the exact local empty page, not a same-origin lookalike', async () => {
+    const f = lastTodayRow();
+    f.tabs.set(6,{id:6,windowId:10,url:f.url+'?lookalike'});
+    f.tabs.set(7,{id:7,windowId:20,url:f.url});
+    f.tabs.set(8,{id:8,windowId:10,url:f.url});
+    assert.equal((await f.run()).success,true);
+    assert.deepEqual(f.effects,[['select',8],['close',1]]);
+});
+
+test('last Today close without other-Space tabs in the window does not open a helper', async () => {
+    const f=lastTodayRow();
+    f.tabs.get(4).windowId=20;
+    assert.equal((await f.run()).success,true);
+    assert.deepEqual(f.effects,[['close',1]]);
+});
+
+test('failed empty page creation leaves the original tab open', async () => {
+    const f=lastTodayRow();
+    chrome.tabs.create=async()=>{throw Error('No empty page')};
+    assert.equal((await f.run()).success,false);
+    assert.deepEqual(f.effects,[]);
+    assert(f.tabs.has(1));
+});
+
+for (const navigate of [false,true]) test('new activation during empty page creation wins, cleanup respects navigation: '+navigate, async () => {
+    const f=lastTodayRow();
+    f.hooks.afterCreate=tab=>{
+        if(navigate)tab.url='https://elsewhere.test/';
+        f.activate(4);
+    };
+    f.hooks.remove=id=>f.effects.push(['close',id]);
+    assert.equal((await f.run()).success,false);
+    assert.deepEqual(f.effects,navigate?[['create',5]]:[['create',5],['close',5]]);
+    assert(f.tabs.has(1));
+    assert.equal(f.tabs.get(4).active,true);
+});
+
+test('a deliberate switch during validation wins and no tab closes', async () => {
+    const f = todayRowClose();
+    f.hooks.get = id => { if (id === 3) f.activate(4); };
+    assert.equal((await f.run()).success, false);
+    assert.deepEqual(f.effects, []); assert.equal(f.tabs.get(4).active, true); assert.equal(f.events.size, 0);
+});
+
+test('a newer activation during the successor request is not overridden or retried', async () => {
+    const f = todayRowClose(); f.hooks.afterSelect = () => f.activate(4);
+    assert.equal((await f.run()).success, false);
+    assert.deepEqual(f.effects, [['select', 3]]); assert(f.tabs.has(1));
+    assert.equal(f.tabs.get(4).active, true); assert.equal(f.events.size, 0);
+});
+
+test('the new focus policy cannot be requested for a batch or a saved pin', async () => {
+    const f = todayRowClose(); f.request.entries.push({tabId:2,url:f.tabs.get(2).url,bookmarkId:'pin',parentId:'root'});
+    assert.equal((await f.run()).success, false);
+    f.request.entries.shift(); assert.equal((await f.run()).success, false);
+    assert.deepEqual(f.effects, []);
+});
+
 test('sender must be exact sidebar',()=>{let handler;globalThis.chrome={runtime:{id:'x',getURL:p=>`chrome-extension://x/${p}`,onMessage:{addListener:fn=>handler=fn}}};registerSelectedTabClose({});let result;handler({type:'closeSelectedTabs'},{id:'x',url:'https://untrusted.test/'},r=>result=r);assert.equal(result.success,false)});
 test('mixed closed/live pin selection sends only frozen live IDs; clears selection',async()=>{let sent,cleared=0;const statuses=[];const selection={validate:()=>true,clear:()=>cleared++};const close=createSelectedTabClose({sendRequest:async r=>(sent=r,{success:true,completed:[2],uncertain:false}),showStatus:s=>statuses.push(s)});const action=close({windowId:10,spaceId:'s',bookmarkFolderId:'root',entries:[{tabId:null,bookmarkId:'closed'},{tabId:2,url:'https://a.test/2',bookmarkId:'pin',parentId:'root'}]},selection);assert.equal(action.count,1);await action.close();assert.equal(sent.entries.length,1);assert.equal(cleared,1);assert.match(statuses[0],/Saved pins and Favorites are kept/)});
 test('stale UI snapshots do not send',async()=>{let sent=false;const action=createSelectedTabClose({sendRequest:()=>sent=true,showStatus:()=>{}})({entries:[{tabId:1,url:''}]},{validate:()=>false});await action.close();assert.equal(sent,false)});

@@ -188,7 +188,7 @@ export function createBookmarkSelection({ document, getContext, onGesture = () =
     }
     document.addEventListener('click', event => {
         // Dismissing a result is UI housekeeping, not a new selection gesture.
-        if (event.target.closest?.('#tab-context-menu, #folder-context-menu, #favoritesDropNotice')) return;
+        if (event.target.closest?.('#tab-context-menu, #folder-context-menu, #favoritesDropNotice, .saved-folder-preview')) return;
         if (!event.target.closest?.(ROW)) clear();
     }, true);
     document.addEventListener('keydown', event => { if (event.key === 'Escape') clear(); }, true);

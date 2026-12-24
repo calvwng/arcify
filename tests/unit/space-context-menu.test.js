@@ -4,13 +4,15 @@ import { parseHTML } from 'linkedom';
 import { createSpaceContextMenu } from '../../space-context-menu.js';
 import { createSpaceSwitcher } from '../../space-switcher.js';
 import { SPACE_ICONS } from '../../space-icons.js';
+import { createSavedSpaceCopyAction } from '../../saved-space-copy.js';
+import { EditSessionRegistry } from '../../edit-sessions.js';
 
 const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
-function fixture() {
+function fixture({createCopyAction, onFocus}={}) {
     const { window, document } = parseHTML('<html><body><div id="spaces"><div class="space" data-space-id="a"><div class="space-header"><input class="space-name"></div></div><div class="space" data-space-id="b"><div class="space-header"><input class="space-name"></div></div></div><div id="spaceSwitcher"></div><button id="outside"></button></body></html>');
     let focused = document.body;
     Object.defineProperty(document, 'activeElement', { get: () => focused });
-    window.HTMLElement.prototype.focus = function () { focused = this; };
+    window.HTMLElement.prototype.focus = function () { const previous = focused; focused = this; if (previous !== this) onFocus?.(previous, this); };
     window.HTMLElement.prototype.getBoundingClientRect = () => ({ left: 40, right: 180, top: 30, bottom: 60, width: 140, height: 180 });
     window.innerWidth = 300; window.innerHeight = 500;
     const spaces = [{ id: 'a', name: 'Active', color: 'blue' }, { id: 'b', name: 'Inactive', color: 'red' }];
@@ -21,7 +23,7 @@ function fixture() {
     const controller = createSpaceContextMenu({ document, roots: [document.getElementById('spaces'), document.getElementById('spaceSwitcher')], getSpace: id => spaces.find(space => space.id === id),
         async update(id, changes) { writes.push([id, changes]); await writeHook?.(); Object.assign(spaces.find(space => space.id === id), changes); switcher.render(); },
         async newFolder(id, name) { writes.push([id, { folder: name }]); }, remove: id => deletions.push(id),
-        confirm(message) { confirms.push(message); return accept; }, report: message => reports.push(message), isBusy: () => busy });
+        confirm(message) { confirms.push(message); return accept; }, report: message => reports.push(message), isBusy: () => busy, createCopyAction });
     function event(target, type, props = {}) {
         const e = new window.Event(type, { bubbles: true, cancelable: true }); Object.assign(e, { clientX: 280, clientY: 480, ...props }); target.dispatchEvent(e); return e;
     }
@@ -298,4 +300,80 @@ test('failed custom tint saves keep hex text and focus available for correction 
     assert.equal(input.value, '#ffffff'); assert.equal(f.spaces[1].customTint, undefined); assert.equal(input.disabled, false);
     assert.match(f.document.querySelector('.space-editor-status').textContent, /Storage unavailable/);
     f.setHook(null); f.event(input.closest('form'), 'submit'); await settle(); assert.equal(f.spaces[1].customTint, '#ffffff');
+});
+
+test('Space copy menu binds a trusted current header or inactive chip, never selects or writes and stale/scripted controls are inert',async()=>{
+    const captured=[],copied=[];
+    const f=fixture({createCopyAction:(id,originCurrent)=>{captured.push(id);return async()=>{if(originCurrent())copied.push(id);};}});
+    const item=()=>f.document.querySelector('[data-action="copySavedSpaceMarkdown"]');
+    f.event(f.chip('b'),'contextmenu',{isTrusted:false});assert.equal(item(),null);
+    f.event(f.chip('b'),'contextmenu',{isTrusted:true});assert(item());assert.equal(item().getAttribute('role'),'menuitem');
+    const stale=item();f.event(stale,'click',{isTrusted:false});assert.deepEqual(copied,[]);
+    f.event(f.header('a'),'contextmenu',{isTrusted:true});f.event(stale,'click',{isTrusted:true});assert.deepEqual(copied,[]);
+    f.event(item(),'click',{isTrusted:true});await settle();assert.deepEqual(copied,['a']);assert.equal(f.document.activeElement,f.header('a'));
+    f.event(f.chip('b'),'keydown',{key:'F10',shiftKey:true,isTrusted:true});assert(item());
+    f.event(f.document,'keydown',{key:'End'});assert.equal(f.document.activeElement.textContent,'Delete');
+    f.event(f.document,'keydown',{key:'ArrowUp'});assert.equal(f.document.activeElement,item());
+    f.event(item(),'click',{isTrusted:true});await settle();assert.deepEqual(copied,['a','b']);assert.equal(f.document.activeElement,f.chip('b'));
+    f.event(f.chip('b'),'contextmenu',{isTrusted:true});const old=item();f.event(f.document,'keydown',{key:'Escape'});f.event(old,'click',{isTrusted:true});assert.deepEqual(copied,['a','b']);
+    f.event(f.chip('b'),'contextmenu',{isTrusted:true});const detached=item();f.chip('b').remove();f.event(detached,'click',{isTrusted:true});assert.deepEqual(copied,['a','b']);
+    assert.deepEqual(captured,['b','a','b','b','b']);assert.deepEqual(f.activations,[]);assert.deepEqual(f.moves,[]);assert.deepEqual(f.writes,[]);assert.deepEqual(f.deletions,[]);
+});
+
+
+const pendingReceipt=()=>{let release;const promise=new Promise(resolve=>{release=resolve;});return {promise,release};};
+const taskSettled=()=>new Promise(resolve=>setImmediate(resolve));
+function copyFixture({deferRead,deferWrite}={}) {
+    const registry=new EditSessionRegistry(),tree={id:'root-a',parentId:'arcify',title:'Active',children:[{id:'one',parentId:'root-a',title:'Saved',url:'https://saved.invalid/'}]},reads=[],clips=[],notices=[];
+    let f,session,make;
+    f=fixture({createCopyAction:(...args)=>make(...args),onFocus:(previous,next)=>{
+        if(previous===f?.header('a')&&session){const old=session;session=null;void registry.complete(old);}
+        if(next===f?.header('a')&&!session)session=registry.begin('space','a');
+    }});
+    const spaces=f.spaces.map(s=>({...s,bookmarkFolderId:'root-'+s.id}));
+    make=createSavedSpaceCopyAction({getContext:()=>({windowId:7,activeSpaceId:'a',spaces}),ready:()=>!registry.isActive(),normalContext:()=>true,foreground:()=>true,
+        readTree:async id=>{reads.push(id);if(reads.length===1)await deferRead?.promise;return [structuredClone(tree)];},
+        readStoredSpaces:async()=>structuredClone(spaces),readRoots:async()=>[{id:'arcify',title:'Arcify'}],readInverted:async()=>false,
+        observe:()=>({valid:()=>true,stop:()=>{}}),copy:async text=>{assert(!registry.isActive());clips.push(text);await deferWrite?.promise;},showStatus:message=>notices.push(message)});
+    const open=()=>{f.header('a').focus();assert(registry.isActive());f.event(f.header('a'),'contextmenu',{isTrusted:true});const item=f.document.querySelector('[data-action="copySavedSpaceMarkdown"]');assert(item);return item;};
+    const click=item=>{item.focus();f.event(item,'click',{isTrusted:true});};
+    return {...f,open,click,registry,reads,clips,notices};
+}
+
+test('editable active header opens command during its editor session, waits for legitimate blur, then copies and restores exact focus once',async()=>{
+    const read=pendingReceipt(),write=pendingReceipt(),f=copyFixture({deferRead:read,deferWrite:write});
+    const item=f.open();assert(f.registry.isActive());assert.deepEqual(f.reads,[]);assert.notEqual(f.document.activeElement,f.header('a'));
+    await taskSettled();assert.equal(f.registry.isActive(),false);
+    f.click(item);f.click(item);assert.deepEqual(f.reads,['root-a']);assert.equal(f.document.activeElement,item);
+    read.release();await taskSettled();assert.deepEqual(f.reads,['root-a','root-a']);assert.deepEqual(f.clips,['# Active\n\n- [Saved](<https://saved.invalid/>)']);assert.equal(f.document.activeElement,item);assert.equal(f.registry.isActive(),false);
+    write.release();await taskSettled();assert.equal(f.document.querySelector('[role="menu"]'),null);assert.equal(f.document.activeElement,f.header('a'));assert(f.registry.isActive());
+    f.event(item,'click',{isTrusted:true});assert.equal(f.clips.length,1);assert.deepEqual(f.activations,[]);assert.deepEqual(f.moves,[]);assert.deepEqual(f.writes,[]);assert.deepEqual(f.deletions,[]);
+});
+
+test('still-active editor at explicit menu click performs no native reads or clipboard write',async()=>{
+    const f=copyFixture(),item=f.open();assert(f.registry.isActive());f.click(item);await taskSettled();
+    assert.deepEqual(f.reads,[]);assert.deepEqual(f.clips,[]);assert.match(f.notices.at(-1),/Nothing was copied/);assert.equal(f.document.activeElement,f.header('a'));
+});
+
+for(const reason of ['outside','escape','other menu','target detached','control detached','focus moved','new dialog','window blur'])test(`Space copy dismissal by ${reason} invalidates pending reads without late focus theft or clipboard write`,async()=>{
+    const read=pendingReceipt(),f=copyFixture({deferRead:read}),item=f.open();await taskSettled();f.click(item);assert.deepEqual(f.reads,['root-a']);
+    const outside=f.document.getElementById('outside');
+    if(reason==='outside'){f.event(outside,'pointerdown');outside.focus();}
+    if(reason==='escape')f.event(f.document,'keydown',{key:'Escape'});
+    if(reason==='other menu'){f.chip('b').focus();f.event(f.chip('b'),'contextmenu',{isTrusted:true});}
+    if(reason==='target detached'){f.header('a').remove();outside.focus();}
+    if(reason==='control detached'){item.remove();outside.focus();}
+    if(reason==='focus moved')outside.focus();
+    if(reason==='new dialog')f.choose('Rename');
+    if(reason==='window blur'){outside.focus();f.event(f.document.defaultView,'blur');}
+    const focus=f.document.activeElement,otherSurface=f.document.querySelector('[role="dialog"]')|| (reason==='other menu'?f.document.querySelector('[role="menu"]'):null);
+    read.release();await taskSettled();assert.deepEqual(f.clips,[]);assert.match(f.notices.at(-1),/Nothing was copied/);assert.equal(f.document.activeElement,focus);
+    if(otherSurface)assert(otherSurface.isConnected);else assert.equal(f.document.querySelector('[role="menu"]'),null);
+    assert.deepEqual(f.activations,[]);assert.deepEqual(f.moves,[]);assert.deepEqual(f.writes,[]);assert.deepEqual(f.deletions,[]);
+});
+
+test('dismissal after one dispatched clipboard write does not replay it or steal focus when its receipt settles',async()=>{
+    const write=pendingReceipt(),f=copyFixture({deferWrite:write}),item=f.open();await taskSettled();f.click(item);await taskSettled();assert.equal(f.clips.length,1);
+    const outside=f.document.getElementById('outside');f.event(outside,'pointerdown');outside.focus();write.release();await taskSettled();
+    assert.equal(f.clips.length,1);assert.equal(f.document.activeElement,outside);assert.equal(f.document.querySelector('[role="menu"]'),null);
 });

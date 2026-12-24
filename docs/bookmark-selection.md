@@ -62,6 +62,34 @@ The initial batch destination is **Favorites only**. Dropping a selected batch o
 a Space, folder, temporary-tab list or other legacy single-item destination is
 rejected. It must not silently move only the physical row being dragged.
 
+## Find and reveal saved links in a folder
+
+Right-click a saved folder header (or focus it and press Shift+F10) and choose
+**Find in saved folder…**. The search lists supported saved web links from that
+folder and nested folders, in the current saved-pin display order. Type a title,
+URL, folder name, or several search terms. Same-URL bookmarks remain separate
+results and show their folder path and occurrence order. Unsupported items such
+as internal browser pages and saved Split View markers are omitted and counted.
+The search stays local; it does not load page content or search live tab URLs.
+
+Choose a result with the mouse, or Tab to it and press Enter. Arcify checks the
+exact saved folder and current Space again, expands only the selected folder's
+ancestor path, and focuses the existing saved row. **It does not open a page.**
+Activate that row separately with a click or Enter if you want to open or focus
+the page. Only the explicit reveal changes the normal folder-collapse preference;
+it does not move, rename or delete bookmarks, alter Space/tab ownership or
+change Favorites. Escape or Close returns to the original folder header when
+still current; outside dismissal does not move focus. A changed or ambiguous
+folder/Space requires reopening the search; nothing is guessed or retried.
+
+Results are a captured saved-folder snapshot, not a live search index. The first
+100 matching results are shown; narrow the query for more. Very large folders
+are refused rather than partially mistaken for the complete folder. This is an
+explicit search-and-reveal convenience, not an automatic hover preview or direct
+one-click page activation. Tests cover exact duplicate identity, stale and
+cancelled reads, and native pointer/keyboard reveal; browser results are recorded
+separately in CI.
+
 ## Changes and partial failures
 
 The selection freezes exact IDs and source context when dragging starts. A changed,
@@ -118,7 +146,7 @@ and container restrictions were not treated as extension APIs or Arc parity.
 
 ## Dismiss a result message
 
-Use **Dismiss Favorites message** (the × button beside the result) to reclaim the
+Use **Dismiss sidebar message** (the × button beside the result) to reclaim the
 space below Favorites. It is a normal keyboard-focusable button: Tab to it and
 press Enter or Space. Dismissing affects only this sidebar's message; it does not
 remove Favorites, change your selected bookmarks, or retry an operation. A new
