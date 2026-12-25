@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { closeSelectedTabs, registerSelectedTabClose } from '../../selected-tab-close.js';
 import { createSelectedTabClose, createPinnedRowClose, installSelectionCloseKeys } from '../../selected-tab-close-ui.js';
 import { Utils } from '../../utils.js';
+import { SpaceStore } from '../../space-store.js';
 import { parseHTML } from 'linkedom';
 function fixture() {
  const removed=[], hooks={}, bindings={2:{bookmarkId:'pin'}};
@@ -598,4 +599,72 @@ for (const mode of ['layout', 'protected']) test('pin close skips a successor in
     else f.store.favoriteStore = { recovery: { protects: tab => tab.id === 1 } };
     assert.equal((await f.run()).success, true);
     assert.deepEqual(f.effects, [['select', 3], ['close', 2]]);
+});
+
+// Keep the real queue, dispatch and activation handlers. A queued switch
+// cannot update activeSpaces until after close releases the same queue.
+function queuedPinClose(active) {
+    const f = pinnedRowClose();
+    f.request.keepPinnedFocus = true;
+    if (!active) f.activate(1);
+    chrome.storage.local = { get: async () => ({}) };
+    const store = Object.assign(new SpaceStore(), {
+        spaces: f.store.spaces, active: f.store.active, initialize: async () => {},
+        persist: async () => { f.session.activeSpaces = { ...store.active }; }
+    });
+    const queued = [];
+    const activateSpace = (spaceId, windowId = 10) => {
+        queued.push(store.dispatch({ action:'activate', windowId, spaceId }));
+    };
+    return { ...f, queued, activateSpace, run: () => closeSelectedTabs(store, f.request) };
+}
+
+for (const active of [true, false]) for (const stage of ['before queue', 'preflight', 'late switch', 'away and back', 'other window', 'same Space']) {
+    test((active ? 'active' : 'inactive') + ' pin minus observes a queued Space activation at ' + stage, async () => {
+        const f = queuedPinClose(active);
+        const allowed = stage === 'other window' || stage === 'same Space';
+        let sourceReads = 0, selected = false;
+        f.hooks.afterSelect = () => { selected = true; };
+        f.hooks.get = id => { if (id === 2) sourceReads++; };
+        f.hooks.binding = id => {
+            if (id !== 2 || f.queued.length) return;
+            if (stage !== 'preflight' && !(active ? selected : sourceReads === 2)) return;
+            f.activateSpace(stage === 'same Space' ? 's' : 'other', stage === 'other window' ? 11 : 10);
+            if (stage === 'away and back') f.activateSpace('s');
+        };
+        const closing = f.run();
+        if (stage === 'before queue') f.activateSpace('other');
+        const result = await closing;
+        assert(f.queued.length);
+        await Promise.all(f.queued);
+        assert.equal(f.session.activeSpaces[10], allowed || stage === 'away and back' ? 's' : 'other');
+        assert.equal(result.success, allowed);
+        assert.equal(result.uncertain, false);
+        assert.deepEqual(result.completed, allowed ? [2] : []);
+        assert.deepEqual(f.removed, result.completed);
+        assert.equal(f.tabs.has(2), !allowed);
+        assert.equal(selected, active && !['before queue', 'preflight'].includes(stage));
+        assert.deepEqual(f.effects, [...(selected ? [['select', 1]] : []), ...(allowed ? [['close', 2]] : [])]);
+        assert.equal(f.nodes[1].id, 'pin');
+        assert.equal(f.events.size, 0);
+    });
+}
+
+for (const windowId of [10, 11]) test('queued Space activation in window ' + windowId + ' during pin quiet page creation', async () => {
+    const f = queuedPinClose(true);
+    f.tabs.delete(1); f.tabs.delete(3);
+    chrome.runtime = { getURL: name => 'chrome-extension://test/' + name };
+    chrome.tabs.create = async options => {
+        f.effects.push(['create', 5]);
+        f.tabs.set(5, { id:5, ...options });
+        f.activateSpace('other', windowId);
+        return { ...f.tabs.get(5) };
+    };
+    const result = await f.run();
+    await Promise.all(f.queued);
+    assert.equal(result.success, windowId !== 10);
+    assert.deepEqual(f.effects, windowId === 10 ? [['create', 5], ['close', 5]] : [['create', 5], ['select', 5], ['close', 2]]);
+    assert.equal(f.tabs.has(2), windowId === 10);
+    assert.equal(f.tabs.has(5), windowId !== 10);
+    assert.equal(f.events.size, 0);
 });

@@ -849,9 +849,9 @@ export class SpaceStore {
     }
     // A queued activation must be able to veto an older action before its
     // durable ownership write runs. This observation never grants ownership.
-    watchWindowSpace(windowId, spaceId) {
-        const activation = chrome.tabs.onActivated;
-        if (!activation?.addListener || !activation.removeListener) throw new Error('Could not observe the active Space.');
+    watchWindowSpace(windowId, spaceId, { observeNative = true } = {}) {
+        const activation = observeNative ? chrome.tabs.onActivated : null;
+        if (observeNative && (!activation?.addListener || !activation.removeListener)) throw new Error('Could not observe the active Space.');
         let current = true;
         const intent = message => {
             if (message.windowId === windowId && message.spaceId !== spaceId) current = false;
@@ -862,7 +862,7 @@ export class SpaceStore {
                 tabIds(space).filter(id => id === info.tabId).map(() => space.id));
             if (owners.length !== 1 || owners[0] !== spaceId) current = false;
         };
-        activation.addListener(native);
+        activation?.addListener(native);
         const observers = spaceIntentObservers.get(this) || new Set();
         observers.add(intent);
         spaceIntentObservers.set(this, observers);
@@ -870,7 +870,7 @@ export class SpaceStore {
             isCurrent: () => current,
             stop: () => {
                 observers.delete(intent);
-                try { activation.removeListener(native); } catch { /* context closed */ }
+                try { activation?.removeListener(native); } catch { /* context closed */ }
             }
         };
     }

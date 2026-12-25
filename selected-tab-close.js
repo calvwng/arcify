@@ -17,7 +17,7 @@ function inRecovery(store, tabId, windowId) {
 // The final binding read can outlive the tab and bookmark snapshots. Listen
 // across the queue wait, through successor selection and up to remove dispatch.
 // Keep changes to unrelated tabs and unrelated bookmark branches out of scope.
-function observePinClose(request) {
+function observePinClose(store, request) {
     const source = request.entries?.[0];
     const tabs = new Set([source?.tabId]);
     const path = new Set([request.bookmarkFolderId, source?.parentId, source?.bookmarkId]);
@@ -54,13 +54,20 @@ function observePinClose(request) {
             }
         }]
     ];
+    // A queued Space switch cannot reach activeSpaces while this close
+    // holds the queue. Observe dispatch now. The native listener above
+    // accepts only our exact successor, including an unowned quiet page.
+    const route = store.watchWindowSpace?.(request.windowId, request.spaceId, { observeNative: false });
     for (const [event, listener] of guards) event?.addListener(listener);
     return {
         tabs, path,
         allow(id) { intended = id; },
         expectPlaceholder(id, isEmpty) { expectedLoad = (changed, tab) => changed === id && isEmpty(tab); },
-        check() { if (interrupted || [...path].some(id => changedBookmarks.has(id))) throw stale(); },
-        stop() { for (const [event, listener] of guards) event?.removeListener(listener); }
+        check() { if (interrupted || (route && !route.isCurrent()) || [...path].some(id => changedBookmarks.has(id))) throw stale(); },
+        stop() {
+            route?.stop();
+            for (const [event, listener] of guards) event?.removeListener(listener);
+        }
     };
 }
 
@@ -177,7 +184,7 @@ async function selectCloseNeighbor(store, request, source, checkSource, observat
 export async function closeSelectedTabs(store, request) {
     const completed = [];
     let attempted = false;
-    const observation = request?.keepPinnedFocus === true ? observePinClose(request) : null;
+    const observation = request?.keepPinnedFocus === true ? observePinClose(store, request) : null;
     try { return await store.run(async () => {
         if (!request || !integer(request.windowId) || !text(request.spaceId) || !text(request.bookmarkFolderId) ||
             !Array.isArray(request.entries) || !request.entries.length || request.entries.length > 100 ||
