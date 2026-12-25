@@ -65,6 +65,12 @@ export async function recordMoveWindowCleanup(evidence,detail,record) {
     await record(structuredClone(evidence));
 }
 
+// The worker can report a binding before the sidebar replaces its closed row.
+// A right-click freezes that row, so require both IDs before sending input.
+export function livePinMoveSelector(spaceId, bookmarkId, tabId) {
+    return `.space.active[data-space-id="${spaceId}"] .tab[data-bookmark-id="${bookmarkId}"][data-tab-id="${tabId}"]:not(.bookmark-only)`;
+}
+
 export async function exerciseMoveToNewWindow({apiPage,newTabPage,pageForUrl,nativeSidebar,ui,screenshot,snapshot,poll,fixture,arcifyId,record=async()=>{}}) {
     assertTabMenuFixtureEnvironment();
     const nonce=randomBytes(16).toString('hex'),base=`${fixture.base}/tab-menu/${nonce}`;
@@ -125,7 +131,7 @@ export async function exerciseMoveToNewWindow({apiPage,newTabPage,pageForUrl,nat
         const saved=await poll(()=>snapshot(sourceId),s=>Number.isInteger(s.bookmarks.find(b=>b.id===seed.pin.id)?.tabId),'live saved-pin identity');
         const pinId=saved.bookmarks.find(b=>b.id===seed.pin.id).tabId;owned.add(pinId);
         await poll(()=>apiPage.evaluate(id=>chrome.tabs.get(id),pinId),t=>t.status==='complete','saved pin loaded');
-        await move({tab:{id:pinId},page:await pageForUrl(`${base}/pin`),selector:pinSelector,spaceId:space.id,section:'spaceBookmarks',bookmarkId:seed.pin.id});
+        await move({tab:{id:pinId},page:await pageForUrl(`${base}/pin`),selector:livePinMoveSelector(space.id,seed.pin.id,pinId),spaceId:space.id,section:'spaceBookmarks',bookmarkId:seed.pin.id});
         const favorite=await create('away');await assign(favorite.id,space.id);await menu(row(favorite.id));await choose('Add to Favorites');
         const favoriteState=await poll(raw,s=>s.favoriteBindings.some(b=>b.tabId===favorite.id),'saved Favorite promotion');favoriteId=favoriteState.favoriteBindings.find(b=>b.tabId===favorite.id).favoriteId;
         await move({tab:favorite,page:await pageForUrl(`${base}/away`),selector:`.saved-favorite[data-favorite-id="${favoriteId}"]`,favoriteId});
