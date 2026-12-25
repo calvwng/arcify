@@ -40,7 +40,10 @@ export function observePinDeparture(store, removed, added = null) {
     // The first transfer may have finished its binding write while the
     // successor has yet to enter the new Space checkpoint.
     const pending = [...(store.pendingPinReplacements?.values() || [])].find(entry => entry.added === removed);
-    const prior = pending?.record || (!store.initialized && store.snapshotByTab.get(removed));
+    // Even a warm worker can see the new strip before onReplaced, or
+    // withhold a transfer during recovery. The last same-session checkpoint
+    // can still block opening a second copy. It cannot establish ownership.
+    const prior = pending?.record || store.snapshotByTab?.get(removed);
     const pin = previous || priorPin(store, prior);
     if (pin) vetoes.set(added, pin);
 }

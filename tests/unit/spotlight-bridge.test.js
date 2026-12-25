@@ -1877,3 +1877,42 @@ for (const reason of ['new session', 'gone', 'private', 'malformed ID']) {
         assert.deepEqual(mutations, []);
     });
 }
+
+for (const phase of ['during persist', 'after persist', 'source in recovery', 'successor in recovery']) {
+    test('a warm worker retains a veto without transferring a pin when replacing ' + phase, async () => {
+        const store = await makeStore({ install:true });
+        nodes.push({ id:'unrelated', parentId:'folder-a', title:'Other pin', url:getTab(4).url });
+        nodes.find(n => n.id === 'twin-1').url = 'https://edited.test/';
+        const tree = clone(nodes);
+        const replace = () => chrome.tabs.onReplaced.emit(40, 4);
+        if (phase === 'source in recovery') store.recoveryCandidates.add(4);
+        if (phase === 'successor in recovery') store.recoveryCandidates.add(40);
+        getTab(4).id = 40;
+        if (phase === 'during persist' || phase === 'after persist') {
+            // The browser can expose the new ID to a regular refresh before
+            // delivering onReplaced. Ownership of the old ID may be pruned.
+            const read = chrome.storage.local.get;
+            let observed = false;
+            chrome.storage.local.get = async keys => {
+                if (!observed && store.liveTabs.has(40) && Array.isArray(keys) && keys.includes('pinnedTabStatesById')) {
+                    observed = true;
+                    if (phase === 'during persist') replace();
+                }
+                return read(keys);
+            };
+            try { await store.run(() => store.persist()); }
+            finally { chrome.storage.local.get = read; }
+            assert.ok(observed);
+        }
+        if (phase !== 'during persist') replace();
+        await settle(store);
+        await reconcileReplacementPins();
+        const payload = { spaceId:'a', bookmarkId:'twin-1' };
+        assertError(await createSpotlightBridge(store)(request('openBookmark', payload), SENDER), 'STALE_BOOKMARK');
+        assert.deepEqual(mutations, []);
+        assert.deepEqual(nodes, tree);
+        assert.equal(local.pinnedTabStatesById[40], undefined);
+        assert.equal(local.tabNameOverridesById?.[40], undefined);
+        assert.deepEqual(session.spaceUnconfirmedPinReplacements, [{ tabId:40, windowId:1, ...payload }]);
+    });
+}
