@@ -2315,8 +2315,9 @@ for (const start of ['before initialization','after initialization']) {
 
 // Use the real queue and persist a previous browser session. The new strip
 // is different, so the old layout must remain unresolved throughout the open.
-async function savedSplitAfterRestart({ priorUrl = 'about:blank', destinationOverlap = false,
+async function savedSplitAfterRestart(t, { priorUrl = 'about:blank', destinationOverlap = false,
     lateCreation = false, pending = false, queuedChange, duringQuery } = {}) {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     chrome.windows.onRemoved = event();
     chrome.tabs.onAttached = event();
     chrome.tabs.onDetached = event();
@@ -2343,6 +2344,12 @@ async function savedSplitAfterRestart({ priorUrl = 'about:blank', destinationOve
     for (const key of Object.keys(session)) delete session[key];
     tabs = [seed(11, 11, 0, 'about:blank'), seed(12, 11, 1, 'https://after.test/')];
     const store = new SpaceStore();
+    // Finish the debounced split projection and any activation work before
+    // the next test replaces the browser and its storage.
+    t.after(async () => {
+        t.mock.timers.tick(200);
+        await store.chain;
+    });
     store.install();
     await store.dispatch({ action: 'activate', windowId: 11, spaceId: 'a' });
     const tab = id => tabs.find(t => t.id === id);
@@ -2421,8 +2428,8 @@ for (const [name, options] of [
     ['navigation pending', { pending: true }],
     ['late onCreated', { priorUrl: 'https://old.test/', lateCreation: 'split' }],
     ['onCreated during the witness read', { priorUrl: 'https://old.test/', lateCreation: 'query' }]
-]) test('saved split recognizes only the freshly opened panes after restart with ' + name, async () => {
-    const fixture = await savedSplitAfterRestart(options);
+]) test('saved split recognizes only the freshly opened panes after restart with ' + name, async t => {
+    const fixture = await savedSplitAfterRestart(t, options);
     const { store, bookmarkId, activate, list } = fixture;
     const ids = [100, 101];
     assert.deepEqual((await activate()).tabIds, ids);
@@ -2471,8 +2478,8 @@ for (const [name, options] of [
     ['the saved marker changes', { queuedChange: ({ nodes }) => { nodes.at(-1).title = 'Changed'; } }],
     ['the Space changes', { queuedChange: ({ store }) => { store.active[11] = 'b'; } }],
     ['another receipt wins', { queuedChange: () => { session[SPLIT_PIN_SESSION_KEY] = { '11:23': { tabIds: [300, 301] } }; } }]
-]) test('saved split leaves both panes open without claiming them when ' + name, async () => {
-    const fixture = await savedSplitAfterRestart(options);
+]) test('saved split leaves both panes open without claiming them when ' + name, async t => {
+    const fixture = await savedSplitAfterRestart(t, options);
     await assert.rejects(fixture.activate(), /Split View pin or its Space changed/);
     await fixture.store.chain;
     if (options.pending) for (const t of tabs.slice(2)) {
