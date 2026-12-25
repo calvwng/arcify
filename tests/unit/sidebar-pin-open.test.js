@@ -12,6 +12,7 @@ function sidebar() {
     const folder = { id: 'nested', parentId: 'source-root', title: 'Folder' };
     const mark = { id: 'mark', parentId: folder.id, title: 'Exact saved name', url };
     nodes.push(folder, mark);
+    chrome.bookmarks.getChildren = async id => structuredClone(nodes.filter(node => node.parentId === id));
     const port = attachPinPort(store, { tabs });
     const created = [], notices = [];
     const live = { id: 200, windowId: 10, url, active: true, title: 'Page', index: 6, pinned: false, splitViewId: -1, groupId: -1 };
@@ -211,4 +212,71 @@ test('two overlapping requests can only open one copy of the same saved pin', as
     assert(f.pinned());
     assert.deepEqual(f.local.pinnedTabStatesById[200], binding);
     f.clean();
+});
+
+for (const change of ['replacement hold', 'pending while queued', 'pending after window read', 'stale rival', 'moved rival'])
+test('a queued sidebar pin preserves an uncertain original document during ' + change, async () => {
+    const f = sidebar();
+    const rival = f.tabs.find(tab => tab.id === 6);
+    rival.url = 'https://elsewhere.test/';
+    delete f.local.pinnedTabStatesById[6];
+    const route = { windowId:10, spaceId:'source', bookmarkId:'mark' };
+    const original = structuredClone(f.nodes);
+    if (change === 'replacement hold') f.store.unconfirmedPinReplacements = new Map([[64, route]]);
+    if (change === 'pending while queued') {
+        const run = f.store.run.bind(f.store);
+        f.store.run = op => run(() => { rival.pendingUrl = url; return op(); });
+    }
+    if (change === 'pending after window read') {
+        const read = chrome.storage.local.get;
+        chrome.storage.local.get = async key => {
+            const result = await read(key);
+            if (key === 'pinnedTabStatesById') {
+                rival.pendingUrl = url;
+                chrome.tabs.onUpdated.emit(rival.id, { pendingUrl:url }, structuredClone(rival));
+            }
+            return result;
+        };
+    }
+    if (change === 'stale rival') {
+        rival.pendingUrl = url;
+        f.local.pinnedTabStatesById[6] = { bookmarkId:'stale', pinnedUrl:url };
+    }
+    if (change === 'moved rival') {
+        rival.pendingUrl = url;
+        f.local.pinnedTabStatesById[6] = { bookmarkId:'pin', pinnedUrl:url };
+        const get = chrome.bookmarks.getChildren;
+        chrome.bookmarks.getChildren = async id => {
+            const result = await get(id);
+            if (id === 'source-root') chrome.bookmarks.onMoved.emit('pin', { parentId:'target-root' });
+            return result;
+        };
+    }
+    await assert.rejects(f.open(), /changed|replaced|open saved tab/);
+    assert.deepEqual(f.created, []);
+    assert(f.tabs.includes(rival));
+    assert.deepEqual(f.nodes, original);
+    f.clean();
+});
+
+test('unrelated saved pages do not require a full subtree read or a second pin lock', async () => {
+    const f = sidebar();
+    const old = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { configurable:true, value:{ locks:{
+        request(name, action) {
+            assert(!name.startsWith('arcify-open-pin:'));
+            return action();
+        }
+    } } });
+    try {
+        f.tabs.find(tab => tab.id === 6).url = 'https://unrelated.test/';
+        delete f.local.pinnedTabStatesById[6];
+        chrome.bookmarks.getChildren = () => assert.fail('No competing URL, no full tree read');
+        assert.equal((await f.open()).id, f.live.id);
+        assert.equal(f.created.length, 1);
+        f.clean();
+    } finally {
+        if (old) Object.defineProperty(globalThis, 'navigator', old);
+        else delete globalThis.navigator;
+    }
 });

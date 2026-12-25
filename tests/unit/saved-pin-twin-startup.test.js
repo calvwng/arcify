@@ -63,13 +63,13 @@ test('new ambiguity or an exact rebind during waits refuses the originally uniqu
 test('focus-only unresolved row checks exact current window and membership; cannot mutate or focus a rebound/private tab',async()=>{
     const {parseHTML}=await import('linkedom');
     const {createUnresolvedSavedPinRow}=await import('../../unresolved-saved-pin-row.js');
-    const {document}=parseHTML('<main></main>');let listener;
+    const {document}=parseHTML('<div id="spacesList"><div class="space active" data-space-id="s"><main></main></div></div>');let listener;
     const create=document.createElement.bind(document);
     document.createElement=(name)=>{const e=create(name);e.addEventListener=(type,fn)=>{if(type==='click')listener=fn;};return e;};
     const wanted={id:11,windowId:5,incognito:false,pinned:false,url,title:'<b>native only</b>'}, f={t:{...wanted},binding:null},
         actions=[],errors=[],space={id:'s',bookmarkFolderId:'r',spaceBookmarks:[11],temporaryTabs:[]};
     const api={tabs:{get:async()=>f.t,update:async(id,args)=>actions.push([id,args])},
-        storage:{local:{get:async()=>({spaces:[space],pinnedTabStatesById:f.binding?{11:f.binding}:{}})}}};
+        storage:{session:{get:async()=>({activeSpaces:{5:'s'}})},local:{get:async()=>({spaces:[space],pinnedTabStatesById:f.binding?{11:f.binding}:{}})}}};
     const button=createUnresolvedSavedPinRow(document,wanted,{spaceId:'s',folderId:'r',windowId:5,api,onError:e=>errors.push(e)});
     document.querySelector('main').appendChild(button);
     assert.equal(button.type,'button');assert.equal(button.draggable,false);assert.equal(button.querySelector('b'),null);assert(!button.matches('.tab'));
@@ -165,4 +165,102 @@ test('a pending-only exact saved member with a cached name does not abort its en
     assert.deepEqual(new Set(await f.run()),new Set([11,22]));
     assert.deepEqual(f.names,[[22,'B']],'do not write a title for an uncommitted native URL; process the other exact pin');
     assert.deepEqual(f.made,[],'the exact bindings were already correct');
+});
+
+test('a previous saved URL without a bookmark ID can veto a false unique recovery but cannot choose a new bookmark', async () => {
+    const other = 'https://working.invalid/current';
+    const f = setup({ marks: [{ id: 'a', title: 'A', url }, { id: 'b', title: 'B', url: other }],
+        urls: { 22: other }, bindings: { 22: { pinnedUrl: url } } });
+    assert.deepEqual(new Set(await f.run()), new Set([11, 22]));
+    assert.deepEqual(f.made, []);
+    assert.deepEqual(f.names, []);
+    assert.deepEqual(f.saved, { 22: { pinnedUrl: url } });
+});
+
+test('a conflicting prior saved URL arriving during the legacy write cancels inference', async () => {
+    const f = setup({ order: [11], marks: [{ id: 'a', title: 'A', url }] });
+    f.hooks.beforeBinding = () => { f.saved[11] = { pinnedUrl: 'https://different.invalid/' }; };
+    await assert.rejects(f.run(), /changed|ambiguous/);
+    assert.deepEqual(f.made, []);
+    assert.deepEqual(f.names, []);
+});
+
+test('a rival prior URL arriving at the last storage read cannot be overlooked', async () => {
+    const f = setup({ marks: [{ id: 'a', title: 'A', url }], urls: { 22: 'https://working.invalid/current' } });
+    const get = chrome.storage.local.get;
+    chrome.storage.local.get = async keys => {
+        if (keys.length === 2) f.saved[22] = { pinnedUrl: url };
+        return structuredClone(await get(keys));
+    };
+    await assert.rejects(f.run(), /changed|ambiguous/);
+    assert.deepEqual(f.made, []);
+    assert.deepEqual(f.names, []);
+});
+
+for (const identity of ['live', 'stale']) for (const field of ['url', 'pendingUrl', 'pinnedUrl']) {
+    test(`legacy recovery does not bind an unbound URL twin by eliminating a ${identity} ID with competing ${field}`, async () => {
+        const other = 'https://synthetic.invalid/other';
+        const marks = [{ id: 'a', title: 'A', url: url + '?doc=1' }];
+        if (identity === 'live') marks.push({ id: 'b', title: 'B', url: other });
+        const f = setup({ marks, urls: { 11: url + '?doc=2', 22: other },
+            bindings: { 22: { bookmarkId: 'b', pinnedUrl: other } } });
+        const rival = f.tabs.find(tab => tab.id === 22);
+        if (field === 'pinnedUrl') f.saved[22].pinnedUrl = url + '?doc=3';
+        else rival[field] = url + '?doc=3';
+        const before = structuredClone(f.tabs);
+        const kept = await f.run();
+        assert.equal(f.saved[11], undefined);
+        assert.equal(f.saved[22].bookmarkId, 'b');
+        assert.deepEqual(f.names.filter(([id]) => id === 11), []);
+        assert.deepEqual(f.made.filter(([id]) => id === 11), []);
+        assert.deepEqual(new Set(kept), new Set(identity === 'live' ? [11, 22] : [11]));
+        assert.deepEqual(f.tabs, before);
+    });
+}
+
+test('an unrelated exact sibling permits ordinary unique legacy query changes', async () => {
+    const other = 'https://synthetic.invalid/other';
+    const f = setup({
+        marks: [{ id: 'a', title: 'A', url: url + '?original' }, { id: 'b', title: 'B', url: other }],
+        urls: { 11: url + '?current', 22: other }, bindings: { 22: { bookmarkId: 'b', pinnedUrl: other } }
+    });
+    assert.deepEqual(new Set(await f.run()), new Set([11, 22]));
+    assert.deepEqual(f.made, [[11, 'a']]);
+    assert.equal(f.saved[22].bookmarkId, 'b');
+});
+
+test('a pending rival with an exact different ID arriving during a legacy write cancels inference', async () => {
+    const other = 'https://synthetic.invalid/other';
+    const f = setup({ marks: [{ id: 'a', title: 'A', url }, { id: 'b', title: 'B', url: other }],
+        urls: { 22: other }, bindings: { 22: { bookmarkId: 'b', pinnedUrl: other } } });
+    f.hooks.beforeBinding = () => { f.tabs.find(tab => tab.id === 22).pendingUrl = url + '?rival'; };
+    await assert.rejects(f.run(), /changed|ambiguous/);
+    assert.deepEqual(f.made, []); assert.deepEqual(f.names, []);
+});
+
+for (const windowId of [1, 2]) {
+    test('an unresolved replacement in window ' + windowId + ' only vetoes local legacy inference', async () => {
+        const f = setup({ order:[11], marks:[{ id:'a', url }] });
+        chrome.storage.session = { get:async () => ({
+            spaceSession:true,
+            spaceUnconfirmedPinReplacements:[{tabId:22, windowId, spaceId:'home', bookmarkId:'a'}]
+        }) };
+        assert.deepEqual(await f.run(), [11]);
+        assert.deepEqual(f.made, windowId === 1 ? [] : [[11, 'a']]);
+    });
+}
+
+test('a replacement veto arriving during legacy confirmation cancels the write', async () => {
+    const f = setup({ order:[11], marks:[{ id:'a', url }] });
+    const listeners = new Set();
+    chrome.storage.onChanged = { addListener:fn=>listeners.add(fn), removeListener:fn=>listeners.delete(fn) };
+    f.hooks.beforeBinding = () => {
+        for (const listener of listeners) listener({spaceUnconfirmedPinReplacements:{newValue:[
+            {tabId:11, windowId:1, spaceId:'home', bookmarkId:'other'}
+        ]}}, 'session');
+    };
+    await assert.rejects(f.run(), /changed/);
+    assert.deepEqual(f.made, []);
+    assert.deepEqual(f.names, []);
+    assert.equal(listeners.size, 0);
 });

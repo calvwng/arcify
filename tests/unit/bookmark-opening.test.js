@@ -11,7 +11,7 @@ globalThis.document = parseHTML('<html><body></body></html>').document;
 const { activateTabInDOM } = await import('../../domManager.js');
 
 function fixture() {
-    const { document } = parseHTML('<html><body><div id="spacesList"><div class="tab active" data-tab-id="9"></div><div class="tab bookmark-only" data-bookmark-id="d"></div></div><div id="pinnedFavicons"><div class="pinned-favicon" data-tab-id="99"></div></div></body></html>');
+    const { document } = parseHTML('<html><body><div id="spacesList"><div class="space active" data-space-id="s"><div class="tab active" data-tab-id="9"></div><div class="tab bookmark-only" data-bookmark-id="d"></div></div></div><div id="pinnedFavicons"><div class="pinned-favicon" data-tab-id="99"></div></div></body></html>');
     globalThis.document = document;
     const tabs = [{ id: 9, windowId: 10, active: true }, { id: 99, windowId: 20, active: true }];
     const effects = [], hooks = {}, highlights = [], replacements = [];
@@ -85,6 +85,7 @@ function fixture() {
     } };
     const store = {
         spaces: structuredClone(context.spaces), active: { 10: 's' },
+        unconfirmedPinReplacement: () => false,
         run: operation => operation(), isGlobalTab: () => false, isTransientTab: () => false, isTransientWindow: () => false,
         async applyAction(message) {
             assert.deepEqual(message, { action: 'assign', tabId: 42, spaceId: 's', pinned: true });

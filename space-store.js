@@ -7,7 +7,10 @@ import { mergeVisibleOrder } from './sidebar-tabs.js';
 import { normalizeSpaceIcon } from './space-icons.js';
 import { SPACE_COLORS, normalizeCustomTint, normalizeSpaceColor } from './space-colors.js';
 import { createFolder } from './folder-policy.js';
-import { getSpaceBookmarkFolder } from './space-bookmarks.js';
+import { getSpaceBookmarkById, getSpaceBookmarkFolder } from './space-bookmarks.js';
+import { PIN_REPLACEMENTS_KEY, observePinDeparture, restorePinReplacementVetoes, checkpointPinReplacementVetoes } from './saved-pin-replacement-veto.js';
+import { observeStartupPinInputs } from './startup-saved-pin-bindings.js';
+import { isSplitPinUrl } from './split-pin-identity.js';
 import { moveSpace } from './space-order.js';
 import { isStartupLauncherTab, isStartupLauncherUrl } from './startup-launcher-tab.js';
 import { isPracticeUrl } from './tour-practice.js';
@@ -31,6 +34,98 @@ const sections = ['spaceBookmarks', 'temporaryTabs'];
 export const tabIds = space => sections.flatMap(key => space?.[key] || []);
 export const ownerOf = (spaces, tabId) => spaces.find(space => tabIds(space).includes(tabId));
 const clone = value => structuredClone(value);
+
+// A pending native event can checkpoint the new strip before onReplaced
+// reaches the queue. Remember only an exact, previously checkpointed pin.
+// A missing source is eligible only if this store pruned it in the meantime.
+function pendingPinOwner(store, id) {
+    return store.pendingCreations.has(id) || store.provisional.has(id) || store.recoveryCandidates.has(id) ||
+        store.layoutObservedCreations?.has(id) || store.layoutProvisional?.has(id);
+}
+
+function captureReplacedPin(store, added, removed) {
+    const record = store.snapshotByTab?.get(removed), original = store.liveTabs?.get(removed);
+    const space = ownerOf(store.spaces || [], removed);
+    if (!store.initialized || original?.id !== removed || !space || record?.tabId !== removed || record.section !== 'spaceBookmarks' ||
+        record.spaceId !== space.id || !record.windowKey || record.windowKey !== store.windowKeys.get(original.windowId) ||
+        [...store.windowKeys.values()].filter(key => key === record.windowKey).length !== 1 ||
+        !record.pinnedState?.bookmarkId || !record.pinnedState.pinnedUrl || !space.spaceBookmarks.includes(removed) ||
+        !Number.isSafeInteger(added) || added <= 0 || store.liveTabs.has(added) || ownerOf(store.spaces, added) ||
+        store.spaces.flatMap(tabIds).filter(id => id === removed).length !== 1 ||
+        pendingPinOwner(store, removed) || pendingPinOwner(store, added) || new Set(space.spaceBookmarks).size !== space.spaceBookmarks.length) return;
+    const pending = { added, removed, space, original, record, folder:space.bookmarkFolderId,
+        order:[...space.spaceBookmarks], pruned:false };
+    (store.pendingPinReplacements ||= new Map()).set(removed, pending);
+    // A veto only. Never use a replacement notice alone to focus a tab,
+    // restore metadata, or bind a page after startup cleanup removed proof.
+    (store.unconfirmedPinReplacements ||= new Map()).set(added, {
+        windowId:original.windowId, spaceId:space.id, bookmarkId:record.pinnedState.bookmarkId
+    });
+    return pending;
+}
+
+async function transferReplacedPin(store, pending) {
+    const { added, removed, space, folder, order, original, record } = pending;
+    const eligible = tab => tab && !tab.incognito && !tab.pinned && !hasNativeSplit(tab) &&
+        !store.isTransientTab(tab) && !store.isTransientWindow(tab.windowId) && !store.isGlobalTab(tab) &&
+        !store.favoriteStore?.recovery?.protects?.(tab) && !isStartupLauncherTab(tab) &&
+        !pendingPinOwner(store, tab.id);
+    const { bookmarkId, pinnedUrl } = record.pinnedState;
+    if (pending.retired || isSplitPinUrl(pinnedUrl) || typeof bookmarkId !== 'string') return;
+    await Utils._serializePinnedStateOp(async () => {
+        const event = chrome.storage.onChanged;
+        if (!event?.removeListener) return;
+        const changes = observeStartupPinInputs(original.windowId);
+        let changed = false;
+        const invalidate = (delta, area) => {
+            if (area === 'local' && (delta.pinnedTabStatesById || delta[SAVED_MOVE_JOURNAL_KEY]) ||
+                area === 'session' && (delta.spaceSession || delta.spaceWindowKeys || delta.spaceRecoveryCandidates ||
+                    delta.favoriteSession || delta.favoriteRestartRecovery)) changed = true;
+        };
+        event.addListener(invalidate);
+        try {
+            const [bookmark, tabs, roots] = await Promise.all([
+                getSpaceBookmarkById(space, bookmarkId), store.queryTabs({}), chrome.bookmarks.search({ title:'Arcify' })
+            ]);
+            const [local, session] = await Promise.all([
+                chrome.storage.local.get(['spaces', 'pinnedTabStatesById', SAVED_MOVE_JOURNAL_KEY]),
+                chrome.storage.session.get(['spaceSession', 'spaceWindowKeys', 'spaceRecoveryCandidates'])
+            ]);
+            const states = local.pinnedTabStatesById, binding = states?.[removed];
+            const successor = tabs.find(tab => tab.id === added);
+            const expected = pending.pruned ? order.filter(id => id !== removed) : order;
+            const unchanged = spaces => {
+                const owners = spaces.filter(s => s.id === record.spaceId || s.bookmarkFolderId === folder);
+                return owners.length === 1 && owners[0].id === record.spaceId && owners[0].bookmarkFolderId === folder &&
+                    encodeLayout(owners[0].spaceBookmarks) === encodeLayout(expected) &&
+                    !spaces.some(s => tabIds(s).includes(added) || s.temporaryTabs.includes(removed) ||
+                        s !== owners[0] && s.spaceBookmarks.includes(removed));
+            };
+            changes.check();
+            if (changed || roots.filter(node => !node.url).length !== 1 ||
+                store.pendingPinReplacements.get(removed) !== pending || !store.spaces.includes(space) ||
+                !unchanged(store.spaces) || !unchanged(local.spaces) || !eligible(original) || !eligible(successor) ||
+                successor.windowId !== original.windowId || store.windowKeys.get(original.windowId) !== record.windowKey ||
+                [...store.windowKeys.values()].filter(key => key === record.windowKey).length !== 1 ||
+                session.spaceSession !== true || session.spaceWindowKeys?.filter(([id,key]) =>
+                    id === original.windowId || key === record.windowKey).length !== 1 ||
+                !session.spaceWindowKeys.some(([id,key]) => id === original.windowId && key === record.windowKey) ||
+                !Array.isArray(session.spaceRecoveryCandidates) || session.spaceRecoveryCandidates.some(id => id === added || id === removed) ||
+                local[SAVED_MOVE_JOURNAL_KEY] || bookmark?.id !== bookmarkId || bookmark.url !== pinnedUrl ||
+                binding?.bookmarkId !== bookmarkId || binding.pinnedUrl !== pinnedUrl || Object.hasOwn(states, added) ||
+                tabs.some(tab => tab.id === removed || tab.windowId === original.windowId && states[tab.id]?.bookmarkId === bookmarkId)) return;
+            // Native replacement establishes continuity, even after navigation.
+            // The saved URL is only a veto on stale bookmark metadata.
+            states[added] = binding;
+            delete states[removed];
+            await Utils.savePinnedTabStates(states);
+            if (pending.pruned) space.spaceBookmarks.splice(order.indexOf(removed), 0, added);
+            store.snapshotByTab.delete(removed);
+            store.unconfirmedPinReplacements.delete(added);
+        } finally { event.removeListener(invalidate); changes.stop(); }
+    });
+}
+
 const hasRestoreUrl = (queue, tab) => queue.some(record => record.url && (record.url === tab?.url || record.url === tab?.pendingUrl));
 // A historical row may be matched only against its own fresh native fields.
 const sameRestoreTab = (a, b) => a && b && a.id === b.id && a.windowId === b.windowId
@@ -81,6 +176,12 @@ export function applySpacePatch(current, before, after) {
     // A generic metadata/membership patch never reorders surviving spaces.
     // Only the explicit ID-relative reorder action can change their order.
     return result;
+}
+
+const spaceIntentObservers = new WeakMap();
+function noteSpaceActivation(store, message) {
+    invalidateFocusConfirmation(store);
+    spaceIntentObservers.get(store)?.forEach(observe => observe(message));
 }
 
 export class SpaceStore {
@@ -137,7 +238,7 @@ export class SpaceStore {
         await this.readTodayPlacement();
         const data = await chrome.storage.local.get(['spaces', 'spaceModelVersion', 'spaceTabSnapshot', 'spaceWindowSnapshot', 'archivedTabs', 'spaceRankCheckpoint', SPACE_CONTINUITY_KEY, SAVED_MOVE_JOURNAL_KEY, EXPLICIT_TODAY_CHECKPOINT, DURABLE_LAYOUT_KEY]);
         await assertDurableLayoutReadable(data);
-        const session = await chrome.storage.session.get(['spaceSession', 'spaceRestoreQueue', 'activeSpaces', 'restoredTabRanks', 'spaceWindowKeys', 'spaceRestoreWindowKeys', 'spaceRecoveryCandidates', 'spaceSavedMoveSession', 'spaceLegacyCloseEpoch']);
+        const session = await chrome.storage.session.get(['spaceSession', 'spaceRestoreQueue', 'activeSpaces', 'restoredTabRanks', 'spaceWindowKeys', 'spaceRestoreWindowKeys', 'spaceRecoveryCandidates', 'spaceSavedMoveSession', 'spaceLegacyCloseEpoch', PIN_REPLACEMENTS_KEY]);
         this.provisional = new Set();
         this.recoveryCandidates = new Set(session.spaceSession ? session.spaceRecoveryCandidates || [] : []);
         const savedMoveRecovery = await recoverSavedMoveData(this, data, session);
@@ -161,6 +262,7 @@ export class SpaceStore {
         this.active = session.activeSpaces || {};
         this.defaultSpaceName = (await chrome.storage.sync.get('defaultSpaceName')).defaultSpaceName || 'Home';
         let live = await this.refreshLiveTabs();
+        restorePinReplacementVetoes(this, session, live);
         let currentReplay=null;
         if (data.spaceModelVersion !== 2) {
             const idMap = new Map();
@@ -591,8 +693,14 @@ export class SpaceStore {
         catch(error) { if(this.durableLayout || this.layoutWriteFence)this.initialized=false; this.layoutWriteFence=null; throw error; }
     }
     async persistCore({ skipGroupSync = false, beforeWrite = null, savedMove = null, preserveRecoveryQueue = false, explicitLayoutIntentIds = [] } = {}) {
+        // Durable layout reconciliation can release provisional IDs before
+        // the pending native replacement reaches its own queue entry.
+        for (const pending of this.pendingPinReplacements?.values() || []) {
+            if (pendingPinOwner(this, pending.added) || pendingPinOwner(this, pending.removed)) pending.retired = true;
+        }
         const onLayoutPass = beginGroupObservation(this);
         await this.refreshLiveTabs();
+        if (this.unconfirmedPinReplacements?.size || this.savedPinVetoes?.length) await checkpointPinReplacementVetoes(this);
         const tabs = this.liveTabs;
         await stageDurableExhaustion(this,[...tabs.values()]);
         const promotedCreations=[];
@@ -645,6 +753,8 @@ export class SpaceStore {
         for (const space of this.spaces) for (const section of sections) {
             space[section] = [...new Set(space[section])].filter(id => {
                 if (!tabs.has(id)) {
+                    const replacement = this.pendingPinReplacements?.get(id);
+                    if (replacement?.space === space && section === 'spaceBookmarks') replacement.pruned = true;
                     if (this.privateTabIds?.has(id)) this.snapshotByTab.delete(id);
                     return false;
                 }
@@ -740,8 +850,39 @@ export class SpaceStore {
         }); }
         catch (error) { console.warn('Tab group sync deferred:', error); }
     }
+    // A queued activation must be able to veto an older action before its
+    // durable ownership write runs. This observation never grants ownership.
+    watchWindowSpace(windowId, spaceId, { observeNative = true } = {}) {
+        const activation = observeNative ? chrome.tabs.onActivated : null;
+        if (observeNative && (!activation?.addListener || !activation.removeListener)) throw new Error('Could not observe the active Space.');
+        let current = true;
+        const intent = message => {
+            if (message.windowId === windowId && message.spaceId !== spaceId) current = false;
+        };
+        const native = info => {
+            if (info.windowId !== windowId || !current) return;
+            const owners = (this.spaces || []).flatMap(space =>
+                tabIds(space).filter(id => id === info.tabId).map(() => space.id));
+            if (owners.length !== 1 || owners[0] !== spaceId) current = false;
+        };
+        activation?.addListener(native);
+        const observers = spaceIntentObservers.get(this) || new Set();
+        observers.add(intent);
+        spaceIntentObservers.set(this, observers);
+        return {
+            isCurrent: () => current,
+            stop: () => {
+                observers.delete(intent);
+                try { activation?.removeListener(native); } catch { /* context closed */ }
+            }
+        };
+    }
+    unconfirmedPinReplacement({ windowId, spaceId, bookmarkId }) {
+        return [...(this.unconfirmedPinReplacements?.values() || [])].some(pin =>
+            pin.windowId === windowId && pin.spaceId === spaceId && pin.bookmarkId === bookmarkId);
+    }
     async dispatch(message) {
-        if (message.action === 'activate') invalidateFocusConfirmation(this);
+        if (message.action === 'activate') noteSpaceActivation(this, message);
         return this.run(() => this.applyAction(message));
     }
     // Internal only: callers already holding run() may compose the existing operations.
@@ -752,6 +893,9 @@ export class SpaceStore {
         switch (message.action) {
             case 'get':
                 if (await this.discoverBookmarkSpaces()) await this.persist();
+                if (message.openingPin && this.unconfirmedPinReplacement(message.openingPin)) {
+                    throw new Error('An open tab was replaced. Check the original tab before opening this pin.');
+                }
                 break;
             case 'reconcilePins': {
                 // Startup's legacy matcher releases the cross-document barrier
@@ -814,7 +958,7 @@ export class SpaceStore {
                 this.spaces = moveSpace(this.spaces, message);
                 break;
             case 'activate':
-                invalidateFocusConfirmation(this);
+                noteSpaceActivation(this, message);
                 if (!this.isTransientWindow(message.windowId)) this.active[message.windowId] = message.spaceId;
                 break;
             case 'clean':
@@ -1011,6 +1155,7 @@ export class SpaceStore {
             if (change.url || change.pinned !== undefined || settling) handle(() => trackCurrent(id));
         });
         chrome.tabs.onRemoved.addListener((id, info) => {
+            observePinDeparture(this, id);
             this.invalidateRestoreView();
             invalidateDurableCloseEvidence(this,id);
             observeDurableIndividualClose(this,id,info);
@@ -1062,6 +1207,8 @@ export class SpaceStore {
             });
         });
         chrome.tabs.onReplaced.addListener((added, removed) => {
+            observePinDeparture(this, removed, added);
+            const pending = captureReplacedPin(this, added, removed);
             pendingCloseViews.delete(removed);
             this.invalidateRestoreView();
             invalidateDurableCloseEvidence(this,added,removed);
@@ -1081,6 +1228,7 @@ export class SpaceStore {
                     this.liveTabs.delete(removed);
                     return;
                 }
+                if (pending) await transferReplacedPin(this, pending).catch(console.error);
                 for (const ids of [this.provisional, this.recoveryCandidates]) {
                     if (ids.delete(removed)) ids.add(added);
                 }
@@ -1088,6 +1236,8 @@ export class SpaceStore {
                     for (const key of sections) space[key] = space[key].map(id => id === removed ? added : id);
                     if (space.lastTab === removed) space.lastTab = added;
                 }
+            }).finally(() => {
+                if (pending && this.pendingPinReplacements.get(removed) === pending) this.pendingPinReplacements.delete(removed);
             });
         });
         chrome.tabs.onActivated.addListener(info => handle(() => {

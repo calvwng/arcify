@@ -29,6 +29,13 @@ export function registerStartupPrompt(browser = globalThis.chrome, {
     const observedActive = new Map();
     const observedNavigation = new Map();
     const navigationBeforeCapture = new Set();
+    const departedTabsBeforeCapture = new Set();
+    const removedWindowsBeforeCapture = new Set();
+    const observeDeparture = (id, candidateKey, beforeCapture) => {
+        if (!observing) return;
+        if (!candidate) beforeCapture.add(id);
+        else if (id === candidate[candidateKey]) changed = true;
+    };
     // Session restoration can announce the current URL without navigating away.
     // Keep every distinct URL so a genuine away-and-back change still cancels.
     const navigationChanged = value => value && [...(observedNavigation.get(value.tabId) || [])]
@@ -48,6 +55,12 @@ export function registerStartupPrompt(browser = globalThis.chrome, {
         candidate = value;
         if (!candidate) return;
         capturedAt = now();
+        // A matching later snapshot cannot erase an observed departure. In
+        // particular, moving the same tab away and back can leave the same ID.
+        if (departedTabsBeforeCapture.has(candidate.tabId) || removedWindowsBeforeCapture.has(candidate.windowId))
+            changed = true;
+        departedTabsBeforeCapture.clear();
+        removedWindowsBeforeCapture.clear();
         // The first eligible snapshot is the opted-in startup baseline. A matching
         // URL announcement may be session restore or immediate user navigation;
         // the API cannot distinguish those. Reconcile once, never rebaseline.
@@ -62,7 +75,7 @@ export function registerStartupPrompt(browser = globalThis.chrome, {
         observedFocus = id;
         if (candidate && id !== candidate.windowId) changed = true;
     });
-    browser.windows.onRemoved.addListener(id => { if (id === candidate?.windowId) changed = true; });
+    browser.windows.onRemoved.addListener(id => observeDeparture(id, 'windowId', removedWindowsBeforeCapture));
     browser.tabs.onActivated.addListener(value => {
         if (!observing) return;
         if (observedActive.has(value.windowId) && observedActive.get(value.windowId) !== value.tabId) changed = true;
@@ -79,9 +92,10 @@ export function registerStartupPrompt(browser = globalThis.chrome, {
         observedNavigation.set(id, urls);
         if (id === candidate?.tabId && navigationChanged(candidate)) changed = true;
     });
-    browser.tabs.onRemoved.addListener(id => { if (id === candidate?.tabId) changed = true; });
-    browser.tabs.onDetached.addListener(id => { if (id === candidate?.tabId) changed = true; });
-    browser.tabs.onReplaced.addListener((added, removed) => { if (removed === candidate?.tabId) changed = true; });
+    const observeTabDeparture = id => observeDeparture(id, 'tabId', departedTabsBeforeCapture);
+    browser.tabs.onRemoved.addListener(observeTabDeparture);
+    browser.tabs.onDetached.addListener(observeTabDeparture);
+    browser.tabs.onReplaced.addListener((_added, removed) => observeTabDeparture(removed));
     browser.storage.onChanged?.addListener((changes, area) => {
         if (observing && area === 'sync' && Object.hasOwn(changes, STARTUP_PROMPT_SETTING)
             && changes[STARTUP_PROMPT_SETTING].newValue !== true) changed = true;
@@ -138,6 +152,8 @@ export function registerStartupPrompt(browser = globalThis.chrome, {
             beganAt = now();
             running = run(beganAt).catch(error => { reason = 'error'; reportError(error); }).finally(async () => {
                 observing = false;
+                departedTabsBeforeCapture.clear();
+                removedWindowsBeforeCapture.clear();
                 const diagnostic = { version: 2, capturedAt: now(), phase, reason, elapsedMs: now() - beganAt,
                     initialNavigationAccepted, initialNavigationConflict,
                     candidateFound: Boolean(candidate), captureElapsedMs: capturedAt === undefined ? null : capturedAt - beganAt, changed, navigationBeforeCapture: Boolean(candidate && navigationBeforeCapture.has(candidate.tabId)), navigationObserved: Boolean(candidate && observedNavigation.has(candidate.tabId)),

@@ -1,3 +1,5 @@
+import { sameFocusValue } from './split-focus-value.js';
+
 export const FOCUS_CONFIRMATION_DELAY_MS = 300;
 export const FOCUS_CONFIRMATION_DEADLINE_MS = 1100;
 const pending = new WeakMap(), intents = new WeakMap();
@@ -23,7 +25,7 @@ export function watchFocusConfirmation(store, request, target) {
         if(area!=='session')return;
         const active=changes.activeSpaces, receipts=changes.splitPinFocusLinksV1;
         if(active&&active.oldValue?.[scope.windowId]!==active.newValue?.[scope.windowId])close();
-        if(receipts&&JSON.stringify(receipts.oldValue?.[receiptKey])!==JSON.stringify(receipts.newValue?.[receiptKey]))close();
+        if(receipts&&!sameFocusValue(receipts.oldValue?.[receiptKey],receipts.newValue?.[receiptKey]))close();
     };
     function close() {
         if(!current)return;

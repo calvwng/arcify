@@ -10,6 +10,8 @@ import { createSidebarNewTabLauncher } from './sidebar-new-tab-launch.js';
 import { isStartupLauncherTab } from './startup-launcher-tab.js';
 import { ownerOf, tabIds } from './space-store.js';
 import { getSpaceBookmarkById, getSpaceBookmarkTree } from './space-bookmarks.js';
+import { assertSavedMoveSettled } from './saved-move-lock.js';
+import { existingSavedPin, observeLivePinFocus, observePinIntent, withSavedPinOpen } from './saved-pin-open.js';
 import { Utils } from './utils.js';
 import { projectTabTitle } from './tab-title-projection.js';
 import { normalizeBrowserPageUrl } from './browser-page-url.js';
@@ -94,7 +96,7 @@ async function readBridgeSnapshot(store, windowId, sharedToday = false) {
 }
 
 // Use the same activate/assign operations as the sidebar; never replace stored spaces.
-export async function runBridgeAction(store, request, snapshot, { beforeMutation = async () => {} } = {}) {
+export async function runBridgeAction(store, request, snapshot, { beforeMutation = async () => {}, pinIntent } = {}) {
     const { command, windowId } = request;
     if (command === 'openSharedToday') return openSharedToday(store, { ...request, id: request.tabId }, { beforeMutation });
     if (store.isTransientWindow?.(windowId)) throw bridgeError('INVALID_WINDOW', 'Use Open in Space from the Little Arc control tab.');
@@ -154,18 +156,63 @@ export async function runBridgeAction(store, request, snapshot, { beforeMutation
         return { tabId: tab.id };
     }
     const space = findSpace(spaceId);
-    let bookmark;
-    if (command === 'openBookmark') {
+    if (command !== 'openBookmark') return create();
+    const intent = pinIntent || observePinIntent(windowId, store.watchWindowSpace(windowId, spaceId));
+    return withSavedPinOpen(windowId, request.bookmarkId, async check => {
+        await assertSavedMoveSettled();
         const stored = store.spaces.find(s => s.id === spaceId);
-        bookmark = await getSpaceBookmarkById(stored, request.bookmarkId);
+        const path = new Set();
+        const bookmark = await getSpaceBookmarkById(stored, request.bookmarkId, path);
         if (!bookmark) throw bridgeError('STALE_BOOKMARK', 'This bookmark no longer belongs to this space.');
         if (!isSafeUrl(bookmark.url)) throw bridgeError('UNSUPPORTED_URL', 'This bookmark URL cannot be opened through Spotlight.');
-        const bindings = await Utils.getPinnedTabStates();
-        const existing = space.pinnedTabIds.find(id => String(bindings[id]?.bookmarkId) === String(bookmark.id));
-        if (existing) {
-            await beforeMutation();
-            await store.applyAction({ action: 'activate', windowId, spaceId });
-            return { tabId: await focus(existing) };
+        // A result snapshot can predate a panel opening or a native attachment.
+        // Read the current strip including pending URLs before the final guard.
+        const [bindings, tabs] = await Promise.all([Utils.getPinnedTabStates(), store.queryTabs({ windowId })]);
+        let existing;
+        try {
+            existing = await existingSavedPin({ spaceId, folderId: space.bookmarkFolderId, windowId, bookmark,
+                spaces: store.spaces, tabs, bindings });
+        } catch (error) {
+            throw bridgeError('STALE_BOOKMARK', error.message);
+        }
+        if (existing !== null) {
+            check();
+            const previousSpace = store.active[windowId], windowKey = store.windowKeys?.get(windowId);
+            let activated = false;
+            const watch = observeLivePinFocus({ windowId, spaceId, folderId:space.bookmarkFolderId,
+                tabId:existing, bookmarkId:bookmark.id, path, intent });
+            const verify = (tab, binding, expectedSpace) => {
+                if (!watch.valid(tab, binding, store.spaces) || store.active[windowId] !== expectedSpace ||
+                    store.isTransientWindow?.(windowId) || store.isGlobalTab(tab) || store.isTransientTab(tab) ||
+                    store.windowKeys?.get(windowId) !== windowKey || store.layoutProvisional?.has(existing) ||
+                    store.layoutObservedCreations?.has(existing) || store.favoriteStore?.recovery?.protects?.(tab) ||
+                    store.provisional?.has(existing) || store.recoveryCandidates?.has(existing) || isStartupLauncherTab(tab))
+                    throw bridgeError('STALE_BOOKMARK', activated
+                        ? 'The tab was activated, but the saved pin or window changed. Check the current window.'
+                        : 'The saved tab changed. Refresh Spotlight.');
+            };
+            const read = () => Promise.all([chrome.tabs.get(existing), Utils.getPinnedTabState(existing), watch.refreshSession()]);
+            try {
+                // Preserve pairing as the final awaited authority before each
+                // dispatch. Native events during that check retire the request.
+                await watch.refreshSession(false);
+                await beforeMutation();
+                verify(tabs.find(tab => tab.id === existing), bindings[existing], previousSpace);
+                watch.switching();
+                await store.applyAction({ action: 'activate', windowId, spaceId });
+                const [tab, binding] = await read();
+                await beforeMutation();
+                verify(tab, binding, spaceId);
+                watch.activating();
+                const focused = await chrome.tabs.update(existing, { active:true });
+                activated = focused?.id === existing && focused.active === true;
+                verify(focused, binding, spaceId);
+                const [active, latest] = await read();
+                await beforeMutation();
+                verify(active, latest, spaceId);
+                await chrome.windows.update(windowId, { focused:true });
+                return { tabId:existing };
+            } finally { watch.stop(); }
         }
         // Helium's native alias handling can drop a WebUI path on navigation.
         // Do not reinterpret a saved pin's URL or binding to compensate. A live
@@ -177,27 +224,39 @@ export async function runBridgeAction(store, request, snapshot, { beforeMutation
                 throw bridgeError('UNSUPPORTED_URL', 'This saved Helium browser-page path cannot be reopened safely. Use its chrome:// address in the bookmark, or enter the address directly in Spotlight.');
             }
         }
-    }
-    // Create inactive first so the onActivated event cannot select an incidental opener's space.
-    await beforeMutation();
-    const url = bookmark ? bookmark.url : normalizeBrowserPageUrl(request.url) ?? request.url;
-    const tab = await chrome.tabs.create({ windowId, url, active: false });
-    if (bookmark) {
-        // Initialize the same exact-bookmark metadata as sidebar reopening before
-        // publishing membership, so the first rendered row retains its saved name.
-        if (bookmark.title && tab.title !== bookmark.title) {
-            await Utils.setTabNameOverride(tab.id, bookmark.url, bookmark.title);
+        return create(bookmark, check);
+    }).finally(() => { if (!pinIntent) intent.stop(); });
+
+    async function create(bookmark, check) {
+        // Create inactive first so the onActivated event cannot select an incidental opener's space.
+        await beforeMutation();
+        check?.();
+        if (bookmark && store.unconfirmedPinReplacement?.(request)) {
+            throw bridgeError('STALE_BOOKMARK', 'An open tab was replaced. Check the original tab before opening this pin.');
         }
-        await Utils.setPinnedTabState(tab.id, { bookmarkId: bookmark.id, pinnedUrl: bookmark.url });
+        const url = bookmark ? bookmark.url : normalizeBrowserPageUrl(request.url) ?? request.url;
+        const tab = await chrome.tabs.create({ windowId, url, active: false });
+        if (bookmark) {
+            // Initialize the same exact-bookmark metadata as sidebar reopening before
+            // publishing membership, so the first rendered row retains its saved name.
+            if (bookmark.title && tab.title !== bookmark.title) {
+                await Utils.setTabNameOverride(tab.id, bookmark.url, bookmark.title);
+            }
+            await Utils.setPinnedTabState(tab.id, { bookmarkId: bookmark.id, pinnedUrl: bookmark.url });
+        }
+        await store.applyAction({ action: 'assign', tabId: tab.id, spaceId, pinned: Boolean(bookmark), ...(!bookmark ? { newTodayTab: true } : {}) });
+        await store.applyAction({ action: 'activate', windowId, spaceId });
+        return { tabId: await focus(tab.id) };
     }
-    await store.applyAction({ action: 'assign', tabId: tab.id, spaceId, pinned: Boolean(bookmark), ...(!bookmark ? { newTodayTab: true } : {}) });
-    await store.applyAction({ action: 'activate', windowId, spaceId });
-    return { tabId: await focus(tab.id) };
 }
 
 export function createSpotlightBridge(store, archiveActions = new SpotlightArchiveActions(store)) {
     let chain = Promise.resolve();
-    const handle = async (request, sender, routedGuard, helperGuard) => {
+    const handle = async (request, sender, routedGuard, helperGuard, startPinIntent) => {
+        // Observe only while this request holds the bridge queue. An event
+        // during pairing can veto a later focus, never authorize a request.
+        const pinIntent = request?.command === 'openBookmark' && isWindowId(request.windowId) && store.watchWindowSpace
+            ? startPinIntent() : null;
         const initialPairing = await chrome.storage.local.get([PEER_KEY, PAIRING_GENERATION_KEY]);
         const peerId = initialPairing[PEER_KEY], generation = initialPairing[PAIRING_GENERATION_KEY];
         const checkPairing = async () => {
@@ -295,7 +354,7 @@ export function createSpotlightBridge(store, archiveActions = new SpotlightArchi
             const beforeMutation = async () => { await requireFeatures(); await helperGuard?.check(peerId); await checkPairing(); helperGuard?.assert(); };
             await beforeMutation();
             return folderAction ? (request.command === 'moveSavedFolderToSpace' ? runFolderMove(store, request, { beforeMutation }) : runFolderAction(store, request, { beforeMutation })) : routedAction ? runRoutedOpen(store, request, routedGuard, { beforeMutation, peerId }) : splitAction ? runSplitAction(store, request, { beforeMutation }) : archiveAction ? archiveActions.reopenUnlocked(request, { peerId, pairingGeneration: generation ?? null, beforeMutation }) : navigation ? runSpaceNavigation(store, request, { beforeMutation }) : tabAction ? runTabAction(store, request, { beforeMutation }) : spaceAction ? runSpaceAction(store, request, { beforeMutation })
-                : runBridgeAction(store, request, snapshot, { beforeMutation });
+                : runBridgeAction(store, request, snapshot, { beforeMutation, pinIntent });
         });
         if (contextualAction) {
             // Record a confirmed commit before the ancillary UI snapshot. Never
@@ -331,7 +390,13 @@ export function createSpotlightBridge(store, archiveActions = new SpotlightArchi
                 routedGuard = captureRoutedOpenSource(store, request);
             }
         } catch (error) { return Promise.resolve(responseFor(request, 'arcify', {ok:false,error:{code:error.code || 'FAILED',message:error.message}})); }
-        const pending = chain.then(() => handle(request, sender, routedGuard, helperGuard)).finally(() => { routedGuard?.dispose(); helperGuard?.dispose(); });
+        let pinIntent;
+        const startPinIntent = () => {
+            pinIntent = observePinIntent(request.windowId, store.watchWindowSpace(request.windowId, request.spaceId));
+            return pinIntent;
+        };
+        const pending = chain.then(() => handle(request, sender, routedGuard, helperGuard, startPinIntent))
+            .finally(() => { pinIntent?.stop(); routedGuard?.dispose(); helperGuard?.dispose(); });
         chain = pending.catch(() => {});
         return pending.catch(error => responseFor(request, 'arcify', { ok: false,
             error: { code: error.code || 'FAILED', message: error.message || 'Arcify request failed.' } }));

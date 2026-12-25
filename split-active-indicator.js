@@ -1,16 +1,27 @@
 // Separate visual/accessibility state: .active and splitLive have other
 // callers and may influence tab operations, menus, or Today representation.
-export function applyActiveLinkedSplitIndicator(root, bookmarkId) {
+export function applyActiveLinkedSplitIndicator(root, bookmarkId, live = false) {
     for (const row of root.querySelectorAll('.split-pin-current')) {
         row.classList.remove('split-pin-current');
         row.removeAttribute('aria-current');
     }
     if (typeof bookmarkId !== 'string' || !bookmarkId) return;
     const rows = [...root.querySelectorAll('.split-pin.bookmark-only')]
-        .filter(row => row.dataset.bookmarkId === bookmarkId && row.dataset.splitLive === 'false');
-    if (rows.length !== 1) return;
-    rows[0].classList.add('split-pin-current');
-    rows[0].setAttribute('aria-current','true');
+        .filter(row => row.dataset.bookmarkId === bookmarkId);
+    if (rows.length !== 1 || rows[0].dataset.splitLive !== String(live)) return;
+    // Live pairs suppress both Today rows. Keep a visible indication on the
+    // outermost collapsed folder without moving a bookmark or changing actions.
+    let target = rows[0];
+    if (live) {
+        for (let node = target.parentElement; node && node !== root; node = node.parentElement) {
+            if (node.matches('.folder-content.collapsed')) {
+                target = node.parentElement.querySelector(':scope > .folder-header');
+                if (!target) return;
+            }
+        }
+    }
+    target.classList.add('split-pin-current');
+    target.setAttribute('aria-current','true');
 }
 
 export function linkedSplitBookmarkForPane(indicators, paneId) {

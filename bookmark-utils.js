@@ -1,5 +1,6 @@
 import { isSplitPinUrl } from './split-pin-identity.js';
 import { getSpaceTabs, spaceRequest } from './space-client.js';
+import { PIN_REPLACEMENTS_KEY, readPinReplacementVetoes } from './saved-pin-replacement-veto.js';
 import { observeStartupPinInputs, planStartupPins, startupSavedBookmarks } from './startup-saved-pin-bindings.js';
 /**
  * Bookmark Utils - Consolidated bookmark operations for Arcify Chrome Extension
@@ -236,7 +237,8 @@ export const BookmarkUtils = {
         try {
             const read = async () => {
                 fence.check();
-                const [native,local]=await Promise.all([chrome.tabs.query({}),
+                const [native,session,local]=await Promise.all([chrome.tabs.query({}),
+                    chrome.storage.session?.get(['spaceSession', PIN_REPLACEMENTS_KEY]),
                     chrome.storage.local.get(['spaces','pinnedTabStatesById','tabNameOverridesById'])]);
                 const spaces=local.spaces||[], owners=spaces.filter(s=>s.id===spaceId);
                 if(owners.length!==1||(owners[0].bookmarkFolderId&&owners[0].bookmarkFolderId!==folder.id))
@@ -250,17 +252,21 @@ export const BookmarkUtils = {
                     for(const id of list||[])if(candidateIds.has(id))counts.set(id,(counts.get(id)||0)+1);
                 if(tabs.some(t=>counts.get(t.id)!==1))throw Error('Saved tab ownership changed or is ambiguous.');
                 fence.check();
-                return {bookmarks,tabs,spaces,states:local.pinnedTabStatesById||{},names:local.tabNameOverridesById||{},claimed,key:getUrlKey||undefined};
+                const replacements=readPinReplacementVetoes(session);
+                const blockedBookmarks=new Set([...replacements.values()].filter(pin=>pin.spaceId===spaceId&&
+                    (windowId===null||pin.windowId===windowId)).map(pin=>pin.bookmarkId));
+                return {bookmarks,tabs,spaces,replacements,blockedBookmarks,states:local.pinnedTabStatesById||{},names:local.tabNameOverridesById||{},claimed,key:getUrlKey||undefined};
             };
             const initial=await read(),{matches,retained}=planStartupPins(initial),keep=new Set(retained);
             const layout=rows=>(rows||[]).map(s=>[s.id,s.bookmarkFolderId,s.spaceBookmarks,s.temporaryTabs]);
             for(const {tab,mark,kind} of matches) {
                 const validate=async(forAlias=false)=>{
-                    const fresh=await read(), binding=fresh.states[tab.id]?.bookmarkId;
+                    const fresh=await read(), observed=fresh.states, binding=observed[tab.id]?.bookmarkId;
                     if((kind==='exact'||forAlias&&setPinnedTabState)?binding!==mark.id:binding&&binding!==mark.id)
                         throw Error('Saved pin binding changed during recovery.');
-                    if(kind==='legacy') {
-                        // The binding just written cannot validate itself.
+                    if(kind==='legacy'&&binding) {
+                        // The binding just written cannot validate itself. Before
+                        // writing, keep any prior saved URL as contrary evidence.
                         fresh.states={...fresh.states};delete fresh.states[tab.id];
                     }
                     const next=planStartupPins(fresh).matches.find(m=>m.kind===kind&&m.tab.id===tab.id&&m.mark.id===mark.id);
@@ -270,7 +276,11 @@ export const BookmarkUtils = {
                     // Verify the final snapshot without mistaking last-focus or our own alias write for a role change.
                     const final=await chrome.storage.local.get(['spaces','pinnedTabStatesById']);
                     if(JSON.stringify(layout(final.spaces))!==JSON.stringify(layout(fresh.spaces))
-                        ||fresh.tabs.some(t=>(final.pinnedTabStatesById?.[t.id]?.bookmarkId||null)!==(t.id===tab.id?binding||null:fresh.states[t.id]?.bookmarkId||null)))
+                        ||fresh.tabs.some(t=>{
+                            const current=final.pinnedTabStatesById?.[t.id], prior=observed[t.id];
+                            return (current?.bookmarkId||null)!==(prior?.bookmarkId||null)
+                                || (current?.pinnedUrl||null)!==(prior?.pinnedUrl||null);
+                        }))
                         throw Error('Saved tab ownership changed during recovery.');
                     fence.check();
                 };
