@@ -1308,7 +1308,7 @@ async function reorderSpace(operation) {
     }
 }
 
-const splitPinDragMetadata = new WeakMap();
+const splitPinRowMetadata = new WeakMap();
 let splitSectionDrag = null;
 function setupTabDragHandlers(tabElement, handle = tabElement) {
     handle.draggable = true;
@@ -1330,7 +1330,7 @@ function setupTabDragHandlers(tabElement, handle = tabElement) {
         }
         if (!tabElement.dataset.bookmarkId) todaySelection.clear();
         const splitEntries = todaySplit.capturePinPair(tabElement);
-        const pinMetadata = splitPinDragMetadata.get(tabElement);
+        const pinMetadata = splitPinRowMetadata.get(tabElement);
         splitSectionDrag = splitEntries ? { element: tabElement, action: 'pin', entries: splitEntries }
             : pinMetadata?.entries?.length === 2 && pinMetadata.releaseAllowed !== false ? { element: tabElement, action: 'release', ...structuredClone(pinMetadata) } : null;
         if (splitSectionDrag) Object.assign(splitSectionDrag, { windowId: currentWindow.id, spaceId: activeSpaceId, bookmarkFolderId: spaces.find(s => s.id === activeSpaceId)?.bookmarkFolderId, savedInverted: tabElement.closest('.space')?.querySelector('[data-tab-type="pinned"]')?.dataset.savedOrderInverted === 'true', todayInverted: tabElement.closest('.space')?.querySelector('[data-tab-type="temporary"]')?.dataset.todayOrderInverted === 'true' });
@@ -2536,8 +2536,8 @@ async function loadTabs(space, pinnedContainer, tempContainer, canCommit = () =>
 }
 
 let splitMigrationAttempted = false;
-async function splitPinRequest(action, bookmarkId, space = spaces.find(s => s.id === activeSpaceId)) {
-    const result = await chrome.runtime.sendMessage({ type: 'splitPinAction', action, windowId: currentWindow.id, spaceId: space?.id, bookmarkFolderId: space?.bookmarkFolderId, ...(bookmarkId ? { bookmarkId } : {}) });
+async function splitPinRequest(action, bookmarkId, space = spaces.find(s => s.id === activeSpaceId), entries) {
+    const result = await chrome.runtime.sendMessage({ type: 'splitPinAction', action, windowId: currentWindow.id, spaceId: space?.id, bookmarkFolderId: space?.bookmarkFolderId, ...(bookmarkId ? { bookmarkId } : {}), ...(entries ? { entries } : {}) });
     if (!result?.success) throw new Error(result?.error || 'Split View action was not confirmed. Check the sidebar before retrying.');
     return result;
 }
@@ -2567,6 +2567,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
             } catch (error) { showFavoritesStatus(error.message); }
         }
         try {
+            displayMetadata.splitScope = { windowId: currentWindow.id, spaceId: space.id, bookmarkFolderId: space.bookmarkFolderId };
             const result = await splitPinRequest('list', null, space);
             displayMetadata.splitPins = Array.isArray(result.pins) ? result.pins : [];
             linkedSplitList = result;
@@ -2963,7 +2964,18 @@ async function closeTab(tabElement, tab, isPinned = false, isBookmarkOnly = fals
     Logger.log('Closing tab:', tab, tabElement, isPinned, isBookmarkOnly);
     if (isSplitPinUrl(tab.url)) {
         if (tabElement.dataset.splitLive !== 'true') { showFavoritesStatus('No verified live pair is available to close. Use Remove Pin to unpin the saved pair.'); return; }
-        try { await splitPinRequest('close', tabElement.dataset.bookmarkId); await refreshActiveSpaceUI(); } catch (error) { showFavoritesStatus(error.message); }
+        const live = splitPinRowMetadata.get(tabElement);
+        const space = spaces.find(s => s.id === activeSpaceId);
+        if (tabElement.dataset.splitBusy === 'true' || pendingActiveSpaceId || !tabElement.isConnected ||
+            !space || tabElement.closest('#spacesList > .space.active')?.dataset.spaceId !== space.id ||
+            !live || live.windowId !== currentWindow?.id || live.spaceId !== space.id || live.bookmarkFolderId !== space.bookmarkFolderId ||
+            live.bookmarkId !== tabElement.dataset.bookmarkId || live.entries?.length !== 2 ||
+            live.entries.some((e, i) => e.tabId !== live.witness.tabIds[i] || e.splitViewId !== live.witness.splitViewId)) return;
+        const scope = splitFeedbackScope();
+        tabElement.dataset.splitBusy = 'true';
+        try { await splitPinRequest('close', live.bookmarkId, space, live.entries); await refreshActiveSpaceUI(); }
+        catch (error) { if (scope === splitFeedbackScope()) showFavoritesStatus(error.message); }
+        finally { delete tabElement.dataset.splitBusy; }
         return;
     }
 
@@ -3020,9 +3032,9 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, d
     if (splitPin) { tabElement.classList.add('split-pin'); tabElement.dataset.splitLive = String(Boolean(splitLive)); }
     if (splitLive) {
         const live = displayMetadata.splitPins.find(p => p.bookmarkId === tab.bookmarkId);
-        splitPinDragMetadata.set(tabElement, { bookmarkId: tab.bookmarkId,
+        splitPinRowMetadata.set(tabElement, structuredClone({ ...displayMetadata.splitScope, bookmarkId: tab.bookmarkId,
             bookmark: { parentId: tab.bookmarkParentId, url: tab.url, title: tab.bookmarkTitle || tab.title },
-            entries: live.entries, releaseAllowed: live.releaseAllowed, witness: { tabIds: live.tabIds, splitViewId: live.splitViewId } });
+            entries: live.entries, releaseAllowed: live.releaseAllowed, witness: { tabIds: live.tabIds, splitViewId: live.splitViewId } }));
     }
     // Set up the tab element properties
     tabElement.draggable = true; // Enable dragging for all tabs (regular and bookmark-only)

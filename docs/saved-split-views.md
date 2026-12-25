@@ -40,6 +40,13 @@ the live panes. After a full browser restart, use **Focus existing** to confirm
 the restored pair. Reused tab IDs, matching URLs, the same Space and even an
 identical tab strip cannot establish which pages survived the restart.
 
+**Close Split View** and middle click apply to the two panes shown when the
+row was rendered. Arcify checks their tab IDs, URLs, positions, group and split
+against the current session record and watches for changes through the last
+check before asking the browser to close them. If the row is stale, review
+the refreshed pair before trying again. An earlier click cannot close a newly
+reopened pair. The browser cannot recall a close request once dispatched.
+
 ### When the saved row is active
 
 An outline and `aria-current` identify the saved row when either pane is active.

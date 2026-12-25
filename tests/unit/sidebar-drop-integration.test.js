@@ -881,6 +881,48 @@ for (const inverted of [false, true]) for (const partial of [false, true]) test(
     } finally { hooks = {}; delete local.splitPinsV1; await reset(); }
 });
 
+for (const first of ['button', 'middle click']) test('real split close sends only the rendered pair once via ' + first, async () => {
+    await reset({ empty:true });
+    const recipeId = '12345678-1234-4123-8123-123456789abc';
+    getNode('p').children.push({ id:'pair', title:'Pair', url:chrome.runtime.getURL(`saved-split.html#${recipeId}`) });
+    local.splitPinsV1 = { version:1, destination:'p', pins:[{ recipeId, bookmarkId:'pair', parentId:'p', phase:'committed' }] };
+    const entries = [1,2].map((tabId,index) => ({ tabId, index, url:tabs[index].url, groupId:-1, pinned:false, splitViewId:7 }));
+    const expected = structuredClone(entries), requests = [];
+    let reply;
+    hooks.splitAction = message => {
+        if (message.action === 'close') {
+            requests.push(structuredClone(message));
+            return new Promise(resolve => { reply = resolve; });
+        }
+        return { success:true, pins:[{ bookmarkId:'pair', tabIds:[1,2], entries, splitViewId:7 }] };
+    };
+    try {
+        await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged'});
+        await until(() => row('pair')?.dataset.splitLive === 'true', 'live split pin appeared');
+        const source = row('pair'), close = source.querySelector('.tab-close');
+        const middle = () => source.dispatchEvent(Object.assign(new window.Event('auxclick', {bubbles:true}), {button:1}));
+        entries[0].url = 'https://late-change.test/';
+        if (first === 'button') close.click();
+        else middle();
+        middle();
+        close.click();
+        assert.deepEqual(requests, [{ type:'splitPinAction', action:'close', bookmarkId:'pair', windowId:10,
+            spaceId:'alpha', bookmarkFolderId:'p', entries:expected }]);
+        reply({success:true});
+        await until(() => !source.isConnected, 'refreshed split row');
+        middle();
+        assert.equal(requests.length, 1);
+        const replacement = row('pair');
+        replacement.dataset.bookmarkId = 'substitute';
+        replacement.querySelector('.tab-close').click();
+        assert.equal(requests.length, 1);
+        assert.deepEqual(writes, []);
+    } finally {
+        reply?.({success:true});
+        hooks = {}; delete local.splitPinsV1; await reset();
+    }
+});
+
 test('real split list and sidebar project one verified live pin, then revalidate a linked pair after loading', async () => {
     const { runSplitPinAction } = await import('../../split-pins.js');
     await reset({ empty: true });

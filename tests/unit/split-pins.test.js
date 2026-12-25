@@ -38,6 +38,9 @@ function fixture() {
     };
     const events = () => ({ callbacks: [], addListener(fn) { this.callbacks.push(fn); }, removeListener(fn) { this.callbacks = this.callbacks.filter(f => f !== fn); } });
     for (const key of ['onMoved', 'onRemoved', 'onChanged']) chrome.bookmarks[key] = events();
+    for (const key of ['onCreated', 'onUpdated', 'onRemoved', 'onReplaced', 'onAttached', 'onDetached', 'onMoved', 'onActivated']) chrome.tabs[key] = events();
+    chrome.windows.onRemoved = events();
+    chrome.storage.onChanged = events();
     chrome.bookmarks.remove = async id => { await hooks.beforeRemove?.(); const at = nodes.findIndex(n => n.id === id); if (at < 0) throw new Error('Missing bookmark'); nodes.splice(at, 1); effects.push(['bookmarkRemove', id]); await hooks.afterRemove?.(); };
     const session = {};
     chrome.storage.session = { async get(key) { return { [key]: copy(session[key]) }; }, async set(value) { Object.assign(session, copy(value)); } };
@@ -67,6 +70,134 @@ test('close removes only witnessed pair; pin and recipe remain; reopen uses fres
     const result = await f.run({ action: 'activate', bookmarkId });
     assert.deepEqual(result.tabIds, [21, 22]); assert.equal(f.data[SAVED_SPLITS_KEY].length, 1);
 });
+
+test('a queued close cannot follow the same saved marker onto a freshly opened pair', async () => {
+    const { SpaceStore } = await import('../../space-store.js');
+    const f = fixture();
+    const { bookmarkId } = await f.run();
+    f.tabs.push({ ...f.tabs[0], id: 20, splitViewId: -1 });
+    Object.assign(f.store, { chain: Promise.resolve(), initialized: false, initialize: async () => {},
+        forgetTransientOwnership() {}, run: SpaceStore.prototype.run, watchWindowSpace: SpaceStore.prototype.watchWindowSpace });
+    const close = { action: 'close', bookmarkId, entries: (await f.run({ action: 'list' })).pins[0].entries };
+    const first = f.run(close);
+    const reopen = f.run({ action: 'activate', bookmarkId });
+    const stale = f.run(close);
+    await first;
+    assert.deepEqual((await reopen).tabIds, [21, 22]);
+    await assert.rejects(stale, /changed/);
+    assert.deepEqual(f.effects.filter(e => e[0] === 'remove'), [['remove', [1, 2]]]);
+    assert.deepEqual(f.tabs.map(t => t.id), [20, 21, 22]);
+    await assert.rejects(f.run(close), /changed/); // The stale row survives the first repaint.
+    await f.run({ ...close, entries: (await f.run({ action: 'list' })).pins[0].entries });
+    assert.deepEqual(f.tabs.map(t => t.id), [20]);
+});
+
+for (const changed of ['missing', 'reversed', 'split', 'URL', 'group', 'position', 'pending navigation']) {
+    test('split close needs both rendered pane snapshots: ' + changed, async () => {
+        const f = fixture();
+        const { bookmarkId } = await f.run();
+        const { entries } = (await f.run({ action: 'list' })).pins[0];
+        if (changed === 'reversed') entries.reverse();
+        if (changed === 'split') entries.forEach(e => e.splitViewId++);
+        if (changed === 'URL') f.tabs[1].url = 'https://new-document.test/';
+        if (changed === 'group') f.tabs.forEach(t => t.groupId++);
+        if (changed === 'position') f.tabs.forEach(t => t.index++);
+        if (changed === 'pending navigation') f.tabs[1].pendingUrl = 'https://new-document.test/';
+        await assert.rejects(f.run({ action: 'close', bookmarkId, entries: changed === 'missing' ? undefined : entries }), /changed/);
+        assert.deepEqual(f.tabs.map(t => t.id), [1, 2]);
+        assert.equal(f.effects.some(e => e[0] === 'remove'), false);
+    });
+}
+
+for (const change of ['removed marker', 'moved ancestor', 'binding', 'receipt', 'recipe', 'active Space', 'recovery',
+    'lost Space ownership', 'Favorite recovery', 'duplicate owner', 'active Space in memory', 'competing witness', 'pin removal',
+    'malformed pins', 'malformed Space', 'malformed receipt',
+    'replaced pane', 'detached pane', 'split dissolved', 'navigation', 'third pane', 'unrelated changes']) {
+    test('split close observes changes during the final native read: ' + change, async () => {
+        const f = fixture();
+        const { bookmarkId } = await f.run();
+        const marker = f.nodes.find(n => n.id === bookmarkId);
+        f.nodes.push({id:'folder', parentId:'root', title:'Folder'});
+        marker.parentId = 'folder';
+        const emit = (event, ...args) => event.callbacks.forEach(fn => fn(...args));
+        let reads = 0;
+        const query = chrome.tabs.query;
+        chrome.tabs.query = async options => {
+            const snapshot = await query(options);
+            if (++reads !== 2) return snapshot;
+            if (change === 'removed marker') {
+                await chrome.bookmarks.remove(bookmarkId);
+                emit(chrome.bookmarks.onRemoved, bookmarkId);
+            }
+            if (change === 'moved ancestor') {
+                f.nodes.find(n => n.id === 'folder').parentId = 'outside';
+                emit(chrome.bookmarks.onMoved, 'folder');
+            }
+            if (change === 'binding') {
+                f.hooks.bindings = { 2: { bookmarkId: 'ordinary' } };
+                emit(chrome.storage.onChanged, { pinnedTabStatesById: { newValue:f.hooks.bindings } }, 'local');
+            }
+            if (change === 'receipt') {
+                const oldValue = f.session[SPLIT_PIN_SESSION_KEY];
+                delete f.session[SPLIT_PIN_SESSION_KEY];
+                emit(chrome.storage.onChanged, { [SPLIT_PIN_SESSION_KEY]: { oldValue } }, 'session');
+            }
+            if (change === 'recipe') {
+                const oldValue = f.data[SAVED_SPLITS_KEY];
+                delete f.data[SAVED_SPLITS_KEY];
+                emit(chrome.storage.onChanged, { [SAVED_SPLITS_KEY]: { oldValue } }, 'local');
+            }
+            if (change === 'pin removal') emit(chrome.storage.onChanged,
+                { [SPLIT_PINS_KEY]: { oldValue:f.data[SPLIT_PINS_KEY] } }, 'local');
+            if (change === 'competing witness') emit(chrome.storage.onChanged, { [SPLIT_PIN_SESSION_KEY]: {
+                oldValue:f.session[SPLIT_PIN_SESSION_KEY], newValue:{ ...f.session[SPLIT_PIN_SESSION_KEY], '10:other':{tabIds:[2,3]} }
+            } }, 'session');
+            if (change === 'active Space') emit(chrome.storage.onChanged, { activeSpaces: { oldValue:{10:'s'}, newValue:{10:'b'} } }, 'session');
+            if (change === 'active Space in memory') f.store.active[10] = 'other';
+            if (change === 'lost Space ownership') emit(chrome.storage.onChanged, { spaces:{ newValue:[] } }, 'local');
+            if (change === 'malformed Space') emit(chrome.storage.onChanged, { spaces:{newValue:[...f.store.spaces,null]} }, 'local');
+            if (change === 'malformed pins') emit(chrome.storage.onChanged,
+                { [SPLIT_PINS_KEY]: {newValue:{...f.data[SPLIT_PINS_KEY],pins:{}}} }, 'local');
+            if (change === 'malformed receipt') emit(chrome.storage.onChanged, { [SPLIT_PIN_SESSION_KEY]: {newValue:null} }, 'session');
+            if (change === 'duplicate owner') emit(chrome.storage.onChanged,
+                { spaces:{newValue:[...f.store.spaces, {id:'other', temporaryTabs:[2], spaceBookmarks:[]}] } }, 'local');
+            if (change === 'Favorite recovery') emit(chrome.storage.onChanged,
+                { favoriteRestartRecovery: { newValue:{protectedTabs:[{tabId:1,windowId:10}]} } }, 'session');
+            if (change === 'recovery') emit(chrome.storage.onChanged, { spaceRecoveryCandidates: { newValue:[2] } }, 'session');
+            if (change === 'replaced pane') emit(chrome.tabs.onReplaced, 55, 1);
+            if (change === 'detached pane') emit(chrome.tabs.onDetached, 2);
+            if (change === 'split dissolved') emit(chrome.tabs.onUpdated, 1, {splitViewId:-1});
+            if (change === 'navigation') emit(chrome.tabs.onUpdated, 2, {url:'https://new-document.test/'});
+            if (change === 'third pane') emit(chrome.tabs.onUpdated, 3, {splitViewId:70}, {windowId:10});
+            if (change === 'unrelated changes') {
+                emit(chrome.tabs.onUpdated, 1, {title:'Renamed'});
+                emit(chrome.tabs.onRemoved, 99);
+                emit(chrome.bookmarks.onChanged, 'other');
+                emit(chrome.storage.onChanged, { pinnedTabStatesById: { newValue:{99:{bookmarkId:'other'}} } }, 'local');
+                emit(chrome.storage.onChanged, { activeSpaces: {newValue:{11:'b'}} }, 'session');
+                emit(chrome.storage.onChanged, { spaces: {newValue:[{...f.store.spaces[0],lastTab:1}]} }, 'local');
+                emit(chrome.storage.onChanged, { favoriteSession:{newValue:{bindings:[{tabId:44,windowId:11}]}} }, 'session');
+                const pins = f.data[SPLIT_PINS_KEY], recipes = f.data[SAVED_SPLITS_KEY], receipts = f.session[SPLIT_PIN_SESSION_KEY];
+                emit(chrome.storage.onChanged, {
+                    [SPLIT_PINS_KEY]:{oldValue:pins, newValue:{...pins, pins:[...pins.pins,{...pins.pins[0],bookmarkId:'else',recipeId:'else'}]}},
+                    [SAVED_SPLITS_KEY]:{oldValue:recipes, newValue:[...recipes,{...recipes[0],id:'else'}]}
+                }, 'local');
+                emit(chrome.storage.onChanged, { [SPLIT_PIN_SESSION_KEY]:{oldValue:receipts, newValue:{
+                    ...receipts, '11:else':{...receipts['10:' + bookmarkId], bookmarkId:'else',windowId:11,tabIds:[4,5]}
+                }} }, 'session');
+            }
+            return snapshot;
+        };
+        const close = f.run({action:'close', bookmarkId});
+        if (change === 'unrelated changes') await close;
+        else await assert.rejects(close, /changed/);
+        assert.equal(reads, 2);
+        assert.deepEqual(f.effects.filter(e => e[0] === 'remove'), change === 'unrelated changes' ? [['remove',[1,2]]] : []);
+        for (const api of [chrome.storage, chrome.tabs, chrome.windows, chrome.bookmarks]) {
+            for (const event of Object.values(api)) if (event?.callbacks) assert.equal(event.callbacks.length, 0);
+        }
+    });
+}
 for (const change of ['partner-closed', 'split-changed', 'third-member', 'space-changed', 'pin-bound']) {
     test(`invalid ${change} witness is not presented or closed`, async () => {
         const f = fixture(); const { bookmarkId } = await f.run();

@@ -42,7 +42,9 @@ function fixture() {
     const events = () => ({ callbacks: [], addListener(fn) { this.callbacks.push(fn); }, removeListener(fn) { this.callbacks = this.callbacks.filter(f => f !== fn); } });
     for (const key of ['onMoved', 'onRemoved', 'onChanged']) chrome.bookmarks[key] = events();
     chrome.bookmarks.remove = async id => { await hooks.beforeRemove?.(); const at = nodes.findIndex(n => n.id === id); if (at < 0) throw new Error('Missing bookmark'); nodes.splice(at, 1); effects.push(['bookmarkRemove', id]); await hooks.afterRemove?.(); };
-    for (const key of ['onUpdated','onRemoved','onReplaced','onAttached','onDetached','onMoved']) chrome.tabs[key] = events();
+    for (const key of ['onCreated','onUpdated','onRemoved','onReplaced','onAttached','onDetached','onMoved']) chrome.tabs[key] = events();
+    chrome.windows.onRemoved = events();
+    chrome.storage.onChanged = events();
     const session = {};
     chrome.storage.session = { async get(key) { return { [key]: hooks.reorderStorage ? reorder(copy(session[key])) : copy(session[key]) }; }, async set(value) { await hooks.beforeSessionSet?.(value); Object.assign(session, copy(value)); await hooks.afterSessionSet?.(value); } };
     chrome.tabs.remove = async ids => { effects.push(['remove', ids]); for (const id of [].concat(ids)) { const i = tabs.findIndex(t => t.id === id); if (i >= 0) tabs.splice(i, 1); } };

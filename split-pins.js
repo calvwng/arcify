@@ -45,11 +45,11 @@ async function context(store, request) {
     if (store.active[window.id] !== space.id || !store.spaces.includes(space)) throw stale();
     return space;
 }
-async function resolve(store, request, state, recipes) {
+async function resolve(store, request, state, recipes, path) {
     const space = await context(store, request);
     const pin = state?.pins.find(p => p.phase === 'committed' && p.bookmarkId === request.bookmarkId);
     const recipe = pin && recipes.find(r => r.id === pin.recipeId);
-    const bookmark = pin && await getSpaceBookmarkById(space, pin.bookmarkId);
+    const bookmark = pin && await getSpaceBookmarkById(space, pin.bookmarkId, path);
     if (!recipe || !bookmark || bookmark.url !== splitPinUrl(recipe.id)) throw stale();
     await context(store, request);
     return { pin, recipe, bookmark, space };
@@ -86,6 +86,10 @@ async function witness(store, request, target, observation = null) {
     if (members.length !== 2 || members[0].groupId !== members[1].groupId || members[1].index !== members[0].index + 1 ||
         members.some((tab, i) => tab.id !== item.tabIds[i] || tab.windowId !== request.windowId ||
             !eligiblePane(store, target.space, tab, bindings))) return null;
+    // The same marker can acquire a new, equally valid pair while a close
+    // waits in the queue. Only the two panes displayed at the click qualify.
+    if (request.action === 'close' && (!sameFocusValue(members.map(tabEntry), request.entries) ||
+        members.some(tab => !tab.url || tab.pendingUrl !== undefined && tab.pendingUrl !== tab.url))) return null;
     return item;
 }
 async function remember(store, request, target, tabIds, expectedSplitId) {
@@ -184,6 +188,92 @@ async function ensureBookmark(store, request, state, recipe, parentId, validateS
     await chrome.storage.local.set({ [SPLIT_PINS_KEY]: state });
     return pin;
 }
+// Keep the pre-dispatch reads valid through tabs.remove. A native read can
+// finish after the marker, binding or session receipt has been revoked.
+function observeSplitClose(store, request) {
+    if (!Array.isArray(request.entries) || request.entries.length !== 2) throw stale();
+    const panes = new Set(request.entries.map(e => e?.tabId));
+    const split = request.entries[0]?.splitViewId;
+    if (panes.size !== 2 || !Number.isSafeInteger(split) || split < 0 ||
+        !request.entries.every(e => Number.isSafeInteger(e?.tabId) && e.tabId > 0 && e.splitViewId === split)) throw stale();
+    const path = new Set([request.bookmarkId, request.bookmarkFolderId]), changedBookmarks = new Set();
+    const recipeChanges = [];
+    const pins = state => Array.isArray(state?.pins) && state.pins.filter(pin => pin?.bookmarkId === request.bookmarkId);
+    const receiptKey = `${request.windowId}:${request.bookmarkId}`;
+    const receipts = records => Object.fromEntries(Object.entries(records || {}).filter(([key, value]) =>
+        key === receiptKey || !Array.isArray(value?.tabIds) ||
+        value.tabIds.some(id => panes.has(id))));
+    const owns = spaces => {
+        if (!Array.isArray(spaces) || spaces.some(s => !Array.isArray(s?.temporaryTabs) || !Array.isArray(s?.spaceBookmarks))) return false;
+        const owners = spaces.filter(s => s.id === request.spaceId || s.bookmarkFolderId === request.bookmarkFolderId);
+        return owners.length === 1 && owners[0].id === request.spaceId && owners[0].bookmarkFolderId === request.bookmarkFolderId &&
+            request.entries.every(e => owners[0].temporaryTabs.filter(id => id === e.tabId).length === 1 &&
+                !spaces.some(s => s.spaceBookmarks.includes(e.tabId) || s !== owners[0] && s.temporaryTabs.includes(e.tabId)));
+    };
+    const claimsPane = records => records != null && (!Array.isArray(records) ||
+        records.some(item => panes.has(item?.tabId) && item.windowId === request.windowId));
+    let interrupted = false;
+    const paneChanged = id => { if (panes.has(id)) interrupted = true; };
+    const bookmarkChanged = id => changedBookmarks.add(id);
+    const observers = [
+        [chrome.tabs.onRemoved, paneChanged], [chrome.tabs.onMoved, paneChanged],
+        [chrome.tabs.onDetached, paneChanged], [chrome.tabs.onAttached, paneChanged],
+        [chrome.tabs.onReplaced, (added, removed) => { paneChanged(added); paneChanged(removed); }],
+        [chrome.tabs.onCreated, tab => {
+            if (tab.windowId === request.windowId && tab.splitViewId === split) interrupted = true;
+        }],
+        [chrome.tabs.onUpdated, (id, change, tab) => {
+            if (change.splitViewId === split && tab?.windowId === request.windowId) interrupted = true;
+            if (change.status === 'loading' || ['url','pendingUrl','pinned','groupId','splitViewId'].some(k => k in change)) paneChanged(id);
+        }],
+        [chrome.windows.onRemoved, id => { if (id === request.windowId) interrupted = true; }],
+        [chrome.bookmarks.onRemoved, bookmarkChanged], [chrome.bookmarks.onMoved, bookmarkChanged],
+        [chrome.bookmarks.onChanged, bookmarkChanged],
+        [chrome.storage.onChanged, (changes, area) => {
+            if (!changes || typeof changes !== 'object') { interrupted = true; return; }
+            const changed = (key, select = value => value) => changes[key] &&
+                !sameFocusValue(select(changes[key].oldValue), select(changes[key].newValue));
+            if (area === 'local') {
+                if (SAVED_SPLITS_KEY in changes) {
+                    if (!Array.isArray(changes[SAVED_SPLITS_KEY]?.newValue)) interrupted = true;
+                    else recipeChanges.push(changes[SAVED_SPLITS_KEY]);
+                }
+                if (SPLIT_PINS_KEY in changes && (!validSplitPinState(changes[SPLIT_PINS_KEY]?.newValue) ||
+                    changed(SPLIT_PINS_KEY, pins)) || 'spaces' in changes && !owns(changes.spaces?.newValue)) interrupted = true;
+                const bindings = changes.pinnedTabStatesById;
+                if (bindings) for (const id of panes) {
+                    if (!sameFocusValue(bindings.oldValue?.[id], bindings.newValue?.[id])) interrupted = true;
+                }
+            }
+            if (area === 'session') {
+                const { activeSpaces, spaceRecoveryCandidates } = changes;
+                const favorites = changes.favoriteSession?.newValue, recovery = changes.favoriteRestartRecovery?.newValue;
+                if (SPLIT_PIN_SESSION_KEY in changes && !changes[SPLIT_PIN_SESSION_KEY]?.newValue?.[receiptKey] ||
+                    changed(SPLIT_PIN_SESSION_KEY, receipts) || changed('spaceSession') ||
+                    claimsPane(favorites?.bindings) || claimsPane(favorites?.attempts) ||
+                    claimsPane(recovery?.entries) || claimsPane(recovery?.protectedTabs) ||
+                    activeSpaces?.oldValue?.[request.windowId] !== activeSpaces?.newValue?.[request.windowId] ||
+                    spaceRecoveryCandidates && (!Array.isArray(spaceRecoveryCandidates.newValue) ||
+                        spaceRecoveryCandidates.newValue.some(id => panes.has(id)))) interrupted = true;
+            }
+        }]
+    ];
+    if (observers.some(([event]) => !event?.addListener || !event.removeListener)) throw stale();
+    const stop = () => { for (const [event, listener] of observers) event.removeListener(listener); };
+    try { for (const [event, listener] of observers) event.addListener(listener); }
+    catch { stop(); throw stale(); }
+    return {
+        path, stop,
+        check(recipeId) {
+            // The marker's recipe is resolved inside the queue. Retain its
+            // changes from before admission, including edits reverted later.
+            const recipe = values => Array.isArray(values) && values.filter(r => r?.id === recipeId);
+            if (interrupted || [...path].some(id => changedBookmarks.has(id)) ||
+                recipeId && recipeChanges.some(change => !sameFocusValue(recipe(change.oldValue), recipe(change.newValue))) ||
+                store.active[request.windowId] !== request.spaceId || !owns(store.spaces)) throw stale();
+        }
+    };
+}
 export function runSplitPinAction(store, request) {
     if (request?.type === 'splitPinAction' && request.action === 'confirmFocus') {
         if (!exact(request,['type','action','windowId','spaceId','bookmarkFolderId','bookmarkId','confirmationToken']) ||
@@ -194,19 +284,22 @@ export function runSplitPinAction(store, request) {
     const currentIntent = request?.deferFocusConfirmation === true ? captureFocusConfirmationIntent(store) : undefined;
     // Observe a newer Space choice before queue admission. The activation's
     // session write waits behind this action and cannot veto it in time.
-    if (request?.type === 'splitPinAction' && store.watchWindowSpace &&
+    if (request?.type === 'splitPinAction' && (store.watchWindowSpace || request.action === 'close') &&
         ['activate','focusExisting','openNew','close','saveFromBookmarks'].includes(request.action)) {
         return runObservedAction(store, request, currentIntent);
     }
     return runQueuedAction(store, request, currentIntent, () => {});
 }
 async function runObservedAction(store, request, currentIntent) {
-    const route = store.watchWindowSpace(request.windowId, request.spaceId);
-    const checkSpace = () => { if (!route.isCurrent()) throw stale(); };
-    try { return await runQueuedAction(store, request, currentIntent, checkSpace); }
-    finally { route.stop(); }
+    const route = store.watchWindowSpace?.(request.windowId, request.spaceId);
+    let close;
+    const checkSpace = () => { if (route && !route.isCurrent()) throw stale(); };
+    try {
+        if (request.action === 'close') close = observeSplitClose(store, request);
+        return await runQueuedAction(store, request, currentIntent, checkSpace, close);
+    } finally { route?.stop(); close?.stop(); }
 }
-function runQueuedAction(store, request, currentIntent, checkSpace) {
+function runQueuedAction(store, request, currentIntent, checkSpace, close) {
     return store.run(async () => {
         checkSpace();
         if (!exact(request, ['type', 'action', 'windowId', 'spaceId', 'bookmarkFolderId', 'bookmarkId', 'entries', 'recipe', 'candidate', 'destination', 'bookmark', 'today', 'candidateToken', 'deferFocusConfirmation']) || request.type !== 'splitPinAction' ||
@@ -441,7 +534,7 @@ function runQueuedAction(store, request, currentIntent, checkSpace) {
                 linkedSplitIndicators, activePaneId:active.length === 1 ? active[0].id : null
             } : {}) };
         }
-        const target = await resolve(store, request, state, recipes);
+        const target = await resolve(store, request, state, recipes, close?.path);
         const live = await witness(store, request, target);
         if (request.action === 'release') {
             if (!live || !exact(request.bookmark, ['parentId', 'url', 'title']) || !exact(request.today, ['expectedCanonicalIds', 'beforeId'])) throw stale();
@@ -507,9 +600,10 @@ function runQueuedAction(store, request, currentIntent, checkSpace) {
         }
         if (request.action === 'close') {
             if (!live) throw new Error('The live pair changed. Its remaining tabs were left open.');
-            const current = await resolve(store, request, await readState(), await readSavedSplitRecipes());
+            const current = await resolve(store, request, await readState(), await readSavedSplitRecipes(), close.path);
             if (!sameFocusValue(await witness(store, request, current), live)) throw stale();
             checkSpace();
+            close.check(current.recipe.id);
             await chrome.tabs.remove(live.tabIds);
             return {};
         }
