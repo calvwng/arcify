@@ -236,6 +236,19 @@ for (const foreignActivation of [false, true]) test('direct live pin focus prese
     assert.equal(result.tabs[1].url, 'https://draft.invalid/work');
 });
 
+for (const removed of [false, true]) test('Favorite refresh during saved focus, clicked row removed externally = ' + removed, async () => {
+    const result = await run({
+        saved: [native(2), native(3, { windowId: 20, active: true }), native(4)],
+        bindings: { 2: binding(), 3: binding(), 4: binding('twin') }, marks: ['pin', 'twin'],
+        open: { liveTabId: 2, favoriteRefresh: true, stale: removed ? 'removed during refresh' : undefined }
+    });
+    assert.deepEqual(result.actions, removed ? [] : [['update', 2, { active: true }], ['window', 10, { focused: true }]]);
+    assert.deepEqual(result.focusRefresh, { connectedDuringRead: true, replacedAfterClick: true });
+    assert.equal(result.tabs.find(tab => tab.id === 3).active, true);
+    assert.equal(result.tabs.find(tab => tab.id === 99).active, false);
+    assert.equal(result.rows.find(row => row.bookmarkId === 'pin').tabId, 2);
+});
+
 test('a newer minus gesture cancels a pending live activation even if the close is refused', async () => {
     const result = await run({ saved:[native(2)], bindings:{ 2:binding() },
         open:{ liveTabId:2, stale:'close while opening' } });

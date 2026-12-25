@@ -118,6 +118,7 @@ let previousSpaceId = null;
 // handlers until the last creator has settled, including validation and errors.
 let pendingSpaceCreations = 0;
 let pendingBookmarkOpens = 0;
+let pendingLivePinFocuses = 0;
 let savedPinIntent = 0;
 let isDraggingTab = false;
 let isDraggingSpace = false;
@@ -489,6 +490,10 @@ async function openSidebarPin(row, spaceId, bookmarkId, url, { direct = false, l
     const opening = liveTabId === null;
     const focusIntent = observePinIntent(windowId);
     if (opening) pendingBookmarkOpens++;
+    // A queued repaint (for example, from adding a Favorite) must not
+    // replace the clicked row during validation. Keep native events and
+    // all stale-row, Space and ownership checks active during live focus.
+    else pendingLivePinFocuses++;
     let refresh = opening, activated = false;
     try {
         await pendingSpaceSaves;
@@ -557,10 +562,11 @@ async function openSidebarPin(row, spaceId, bookmarkId, url, { direct = false, l
     } finally {
         focusIntent.stop();
         if (opening) pendingBookmarkOpens--;
+        else pendingLivePinFocuses--;
         if (refresh) {
             refreshCoordinator.invalidateRender();
             await refreshCoordinator.drain();
-        }
+        } else if (!pendingLivePinFocuses && refreshCoordinator.hasWork()) refreshCoordinator.schedule();
     }
 }
 
@@ -801,7 +807,8 @@ const refreshCoordinator = new RefreshCoordinator({
         activeTabReveal.flush();
         return true;
     },
-    isBusy: () => !sidebarReady || isDraggingTab || isDraggingSpace || pendingBookmarkOpens > 0 || pendingSaveCount > 0 || pendingMutationCount > 0 || editorSessions?.isActive(),
+    isBusy: () => !sidebarReady || isDraggingTab || isDraggingSpace || pendingBookmarkOpens > 0 ||
+        pendingLivePinFocuses > 0 || pendingSaveCount > 0 || pendingMutationCount > 0 || editorSessions?.isActive(),
     onError: error => Logger.warn('Could not refresh external changes:', error)
 });
 window.addEventListener('unload', () => refreshCoordinator.destroy(), { once: true });

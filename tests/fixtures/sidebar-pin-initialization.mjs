@@ -140,6 +140,7 @@ if (workerData.handoffTabId) {
         await new Promise(resolve => setTimeout(resolve, 10));
     }
 }
+let focusRefresh;
 // Optional explicit opening against the real listeners after startup. Change
 // canonical state without publishing a repaint to simulate a stale closed row.
 if (workerData.open) {
@@ -274,6 +275,35 @@ if (workerData.open) {
         return focused;
     };
     chrome.windows.update = async (id, options) => actions.push(['window', id, options]);
+    if (workerData.open.favoriteRefresh) {
+        // A new Favorite of this bookmark is a separate global tab. Run its
+        // debounced sidebar refresh while the live click awaits SpaceStore.
+        const favorite = { id: 99, windowId, pinned: true, active: false, incognito: false, url: mark.url, title: mark.title };
+        tabs.push(favorite);
+        session.favoriteSession = { version: 1, bindings: [{ favoriteId: 'fav', tabId: favorite.id, windowId }], attempts: [] };
+        await chrome.storage.onChanged.emit({ favoriteSession: { newValue: session.favoriteSession } }, 'session');
+        const schedule = globalThis.setTimeout;
+        let wake;
+        globalThis.setTimeout = (callback, ms, ...args) => {
+            if (ms !== 100) return schedule(callback, ms, ...args);
+            wake = callback;
+            return 1;
+        };
+        try { await chrome.tabs.onUpdated.emit(favorite.id, { url: favorite.url }, favorite); }
+        finally { globalThis.setTimeout = schedule; }
+        assert.equal(typeof wake, 'function');
+        await chrome.tabs.onActivated.emit({ windowId: 20, tabId: 3 });
+        const send = chrome.runtime.sendMessage;
+        chrome.runtime.sendMessage = async message => {
+            if (message.type === 'spaceStore' && message.action === 'get') {
+                chrome.runtime.sendMessage = send;
+                await wake();
+                focusRefresh = { connectedDuringRead: row.isConnected };
+                if (stale === 'removed during refresh') row.remove();
+            }
+            return send(message);
+        };
+    }
     if (runtime) await chrome.runtime.onMessage.emit({ action: 'activatePinnedTab', spaceId: space.id, spaceName: space.name,
         bookmarkUrl: row.dataset.url, bookmarkId: omitId ? undefined : id }, {}, () => {});
     else for (let n = 0; n < (twice ? 2 : 1); n++) {
@@ -282,12 +312,13 @@ if (workerData.open) {
     // All simulated Chrome APIs resolve via microtasks. Allow the ordinary
     // debounced view reconciliation to settle after the gesture.
     await new Promise(resolve => setTimeout(resolve, 250));
+    if (focusRefresh) focusRefresh.replacedAfterClick = !row.isConnected;
 }
 parentPort.postMessage({
     actions, tabs, status: document.getElementById('favoritesDropStatus').textContent,
     projected: Boolean(document.querySelector('.folder-collapsed-tabs .tab.active[data-bookmark-id="pin"]')),
     unresolved: document.querySelectorAll('.space.active .unresolved-saved-pin').length,
-    handoffObserved, handoffBefore,
+    handoffObserved, handoffBefore, focusRefresh,
     splitPresentation: { panelCount: document.querySelectorAll('.saved-splits-panel').length,
         pins: [...document.querySelectorAll('.space.active .split-pin')].map(row => ({ bookmarkId: row.dataset.bookmarkId,
             live: row.dataset.splitLive, closeControl: Boolean(row.querySelector('.tab-close')), actionHidden: row.querySelector('.tab-close, .tab-remove')?.hidden,
