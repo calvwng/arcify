@@ -2252,7 +2252,8 @@ for (const [prior, commit] of [['','committed'], ['https://restore.test/previous
     });
 }
 
-test('Moving a compromised duplicate strip cannot launder its late-arriving legacy identity', async () => {
+test('Moving a compromised duplicate strip cannot launder its late-arriving legacy identity', async context => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
     const F='https://restore.test/move-f', X='https://restore.test/move-x', Y='https://restore.test/other';
     const tab=(id,windowId,index,url)=>({id,windowId,index,url,pinned:false,incognito:false,groupId:-1,status:'complete'});
     const record={windowKey:'original',tabId:11,tabIndex:1,url:F,spaceId:'b',section:'temporaryTabs',order:0,nameOverride:{title:'Original only'}};
@@ -2276,6 +2277,9 @@ test('Moving a compromised duplicate strip cannot launder its late-arriving lega
     filler.index=0;await store.chain;
     assert.deepEqual(store.restoreQueue[0]?.legacyDuplicateCloseHold?.windowIds,[1,2]);
     const anchor=tab(220,2,2,X);tabs.push(anchor);chrome.tabs.onCreated.emit(anchor);await store.chain;
+    // onDetached schedules a later write. Finish it while this test still owns the mock browser.
+    context.mock.timers.tick(200);
+    await store.chain;
     assert.deepEqual(local.tabNameOverridesById||{},{});
     assert.equal(ownerOf(store.spaces,999)?.id,'a');
     assert.deepEqual(store.restoreQueue.map(r=>r.tabId),[11]);
