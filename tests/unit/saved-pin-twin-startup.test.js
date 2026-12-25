@@ -237,3 +237,30 @@ test('a pending rival with an exact different ID arriving during a legacy write 
     await assert.rejects(f.run(), /changed|ambiguous/);
     assert.deepEqual(f.made, []); assert.deepEqual(f.names, []);
 });
+
+for (const windowId of [1, 2]) {
+    test('an unresolved replacement in window ' + windowId + ' only vetoes local legacy inference', async () => {
+        const f = setup({ order:[11], marks:[{ id:'a', url }] });
+        chrome.storage.session = { get:async () => ({
+            spaceSession:true,
+            spaceUnconfirmedPinReplacements:[{tabId:22, windowId, spaceId:'home', bookmarkId:'a'}]
+        }) };
+        assert.deepEqual(await f.run(), [11]);
+        assert.deepEqual(f.made, windowId === 1 ? [] : [[11, 'a']]);
+    });
+}
+
+test('a replacement veto arriving during legacy confirmation cancels the write', async () => {
+    const f = setup({ order:[11], marks:[{ id:'a', url }] });
+    const listeners = new Set();
+    chrome.storage.onChanged = { addListener:fn=>listeners.add(fn), removeListener:fn=>listeners.delete(fn) };
+    f.hooks.beforeBinding = () => {
+        for (const listener of listeners) listener({spaceUnconfirmedPinReplacements:{newValue:[
+            {tabId:11, windowId:1, spaceId:'home', bookmarkId:'other'}
+        ]}}, 'session');
+    };
+    await assert.rejects(f.run(), /changed/);
+    assert.deepEqual(f.made, []);
+    assert.deepEqual(f.names, []);
+    assert.equal(listeners.size, 0);
+});

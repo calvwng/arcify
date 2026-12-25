@@ -1,5 +1,6 @@
 import { isSplitPinUrl } from './split-pin-identity.js';
 import { getSpaceTabs, spaceRequest } from './space-client.js';
+import { PIN_REPLACEMENTS_KEY, readPinReplacementVetoes } from './saved-pin-replacement-veto.js';
 import { observeStartupPinInputs, planStartupPins, startupSavedBookmarks } from './startup-saved-pin-bindings.js';
 /**
  * Bookmark Utils - Consolidated bookmark operations for Arcify Chrome Extension
@@ -236,7 +237,8 @@ export const BookmarkUtils = {
         try {
             const read = async () => {
                 fence.check();
-                const [native,local]=await Promise.all([chrome.tabs.query({}),
+                const [native,session,local]=await Promise.all([chrome.tabs.query({}),
+                    chrome.storage.session?.get(['spaceSession', PIN_REPLACEMENTS_KEY]),
                     chrome.storage.local.get(['spaces','pinnedTabStatesById','tabNameOverridesById'])]);
                 const spaces=local.spaces||[], owners=spaces.filter(s=>s.id===spaceId);
                 if(owners.length!==1||(owners[0].bookmarkFolderId&&owners[0].bookmarkFolderId!==folder.id))
@@ -250,7 +252,10 @@ export const BookmarkUtils = {
                     for(const id of list||[])if(candidateIds.has(id))counts.set(id,(counts.get(id)||0)+1);
                 if(tabs.some(t=>counts.get(t.id)!==1))throw Error('Saved tab ownership changed or is ambiguous.');
                 fence.check();
-                return {bookmarks,tabs,spaces,states:local.pinnedTabStatesById||{},names:local.tabNameOverridesById||{},claimed,key:getUrlKey||undefined};
+                const replacements=readPinReplacementVetoes(session);
+                const blockedBookmarks=new Set([...replacements.values()].filter(pin=>pin.spaceId===spaceId&&
+                    (windowId===null||pin.windowId===windowId)).map(pin=>pin.bookmarkId));
+                return {bookmarks,tabs,spaces,replacements,blockedBookmarks,states:local.pinnedTabStatesById||{},names:local.tabNameOverridesById||{},claimed,key:getUrlKey||undefined};
             };
             const initial=await read(),{matches,retained}=planStartupPins(initial),keep=new Set(retained);
             const layout=rows=>(rows||[]).map(s=>[s.id,s.bookmarkFolderId,s.spaceBookmarks,s.temporaryTabs]);

@@ -1,6 +1,7 @@
 // A startup URL is a compatibility hint for an ALREADY pinned member, never
 // independent restore authority. Analyze every bookmark in the Space together:
 // tree/query order must not choose between two equally plausible identities.
+import { PIN_REPLACEMENTS_KEY } from './saved-pin-replacement-veto.js';
 import { isSplitPinUrl } from './split-pin-identity.js';
 
 export async function startupSavedBookmarks(root, api=chrome) {
@@ -21,7 +22,7 @@ export async function startupSavedBookmarks(root, api=chrome) {
     return out;
 }
 
-export function planStartupPins({bookmarks,tabs,states,claimed=new Set(),key=url=>url}) {
+export function planStartupPins({bookmarks,tabs,states,replacements,blockedBookmarks,claimed=new Set(),key=url=>url}) {
     const byKey=new Map(), unbound=new Map(), exact=new Map(), retained=new Set(), matches=[];
     const competingKeys=new Set();
     const canon=url=>typeof url==='string'&&url ? key?.(url)||url : null;
@@ -34,8 +35,9 @@ export function planStartupPins({bookmarks,tabs,states,claimed=new Set(),key=url
         // still make URL-only inference ambiguous. Its addresses may veto
         // the fallback but cannot override an ID or prove a new binding.
         const keys=new Set([canon(tab.url),canon(tab.pendingUrl),canon(states[tab.id]?.pinnedUrl)]);
-        if(binding) {
-            add(exact,binding,tab);
+        if(binding || replacements?.has(tab.id)) {
+            if(binding)add(exact,binding,tab);
+            else retained.add(tab.id);
             for(const key of keys)if(key!==null)competingKeys.add(key);
         } else for(const key of keys)add(unbound,key,tab);
     }
@@ -46,7 +48,7 @@ export function planStartupPins({bookmarks,tabs,states,claimed=new Set(),key=url
         // More than one native copy may belong to the very same bookmark.
         // An exact-bound sibling is NOT evidence that the remaining tab must
         // belong to a different bookmark. Consider also exact-bound bookmarks.
-        if(candidates.length===1&&canon(candidates[0].url)===k&&byKey.get(k).length===1&&!bound.length&&!competingKeys.has(k)
+        if(!blockedBookmarks?.has(mark.id)&&candidates.length===1&&canon(candidates[0].url)===k&&byKey.get(k).length===1&&!bound.length&&!competingKeys.has(k)
             &&(!states[candidates[0].id]?.pinnedUrl||states[candidates[0].id].pinnedUrl===mark.url)
             &&(!candidates[0].pendingUrl||candidates[0].pendingUrl===candidates[0].url)) {
             matches.push({kind:'legacy',tab:candidates[0],mark});
@@ -75,6 +77,7 @@ export function observeStartupPinInputs(windowId,api=chrome,openingSpaces=null) 
     // appended if all existing memberships and roots remain identical.
     const opening = openingSpaces?.length ? structuredClone(memberships(openingSpaces)) : null;
     on(api.storage?.onChanged,(changes,area)=>{
+        if(area==='session'&&changes[PIN_REPLACEMENTS_KEY])hit();
         if(area!=='local'||!changes.spaces)return;
         const {oldValue,newValue}=changes.spaces;
         const before=JSON.stringify(memberships(oldValue)), after=memberships(newValue);

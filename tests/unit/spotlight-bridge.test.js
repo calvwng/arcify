@@ -1,5 +1,6 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { BookmarkUtils } from '../../bookmark-utils.js';
 import { SpaceStore, ownerOf } from '../../space-store.js';
 import { createSpotlightBridge, getBridgeSnapshot, runBridgeAction, registerSpotlightBridge } from '../../spotlight-bridge.js';
 import { BRIDGE_TYPE, BRIDGE_VERSION, PEER_KEY, PAIRING_GENERATION_KEY } from '../../spotlight-bridge-protocol.js';
@@ -1751,5 +1752,128 @@ for (const phase of ['old sample delayed', 'new sample while waiting', 'fresh po
             assert.equal(local.pinnedTabStatesById[reopened.tabId].bookmarkId, 'twin-1');
             assert.equal(writes('tab.create').length, 2);
         }
+    });
+}
+
+async function reconcileReplacementPins() {
+    await Utils.prunePinnedTabStates(tabs.map(tab => tab.id));
+    return BookmarkUtils.matchTabsWithBookmarks(nodes.find(n => n.id === 'folder-a'), 'a',
+        Utils.setTabNameOverride.bind(Utils), Utils.setPinnedTabState.bind(Utils), null,
+        Utils.getPinnedUrlKey.bind(Utils), 1);
+}
+
+function restartPinWorker() {
+    // Preserve native tabs and session storage. Discard the old worker's listeners and memory.
+    for (const api of [chrome.tabs, chrome.storage, chrome.windows, chrome.bookmarks]) {
+        for (const member of Object.values(api)) if (member?.listeners) member.listeners = [];
+    }
+    const store = new SpaceStore();
+    store.install();
+    return store;
+}
+
+for (const mode of ['pruned binding', 'changed bookmark', 'worker restart']) {
+    test('a refused replacement cannot be rebound by the startup URL matcher after ' + mode, async () => {
+        const store = await makeStore({ install:true });
+        nodes.push({ id:'unrelated', parentId:'folder-a', title:'Another pin', url:getTab(4).url });
+        if (mode !== 'pruned binding') nodes.find(n => n.id === 'twin-1').url = 'https://edited.test/';
+        const tree = clone(nodes);
+        let release;
+        const waiting = new Promise(resolve => { release = resolve; });
+        void store.run(() => waiting);
+        getTab(4).id = 40;
+        chrome.tabs.onReplaced.emit(40, 4);
+        try {
+            if (mode === 'pruned binding') await Utils.prunePinnedTabStates(tabs.map(tab => tab.id));
+        } finally { release(); }
+        await settle(store);
+        if (mode === 'worker restart') await settle(restartPinWorker());
+        assert.deepEqual(await reconcileReplacementPins(), [40]);
+        assert.equal(local.pinnedTabStatesById[40], undefined);
+        assert.equal(local.tabNameOverridesById?.[40], undefined);
+        assert.deepEqual(nodes, tree);
+        assert.deepEqual(mutations, []);
+    });
+}
+
+for (const mode of ['chain', 'restart', 'chain waking worker', 'first replacement waking worker']) {
+    test('an unconfirmed replacement veto survives ' + mode + ' until the final tab closes', async () => {
+        let store = await makeStore({ install:true });
+        if (mode === 'first replacement waking worker') store = restartPinWorker();
+        if (mode === 'restart' || mode === 'chain waking worker') {
+            nodes.find(n => n.id === 'twin-1').url = 'https://edited.test/';
+        }
+        getTab(4).id = 40;
+        chrome.tabs.onReplaced.emit(40, 4);
+        if (mode === 'restart' || mode === 'chain waking worker') {
+            await settle(store);
+            store = restartPinWorker();
+        }
+        const id = mode.startsWith('chain') ? 41 : 40;
+        if (id === 41) {
+            getTab(40).id = id;
+            chrome.tabs.onReplaced.emit(id, 40);
+        }
+        await settle(store);
+        const open = createSpotlightBridge(store);
+        const payload = { spaceId:'a', bookmarkId:'twin-1' };
+        assertError(await open(request('openBookmark', payload), SENDER), 'STALE_BOOKMARK');
+        assert.deepEqual(mutations, []);
+        assert.equal(local.pinnedTabStatesById[id], undefined);
+        assert.equal(getTab(id).url, 'https://navigated.test/');
+        assert.deepEqual(session.spaceUnconfirmedPinReplacements, [{tabId:id, windowId:1, spaceId:'a', bookmarkId:'twin-1'}]);
+        assert.equal(local.spaceUnconfirmedPinReplacements, undefined);
+        tabs = tabs.filter(tab => tab.id !== id);
+        chrome.tabs.onRemoved.emit(id, { windowId:1, isWindowClosing:false });
+        await settle(store);
+        assert.deepEqual(session.spaceUnconfirmedPinReplacements, []);
+        const next = createSpotlightBridge(restartPinWorker());
+        const reply = await next(request('openBookmark', payload, 'after-final-close'), SENDER);
+        assert.equal(reply.ok, true);
+        assert.equal(local.pinnedTabStatesById[reply.tabId].bookmarkId, 'twin-1');
+        assert.equal(writes('tab.create').length, 1);
+    });
+}
+
+for (const phase of ['worker startup read', 'first transfer checkpoint']) {
+    test('a replacement during the ' + phase + ' outlives a stale strip sample', async () => {
+        let store = await makeStore({ install:true });
+        if (phase === 'worker startup read') store = restartPinWorker();
+        const query = chrome.tabs.query;
+        let replacement;
+        chrome.tabs.query = async params => {
+            const sample = await query(params);
+            if (!replacement && (phase === 'worker startup read' || local.pinnedTabStatesById[40])) {
+                const id = phase === 'worker startup read' ? 4 : 40;
+                getTab(id).id = replacement = 41;
+                chrome.tabs.onReplaced.emit(41, id);
+            }
+            return sample;
+        };
+        if (phase === 'first transfer checkpoint') {
+            getTab(4).id = 40;
+            chrome.tabs.onReplaced.emit(40, 4);
+        }
+        await settle(store);
+        await store.chain;
+        assert.equal(replacement, 41);
+        const open = createSpotlightBridge(restartPinWorker());
+        assertError(await open(request('openBookmark', {spaceId:'a', bookmarkId:'twin-1'}), SENDER), 'STALE_BOOKMARK');
+        assert.deepEqual(mutations, []);
+    });
+}
+
+for (const reason of ['new session', 'gone', 'private', 'malformed ID']) {
+    test('a ' + reason + ' successor cannot restore a replacement veto', async () => {
+        const pin = { windowId:1, spaceId:'a', bookmarkId:'twin-2' };
+        if (reason === 'new session') session.spaceSession = false;
+        if (reason === 'private') getTab(3).incognito = true;
+        const tabId = reason === 'gone' ? 99 : reason === 'malformed ID' ? '3' : 3;
+        session.spaceUnconfirmedPinReplacements = [{ tabId, ...pin }];
+        const store = await makeStore();
+        assert.equal(store.unconfirmedPinReplacement(pin), false);
+        assert.deepEqual(session.spaceUnconfirmedPinReplacements, []);
+        assert.equal(local.pinnedTabStatesById[3], undefined);
+        assert.deepEqual(mutations, []);
     });
 }

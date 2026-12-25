@@ -8,6 +8,7 @@ import { normalizeSpaceIcon } from './space-icons.js';
 import { SPACE_COLORS, normalizeCustomTint, normalizeSpaceColor } from './space-colors.js';
 import { createFolder } from './folder-policy.js';
 import { getSpaceBookmarkById, getSpaceBookmarkFolder } from './space-bookmarks.js';
+import { PIN_REPLACEMENTS_KEY, observePinDeparture, restorePinReplacementVetoes, checkpointPinReplacementVetoes } from './saved-pin-replacement-veto.js';
 import { observeStartupPinInputs } from './startup-saved-pin-bindings.js';
 import { isSplitPinUrl } from './split-pin-identity.js';
 import { moveSpace } from './space-order.js';
@@ -237,7 +238,7 @@ export class SpaceStore {
         await this.readTodayPlacement();
         const data = await chrome.storage.local.get(['spaces', 'spaceModelVersion', 'spaceTabSnapshot', 'spaceWindowSnapshot', 'archivedTabs', 'spaceRankCheckpoint', SPACE_CONTINUITY_KEY, SAVED_MOVE_JOURNAL_KEY, EXPLICIT_TODAY_CHECKPOINT, DURABLE_LAYOUT_KEY]);
         await assertDurableLayoutReadable(data);
-        const session = await chrome.storage.session.get(['spaceSession', 'spaceRestoreQueue', 'activeSpaces', 'restoredTabRanks', 'spaceWindowKeys', 'spaceRestoreWindowKeys', 'spaceRecoveryCandidates', 'spaceSavedMoveSession', 'spaceLegacyCloseEpoch']);
+        const session = await chrome.storage.session.get(['spaceSession', 'spaceRestoreQueue', 'activeSpaces', 'restoredTabRanks', 'spaceWindowKeys', 'spaceRestoreWindowKeys', 'spaceRecoveryCandidates', 'spaceSavedMoveSession', 'spaceLegacyCloseEpoch', PIN_REPLACEMENTS_KEY]);
         this.provisional = new Set();
         this.recoveryCandidates = new Set(session.spaceSession ? session.spaceRecoveryCandidates || [] : []);
         const savedMoveRecovery = await recoverSavedMoveData(this, data, session);
@@ -261,6 +262,7 @@ export class SpaceStore {
         this.active = session.activeSpaces || {};
         this.defaultSpaceName = (await chrome.storage.sync.get('defaultSpaceName')).defaultSpaceName || 'Home';
         let live = await this.refreshLiveTabs();
+        restorePinReplacementVetoes(this, session, live);
         let currentReplay=null;
         if (data.spaceModelVersion !== 2) {
             const idMap = new Map();
@@ -698,6 +700,7 @@ export class SpaceStore {
         }
         const onLayoutPass = beginGroupObservation(this);
         await this.refreshLiveTabs();
+        if (this.unconfirmedPinReplacements?.size || this.savedPinVetoes?.length) await checkpointPinReplacementVetoes(this);
         const tabs = this.liveTabs;
         await stageDurableExhaustion(this,[...tabs.values()]);
         const promotedCreations=[];
@@ -1152,7 +1155,7 @@ export class SpaceStore {
             if (change.url || change.pinned !== undefined || settling) handle(() => trackCurrent(id));
         });
         chrome.tabs.onRemoved.addListener((id, info) => {
-            this.unconfirmedPinReplacements?.delete(id);
+            observePinDeparture(this, id);
             this.invalidateRestoreView();
             invalidateDurableCloseEvidence(this,id);
             observeDurableIndividualClose(this,id,info);
@@ -1204,7 +1207,7 @@ export class SpaceStore {
             });
         });
         chrome.tabs.onReplaced.addListener((added, removed) => {
-            this.unconfirmedPinReplacements?.delete(removed);
+            observePinDeparture(this, removed, added);
             const pending = captureReplacedPin(this, added, removed);
             pendingCloseViews.delete(removed);
             this.invalidateRestoreView();
