@@ -79,8 +79,11 @@ globalThis.chrome = {
             if (message.type === 'favoriteStore') return { success: true, favorites: [], nativeTabs: tabs.filter(tab => tab.pinned) };
             if (message.type === 'sidebarTour') return { success: true, state: null };
             if (message.type === 'bookmarkOrder') {
-                try { return { success: true, ...await enqueueBookmarkOperation(message.operation, { beforeWrite: createNativeSplitWriteGuard(message.guardTab) }) }; }
-                catch (error) { return { success: false, error: error.message, code: error.code, moved: error.moved, createdId: error.createdId }; }
+                try {
+                    const result = await enqueueBookmarkOperation(message.operation, { beforeWrite: createNativeSplitWriteGuard(message.guardTab) });
+                    hooks.bookmarkCommitted?.(message.operation.relocation);
+                    return { success: true, ...result };
+                } catch (error) { return { success: false, error: error.message, code: error.code, moved: error.moved, createdId: error.createdId }; }
             }
             if (message.type === 'arcifySharedToday') return { success: true, entries: [] };
             if (message.type === 'reorderSpaceWithUndo') {
@@ -206,7 +209,8 @@ test('folder self/cycle and temporary-section attempts do not mutate bookmark or
     await drop(row('f'), temporary(), 101);
     await drop(row('c'), temporary(), 101);
     assert.deepEqual(ids('p'), order); assert.deepEqual(allIds(), before);
-    assert.equal(row('f').parentElement, root()); assert.equal(row('c').parentElement, root());
+    assert(row('f').parentElement === root(), 'The folder must remain at the root');
+    assert(row('c').parentElement === root(), 'The bookmark must remain at the root');
     assert.deepEqual(writes, []); assert.deepEqual(alerts, []);
 });
 
@@ -770,15 +774,27 @@ for (const inverted of [false, true]) for (const targetKind of ['header', 'empty
         rect(header, 80, 32);
         const target = targetKind === 'header' ? header : folder.querySelector('.folder-content');
         assert(target);
+        // Both DOM placement and the mock tree update precede writer
+        // verification. Start the return gesture only after that response.
+        const committed = [];
+        hooks.bookmarkCommitted = move => {
+            if (move?.kind === 'move' && move.bookmarkId === 'c') committed.push(move.parentId);
+        };
         await drop(row('c'), target, targetKind === 'header' ? 96 : 125);
+        await until(() => committed.includes('g'), 'The split marker move into the folder must finish');
         assert.deepEqual(ids('g'), ['c']); assert.equal(row('c').closest('.folder').dataset.bookmarkId, 'g');
         rect(row('a'), 80);
         await drop(row('c'), row('a'), 81);
-        assert.equal(row('c').parentElement, root()); assert.deepEqual(ids('g'), []);
+        await until(() => committed.includes('p'), 'The split marker return to the root must finish');
+        // Comparing the DOM objects directly can exhaust memory when Node
+        // formats their cyclic LinkeDOM trees on an assertion failure.
+        assert(row('c').parentElement === root(), 'The split marker must return to the root');
+        assert.deepEqual(ids('g'), []);
+        assert.deepEqual(committed, ['g', 'p']);
         assert.deepEqual({ recipes: local.savedSplitRecipesV1, pins: local.splitPinsV1, session, tabs, spaces: storedSpaces, bindings: local.pinnedTabStatesById }, baseline);
         assert(writes.length > 0 && writes.every(write => write.kind === 'move' && write.id === 'c'));
         assert.deepEqual(alerts, []);
-    } finally { delete local.splitPinsV1; delete local.savedSplitRecipesV1; await reset(); }
+    } finally { delete hooks.bookmarkCommitted; delete local.splitPinsV1; delete local.savedSplitRecipesV1; await reset(); }
 });
 
 for (const inverted of [false, true]) test(`actual Today split drag sends one pair pin operation without one-tab writes (inverted=${inverted})`, async () => {
@@ -863,6 +879,88 @@ for (const inverted of [false, true]) for (const partial of [false, true]) test(
         assert.deepEqual([...temporary().querySelectorAll('.tab[data-tab-id]')].map(node => Number(node.dataset.tabId)), inverted ? [2, 1, 3] : [3, 1, 2]);
         assert.deepEqual(alerts, partial ? ['Metadata cleanup incomplete'] : []); assert.deepEqual(writes, []);
     } finally { hooks = {}; delete local.splitPinsV1; await reset(); }
+});
+
+test('real split list and sidebar project one verified live pin, then revalidate a linked pair after loading', async () => {
+    const { runSplitPinAction } = await import('../../split-pins.js');
+    await reset({ empty: true });
+    const originalTabs = structuredClone(tabs);
+    const originalWindow = chrome.windows.get, originalReplacement = chrome.tabs.onReplaced, originalSearch = chrome.bookmarks.search;
+    try {
+        chrome.windows.get = async id => ({ id, type: 'normal', incognito: false });
+        chrome.tabs.onReplaced = listeners();
+        chrome.bookmarks.search = async query => query.url ? structuredClone(nodes().filter(n => n.url === query.url)) : originalSearch(query);
+        tabs.forEach((tab,index) => Object.assign(tab, { index, active: index === 1, status: 'complete',
+            incognito: false, pinned: false, splitViewId: index < 2 ? 0 : -1, groupId: -1 }));
+        const before = structuredClone(tabs);
+        const store = { spaces: storedSpaces, active: { 10: 'alpha' }, run: task => task() };
+        const route = { type:'splitPinAction', windowId:10, spaceId:'alpha', bookmarkFolderId:'p' };
+        const entries = tabs.slice(0,2).map(({id:tabId,url,index,groupId,pinned,splitViewId}) =>
+            ({tabId,url,index,groupId,pinned,splitViewId}));
+        const { bookmarkId } = await runSplitPinAction(store,{...route, action:'pin', entries});
+        const action = (action, extra = {}) => runSplitPinAction(store,{ ...route, bookmarkId, action, ...extra });
+        hooks.splitAction = async message => ({success:true, ...await runSplitPinAction(store,message)});
+        const today = () => [...temporary().querySelectorAll('.tab[data-tab-id]')].map(el => Number(el.dataset.tabId));
+        const current = () => row(bookmarkId)?.getAttribute('aria-current') === 'true';
+        await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged'});
+        await until(current, 'the second pane must highlight its live pin');
+        assert.equal(row(bookmarkId).dataset.splitLive, 'true');
+        assert.deepEqual(today(),[3]);
+        // A move into a collapsed folder keeps both Today rows suppressed.
+        // The one current indicator follows the outermost visible folder.
+        const child = { id:'pin-child', title:'Child', children:[getNode('p').children.shift()] };
+        getNode('p').children.push({ id:'pin-parent', title:'Parent', children:[child] });
+        local['folderCollapsed:pin-parent'] = local['folderCollapsed:pin-child'] = true;
+        await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged'});
+        await until(() => row(bookmarkId)?.closest('.folder-content.collapsed'), 'moved into collapsed folders');
+        const indicator = () => document.querySelector('#spacesList .split-pin-current');
+        for (const folder of ['pin-parent', 'pin-child']) {
+            assert.equal(document.querySelectorAll('#spacesList .split-pin-current').length, 1);
+            assert(indicator() === row(folder).querySelector(':scope > .folder-header'));
+            assert.equal(indicator().getAttribute('aria-current'), 'true');
+            assert(!indicator().closest('.folder-content.collapsed'));
+            assert(!current());
+            assert.deepEqual(today(), [3]);
+            toggleFolder(folder);
+        }
+        assert(current());
+        toggleFolder('pin-parent');
+        assert(!current());
+        assert(indicator() === row('pin-parent').querySelector(':scope > .folder-header'));
+        toggleFolder('pin-parent');
+        assert(current());
+        await wait(100);
+        const oldValue = session.splitPinInstancesV1;
+        delete session.splitPinInstancesV1;
+        await onChanged.emit({splitPinInstancesV1:{oldValue}},'session');
+        await until(() => row(bookmarkId)?.dataset.splitLive === 'false', 'loss of the witness must reveal the panes');
+        assert.equal(current(),false);
+        assert.deepEqual(today(),[1,2,3]);
+        const { candidates } = await action('attachCandidates');
+        await action('attach',{candidateToken:candidates[0].candidateToken});
+        await onChanged.emit({splitPinFocusLinksV1:{newValue:session.splitPinFocusLinksV1}},'session');
+        await until(current, 'advisory link must highlight the same bookmark');
+        tabs[1].status = 'loading';
+        await chrome.tabs.onUpdated.emit(2,{status:'loading'},tabs[1]);
+        assert.equal(current(),false);
+        tabs[1].status = 'complete';
+        await chrome.tabs.onUpdated.emit(2,{status:'complete'},tabs[1]);
+        await until(current, 'completion alone must refresh the receipt');
+        assert.equal(row(bookmarkId).dataset.splitLive,'false');
+        assert.equal(row(bookmarkId).querySelector('.tab-remove').hidden,true);
+        assert.deepEqual(today(),[1,2,3]);
+        assert.deepEqual(tabs,before);
+        assert.deepEqual(writes.map(w => w.kind),['create']);
+    } finally {
+        chrome.windows.get = originalWindow;
+        chrome.tabs.onReplaced = originalReplacement;
+        chrome.bookmarks.search = originalSearch;
+        delete local.splitPinsV1; delete local.savedSplitRecipesV1;
+        delete session.splitPinInstancesV1; delete session.splitPinFocusLinksV1;
+        hooks = {};
+        tabs.splice(0,tabs.length,...originalTabs);
+        await reset();
+    }
 });
 
 test('actual sidebar decorates an exact linked split without a new queue request or altering Today', async () => {
@@ -1021,3 +1119,19 @@ for (const [route, superseded] of [['direct',true],['chooser',true],['direct-err
         }
     });
 }
+test('activation paints a just-projected live child without requiring another refresh', async () => {
+    await reset();
+    const activate = async tabId => {
+        for (const tab of tabs) tab.active = tab.id === tabId;
+        await onActivated.emit({windowId:10, tabId});
+        await wait(80);
+    };
+    await activate(1);
+    await onChanged.emit({showAllOpenTabsInCollapsedFolders:{newValue:false}},'sync');
+    const b = row('b');
+    assert.equal(b.parentElement.classList.contains('folder-content'),true);
+    assert.equal(b.parentElement.classList.contains('collapsed'),true);
+    await activate(2);
+    assert.equal(row('b').parentElement.classList.contains('folder-collapsed-tabs'),true);
+    assert.equal(row('b').classList.contains('active'),true);
+});

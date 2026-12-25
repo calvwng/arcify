@@ -4,6 +4,7 @@ import { assertSavedMoveSettled } from './saved-move-lock.js';
 import { assertNotNativeSplit, hasNativeSplit } from './native-split-safety.js';
 import { isSplitPinUrl } from './split-pin-identity.js';
 import { Utils } from './utils.js';
+import { existingSavedPin, withSavedPinOpen } from './saved-pin-open.js';
 
 const changed = () => new Error('The saved pin, window or selected Space changed. Check Pinned again.');
 
@@ -78,20 +79,29 @@ async function openSidebarPin(store, request, sender, connected) {
                 store.active[windowId] !== spaceId || store.isTransientWindow(windowId)) throw changed();
             await assertSavedMoveSettled();
             const pin = await readPin(owners[0], bookmarkId, url, path);
-            const win = await chrome.windows.get(windowId, { populate: true });
-            if (win.id !== windowId || win.type !== 'normal' || win.incognito || !win.focused ||
-                (sender.tab && !win.tabs.some(tab => tab.id === sender.tab.id && tab.url === sender.url &&
-                    (!tab.pendingUrl || tab.pendingUrl === sender.url)))) throw changed();
-            const bindings = await Utils.getPinnedTabStates();
-            const linked = id => newBindings.has(id) || bindings[id]?.bookmarkId === bookmarkId;
-            if (win.tabs.some(tab => linked(tab.id)) || [...arrivals].some(linked))
-                throw new Error('This saved page is already open. Choose its existing tab in this window.');
-            checkPath();
-            if (stale || !intent() || !connected()) throw changed();
+            // The panel holds the optional Web Lock. Observe fresh worker-side
+            // evidence without waiting for the panel or reentering this queue.
+            const { win, tab } = await withSavedPinOpen(windowId, bookmarkId, async check => {
+                const win = await chrome.windows.get(windowId, { populate: true });
+                if (win.id !== windowId || win.type !== 'normal' || win.incognito || !win.focused ||
+                    (sender.tab && !win.tabs.some(tab => tab.id === sender.tab.id && tab.url === sender.url &&
+                        (!tab.pendingUrl || tab.pendingUrl === sender.url)))) throw changed();
+                const bindings = await Utils.getPinnedTabStates();
+                const linked = id => newBindings.has(id) || bindings[id]?.bookmarkId === bookmarkId;
+                if (win.tabs.some(tab => linked(tab.id)) || [...arrivals].some(linked))
+                    throw new Error('This saved page is already open. Choose its existing tab in this window.');
+                const existing = await existingSavedPin({ spaceId, folderId: bookmarkFolderId, windowId,
+                    bookmark: pin, spaces: store.spaces, tabs: win.tabs, bindings });
+                if (existing !== null || store.unconfirmedPinReplacement({ windowId, spaceId, bookmarkId }))
+                    throw new Error('An open tab changed or was replaced. Check Pinned again.');
+                check();
+                checkPath();
+                if (stale || !intent() || !connected()) throw changed();
 
-            // A later activation or panel disconnect must not strand the new
-            // tab midway through assignment. Never focus it a second time.
-            const tab = await chrome.tabs.create({ url: pin.url, active: true, windowId });
+                // A later activation or panel disconnect must not strand the new
+                // tab midway through assignment. Never focus it a second time.
+                return { win, tab: await chrome.tabs.create({ url: pin.url, active: true, windowId }) };
+            }, null);
             created = true;
             openedId = tab?.id;
             if (!Number.isSafeInteger(tab?.id) || tab.id <= 0 || tab.windowId !== windowId ||

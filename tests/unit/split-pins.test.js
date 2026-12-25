@@ -87,6 +87,62 @@ test('rename and nested-folder move use bookmark identity rather than stale reci
     const { pins } = await f.run({ action: 'list' }); assert.equal(pins[0].name, 'Planning');
     assert.equal((await f.run({ action: 'activate', bookmarkId })).reused, true);
 });
+test('session restart projects a single active saved split in native order even with reversed selection and a Today URL twin', async () => {
+    const f = fixture();
+    f.tabs[1].active = true;
+    const { bookmarkId } = await f.run({ entries: [...f.request.entries].reverse() });
+    f.tabs.push({ ...f.tabs[0], id: 3, index: 2, splitViewId: -1 });
+    f.store.spaces[0].temporaryTabs.push(3);
+    const list = () => runSplitPinAction({ ...f.store }, { ...f.request, type: 'splitPinAction', action: 'list' });
+    const before = structuredClone({ data: f.data, session: f.session, tabs: f.tabs, spaces: f.store.spaces });
+    const view = await list();
+    assert.deepEqual(view.pins[0].tabIds, [1, 2]);
+    assert.deepEqual(view.linkedSplitIndicators, [{ bookmarkId, paneIds: [1, 2], live: true }]);
+    assert.equal(view.activePaneId, 2);
+    assert.deepEqual({ data: f.data, session: f.session, tabs: f.tabs, spaces: f.store.spaces }, before);
+    f.tabs[0].active = true;
+    assert.equal((await list()).activePaneId, null);
+    delete f.session[SPLIT_PIN_SESSION_KEY]; // no receipt, even if every numeric ID repeats
+    const cold = await list();
+    assert.deepEqual(cold.pins[0].tabIds, []);
+    assert.equal(cold.linkedSplitIndicators, undefined);
+    assert.ok(!f.effects.some(e => ['update', 'remove', 'create', 'split'].includes(e[0])));
+});
+
+for (const mutation of ['swapped panes', 'gap', 'group', 'window', 'recipe', 'root', 'transient', 'provisional', 'layout provisional', 'protected Favorite', 'pending creation', 'layout creation', 'competing witness']) {
+    test('saved split rejects stale session identity: ' + mutation, async () => {
+        const f = fixture();
+        const { bookmarkId } = await f.run();
+        const route = { bookmarkId };
+        if (mutation === 'swapped panes') [f.tabs[0].index, f.tabs[1].index] = [1, 0];
+        if (mutation === 'gap') f.tabs[1].index = 4;
+        if (mutation === 'group') f.tabs[1].groupId = 76;
+        if (mutation === 'window') f.tabs[1].windowId = 12;
+        if (mutation === 'recipe') f.data[SAVED_SPLITS_KEY][0].pages.reverse();
+        if (mutation === 'root') {
+            f.nodes.find(node => node.id === 'root').id = 'new-root';
+            f.nodes.find(node => node.id === bookmarkId).parentId = 'new-root';
+            route.bookmarkFolderId = f.store.spaces[0].bookmarkFolderId = 'new-root';
+        }
+        if (mutation === 'transient') f.store.isTransientTab = tab => tab.id === 2;
+        if (mutation === 'provisional') f.store.recoveryCandidates = new Set([2]);
+        if (mutation === 'layout provisional') f.store.layoutProvisional = new Set([2]);
+        if (mutation === 'protected Favorite') f.store.favoriteStore = { recovery: { protects: t => t.id === 2 && t.windowId === 10 } };
+        if (mutation === 'pending creation') f.store.pendingCreations = new Set([2]);
+        if (mutation === 'layout creation') f.store.layoutObservedCreations = new Map([[2, { windowId: 10 }]]);
+        if (mutation === 'competing witness') {
+            const records = f.session[SPLIT_PIN_SESSION_KEY];
+            records['10:other'] = { ...records['10:' + bookmarkId], bookmarkId: 'other' };
+        }
+        const before = structuredClone({ data: f.data, session: f.session, tabs: f.tabs, spaces: f.store.spaces });
+        const result = await f.run({ ...route, action: 'list' });
+        assert.deepEqual(result.pins[0].tabIds, []);
+        assert.equal(result.linkedSplitIndicators, undefined);
+        await assert.rejects(f.run({ ...route, action: 'close' }));
+        assert.deepEqual({ data: f.data, session: f.session, tabs: f.tabs, spaces: f.store.spaces }, before);
+    });
+}
+
 test('migration retains originals, does not navigate, and never resurrects an unpinned bookmark', async () => {
     const f = fixture();
     const recipe = { id: 'legacy', name: 'Legacy', pages: f.tabs.map(t => ({ title: t.title, url: t.url })) };
@@ -317,3 +373,217 @@ test('release rechecks a destination pair formed during persistence before commi
     assert.equal(f.effects.filter(e => e[0] === 'bookmarkRemove').length,0);
     assert.deepEqual(f.tabs.map(t => t.id), [1,2,3,4]);
 });
+function pickedFixture() {
+    const f = fixture();
+    const b = { id:'b', parentId:'root', title:'First visible', url:'https://same.test/' };
+    const a = { id:'a', parentId:'root', title:'Second visible', url:'https://same.test/' };
+    f.nodes.push(b,a);
+    const entries = [b,a].map(({id:bookmarkId,parentId,title,url})=>({bookmarkId,parentId,title,url}));
+    const run = (picked = entries) => f.run({action:'saveFromBookmarks',entries:picked});
+    return {...f, a, b, entries, run};
+}
+for (const stage of ['activate', 'close', 'menu', 'menu prepared', 'fresh', 'linked', 'focusExisting', 'openNew']) {
+    for (const windowId of [10, 11]) test('queued Space switch from window ' + windowId + ' during split ' + stage, async () => {
+        const { SpaceStore } = await import('../../space-store.js');
+        const f = fixture();
+        const { bookmarkId } = await f.run();
+        const entries = ['a','b'].map(id => {
+            const node = {id, parentId:'root', title:id, url:'https://saved.test/' + id};
+            f.nodes.push(node);
+            return {bookmarkId:id, parentId:node.parentId, title:id, url:node.url};
+        });
+        const activation = new Set();
+        chrome.tabs.onActivated = { addListener: fn => activation.add(fn), removeListener: fn => activation.delete(fn) };
+        for (const key of ['onUpdated','onRemoved','onReplaced','onAttached','onDetached','onMoved']) {
+            chrome.tabs[key] = {addListener() {}, removeListener() {}};
+        }
+        const update = chrome.tabs.update;
+        chrome.tabs.update = async (tabId, changes) => { await update(tabId, changes); return chrome.tabs.get(tabId); };
+        f.tabs.forEach(t => t.status = 'complete');
+        let request = {action:stage, bookmarkId};
+        if (stage.startsWith('menu')) request = {action:'saveFromBookmarks', entries};
+        if (stage === 'fresh') {
+            f.tabs.splice(0,2,{...f.tabs[0], id:20, splitViewId:-1});
+            f.store.spaces[0].temporaryTabs = [20];
+            request.action = 'activate';
+        }
+        if (['linked','focusExisting','openNew'].includes(stage)) {
+            delete f.session[SPLIT_PIN_SESSION_KEY];
+            const review = await f.run({action:'activate', bookmarkId});
+            if (stage === 'linked') {
+                await f.run({action:'focusExisting', bookmarkId, candidateToken:review.candidates[0].candidateToken});
+                request.action = 'activate';
+            } else request.candidateToken = stage === 'openNew' ? review.openNewToken : review.candidates[0].candidateToken;
+        }
+        f.store.spaces.push({id:'other',bookmarkFolderId:'second',temporaryTabs:[],spaceBookmarks:[]});
+        Object.assign(f.store, {chain:Promise.resolve(), initialized:false, initialize:async()=>{}, forgetTransientOwnership() {},
+            run:SpaceStore.prototype.run, dispatch:SpaceStore.prototype.dispatch, watchWindowSpace:SpaceStore.prototype.watchWindowSpace,
+            async applyAction(message) { this.active[message.windowId] = message.spaceId; }});
+        let queued;
+        const enqueue = () => { queued ||= f.store.dispatch({action:'activate', spaceId:'other', windowId}); };
+        if (stage === 'menu prepared') f.hooks.localSet = enqueue;
+        else if (stage === 'menu') {
+            const search = chrome.bookmarks.search;
+            chrome.bookmarks.search = query => { enqueue(); return search(query); };
+        } else {
+            let reads = 0;
+            f.hooks.query = () => { if (++reads === (stage === 'fresh' ? 3 : 2)) enqueue(); };
+        }
+        const before = structuredClone([f.tabs,f.nodes,f.data,f.session]);
+        f.effects.length = 0;
+        const result = await f.run(request).then(() => true, () => false);
+        assert(queued);
+        await queued;
+        assert.equal(f.store.active[windowId], 'other');
+        assert.equal(activation.size, 0);
+        assert.equal(result, windowId !== 10);
+        const issued = f.effects.filter(([op]) => ['remove','update','create','bookmark','split'].includes(op)).map(([op]) => op);
+        if (windowId === 10) {
+            assert.deepEqual(issued, []);
+            assert.deepEqual([f.tabs,f.nodes,f.data,f.session], before);
+            if (stage === 'menu') assert(!f.effects.includes('save'));
+        } else {
+            assert.deepEqual(issued, stage.startsWith('menu') ? ['bookmark'] : stage === 'close' ? ['remove'] :
+                ['fresh','openNew'].includes(stage) ? ['create','create','split','update','update'] : ['update']);
+        }
+    });
+}
+
+test('two saved pins yield one separate inline split, preserve visual order and originals, and replay exactly',async()=>{
+    const f=pickedFixture(), originals=structuredClone([f.a,f.b]), before=structuredClone(f.tabs);
+    const saved=await f.run(), again=await f.run([...f.entries].reverse());
+    assert.equal(again.bookmarkId,saved.bookmarkId);
+    assert.deepEqual([f.a,f.b],originals); assert.deepEqual(f.tabs,before);
+    assert.equal(f.effects.filter(e=>e[0]==='bookmark').length,1);
+    assert.deepEqual(f.data[SAVED_SPLITS_KEY][0].pages.map(p=>p.title),['First visible','Second visible']);
+    assert.equal(f.data[SAVED_SPLITS_KEY][0].pages[0].url,f.data[SAVED_SPLITS_KEY][0].pages[1].url);
+    const opened=await runSplitPinAction(f.store,{type:'splitPinAction',action:'activate',windowId:10,spaceId:'s',bookmarkFolderId:'root',bookmarkId:saved.bookmarkId});
+    assert.equal(opened.tabIds.length,2);
+    assert.deepEqual([f.a,f.b],originals);
+});
+for (const mode of ['duplicate','wrong URL','stale parent','lost response','private']) test('saved pair guards '+mode,async()=>{
+    const f=pickedFixture();
+    if(mode==='lost response'){
+        f.hooks.bookmarkCreate=()=>{throw Error('Lost reply');};
+        await assert.rejects(f.run());await assert.rejects(f.run());
+        assert.equal(f.effects.filter(e=>e[0]==='bookmark').length,1);return;
+    }
+    if(mode==='duplicate')f.entries[1]={...f.entries[0]};
+    if(mode==='wrong URL')f.entries[0].url='https://other.test/';
+    if(mode==='stale parent')f.a.parentId='other';
+    if(mode==='private')f.hooks.window={incognito:true};
+    await assert.rejects(f.run());
+    assert.equal(f.effects.filter(e=>e[0]==='bookmark'||e[0]==='save'||e[0]==='create').length,0);
+});
+test('source changed during atomic picked-split prepare never creates a marker or leaves a migratable recipe',async()=>{
+    const f=pickedFixture();
+    f.hooks.localSet=update=>{if(update[SAVED_SPLITS_KEY]?.length) f.a.url='https://changed.test/';};
+    await assert.rejects(f.run());
+    assert.equal(f.effects.filter(e=>e[0]==='bookmark').length,0);
+    assert.deepEqual(f.data[SAVED_SPLITS_KEY],[]);
+    assert.deepEqual(f.data[SPLIT_PINS_KEY].pins,[]);
+});
+
+test('a committed picked pin must still resolve to the exact pair of saved pages', async () => {
+    const f = pickedFixture();
+    await f.run();
+    f.data[SAVED_SPLITS_KEY][0].pages[0].url = 'https://another-page.test/';
+    const before = structuredClone({ data: f.data, nodes: f.nodes, tabs: f.tabs });
+    await assert.rejects(f.run(), /changed/);
+    assert.deepEqual({ data: f.data, nodes: f.nodes, tabs: f.tabs }, before);
+});
+
+for (const event of ['onChanged', 'onRemoved', 'onMoved']) {
+    test('refuse source invalidation after its final read via ' + event, async () => {
+        const f = pickedFixture(), original = chrome.bookmarks.getChildren;
+        const initialTabs = structuredClone(f.tabs);
+        let afterPrepare = false, reads = 0, fired = false;
+        f.hooks.localSet = data => { if (data[SAVED_SPLITS_KEY]?.length) afterPrepare = true; };
+        chrome.bookmarks.getChildren = async id => {
+            const nodes = await original(id);
+            // The writer verifies parent membership, then the two source reads
+            // see a frozen snapshot. Invalidate the first source before returning.
+            if (afterPrepare && id === 'root' && nodes.length === 2 && ++reads === 5) {
+                fired = true;
+                if (event === 'onChanged') f.b.url = 'https://changed.test/';
+                if (event === 'onRemoved') f.nodes.splice(f.nodes.indexOf(f.b), 1);
+                if (event === 'onMoved') f.b.parentId = 'another';
+                for (const cb of chrome.bookmarks[event].callbacks) cb('b', {});
+            }
+            return nodes;
+        };
+        await assert.rejects(f.run(), /changed/);
+        assert.equal(fired, true);
+        assert.equal(f.effects.some(e => e[0] === 'bookmark'), false);
+        assert.deepEqual(f.data[SAVED_SPLITS_KEY], []);
+        assert.deepEqual(f.data[SPLIT_PINS_KEY].pins, []);
+        assert.deepEqual(f.tabs, initialTabs);
+        for (const name of ['onChanged', 'onMoved', 'onRemoved']) assert.equal(chrome.bookmarks[name].callbacks.length, 0);
+    });
+}
+
+for (const boundary of ['session witness', 'cleanup metadata']) {
+    test('release accepts dictionary-only key reordering at ' + boundary, async () => {
+        const f = fixture();
+        const { bookmarkId } = await f.run();
+        const before = structuredClone(f.tabs);
+        const swap = record => Object.fromEntries(Object.entries(record).reverse());
+        if (boundary === 'session witness') {
+            const sessionRead = chrome.storage.session.get;
+            let seen = false;
+            chrome.storage.session.get = async key => {
+                const result = await sessionRead(key);
+                if (key === SPLIT_PIN_SESSION_KEY) {
+                    const id = '10:' + bookmarkId;
+                    if (seen && result[key][id]) result[key][id] = swap(result[key][id]);
+                    seen = true;
+                }
+                return result;
+            };
+        } else {
+            f.hooks.afterRemove = () => {
+                f.data[SPLIT_PINS_KEY].pins[0] = swap(f.data[SPLIT_PINS_KEY].pins[0]);
+                f.data[SAVED_SPLITS_KEY][0] = swap(f.data[SAVED_SPLITS_KEY][0]);
+            };
+        }
+        await f.run(releaseRequest(f, bookmarkId));
+        assert.deepEqual(f.tabs, before);
+        assert.deepEqual(f.data[SPLIT_PINS_KEY].pins, []);
+        assert.deepEqual(f.data[SAVED_SPLITS_KEY], []);
+        assert.deepEqual(f.session[SPLIT_PIN_SESSION_KEY], {});
+    });
+}
+for (const boundary of ['session panes', 'session own key', 'pin ID', 'recipe order']) {
+    test('release still rejects substantive changes at ' + boundary, async () => {
+        const f = fixture();
+        const { bookmarkId } = await f.run();
+        const before = structuredClone(f.tabs);
+        const witnessChange = boundary.startsWith('session');
+        if (witnessChange) {
+            const sessionRead = chrome.storage.session.get;
+            let seen = false;
+            chrome.storage.session.get = async key => {
+                const result = await sessionRead(key);
+                if (key === SPLIT_PIN_SESSION_KEY) {
+                    const row = result[key]['10:' + bookmarkId];
+                    if (seen && row) {
+                        if (boundary === 'session panes') row.tabIds.reverse();
+                        else row.unknown = false;
+                    }
+                    seen = true;
+                }
+                return result;
+            };
+        } else {
+            f.hooks.afterRemove = () => {
+                if (boundary === 'pin ID') f.data[SPLIT_PINS_KEY].pins[0].bookmarkId = 'another-pin';
+                else f.data[SAVED_SPLITS_KEY][0].pages.reverse();
+            };
+        }
+        await assert.rejects(f.run(releaseRequest(f, bookmarkId)), witnessChange ? /changed/ : /cleanup was not confirmed/);
+        assert.deepEqual(f.tabs, before);
+        assert.equal(f.nodes.some(node => node.id === bookmarkId), witnessChange);
+        assert.equal(f.data[SPLIT_PINS_KEY].pins.length, 1);
+        assert.equal(f.data[SAVED_SPLITS_KEY].length, 1);
+    });
+}

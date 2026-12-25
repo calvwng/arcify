@@ -303,14 +303,15 @@ const Utils = {
         const valid = new Set((validTabIds || []).map(id => String(id)));
         return this._serializePinnedStateOp(async () => {
             const states = await this.getPinnedTabStates();
-            let changed = false;
-            for (const key of Object.keys(states)) {
-                if (!valid.has(String(key))) {
-                    delete states[key];
-                    changed = true;
-                }
-            }
-            if (changed) await this.savePinnedTabStates(states);
+            const missing = Object.keys(states).filter(key => !valid.has(key));
+            if (!missing.length) return;
+            // The startup sample predates the lock. A native replacement
+            // may already have transferred a binding to a new live ID.
+            const current = new Set((await chrome.tabs.query({})).map(tab => String(tab.id)));
+            const expired = missing.filter(key => !current.has(key));
+            if (!expired.length) return;
+            for (const key of expired) delete states[key];
+            await this.savePinnedTabStates(states);
         });
     },
 

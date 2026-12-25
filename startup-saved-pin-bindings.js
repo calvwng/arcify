@@ -23,14 +23,21 @@ export async function startupSavedBookmarks(root, api=chrome) {
 
 export function planStartupPins({bookmarks,tabs,states,claimed=new Set(),key=url=>url}) {
     const byKey=new Map(), unbound=new Map(), exact=new Map(), retained=new Set(), matches=[];
+    const competingKeys=new Set();
     const canon=url=>typeof url==='string'&&url ? key?.(url)||url : null;
     const add=(map,k,v)=>{if(k==null)return;const list=map.get(k)||[];list.push(v);map.set(k,list);};
     for(const mark of bookmarks)add(byKey,canon(mark.url),mark);
     for(const tab of tabs) {
         if(claimed.has(tab.id))continue;
         const binding=states[tab.id]?.bookmarkId;
-        if(binding)add(exact,binding,tab);
-        else for(const k of new Set([canon(tab.url),canon(tab.pendingUrl)]))add(unbound,k,tab);
+        // A saved sibling with an exact or now-missing bookmark ID can
+        // still make URL-only inference ambiguous. Its addresses may veto
+        // the fallback but cannot override an ID or prove a new binding.
+        const keys=new Set([canon(tab.url),canon(tab.pendingUrl),canon(states[tab.id]?.pinnedUrl)]);
+        if(binding) {
+            add(exact,binding,tab);
+            for(const key of keys)if(key!==null)competingKeys.add(key);
+        } else for(const key of keys)add(unbound,key,tab);
     }
     for(const mark of bookmarks) {
         const k=canon(mark.url), candidates=unbound.get(k)||[], bound=exact.get(mark.id)||[];
@@ -39,7 +46,8 @@ export function planStartupPins({bookmarks,tabs,states,claimed=new Set(),key=url
         // More than one native copy may belong to the very same bookmark.
         // An exact-bound sibling is NOT evidence that the remaining tab must
         // belong to a different bookmark. Consider also exact-bound bookmarks.
-        if(candidates.length===1&&canon(candidates[0].url)===k&&byKey.get(k).length===1&&!bound.length
+        if(candidates.length===1&&canon(candidates[0].url)===k&&byKey.get(k).length===1&&!bound.length&&!competingKeys.has(k)
+            &&(!states[candidates[0].id]?.pinnedUrl||states[candidates[0].id].pinnedUrl===mark.url)
             &&(!candidates[0].pendingUrl||candidates[0].pendingUrl===candidates[0].url)) {
             matches.push({kind:'legacy',tab:candidates[0],mark});
         } else for(const tab of candidates)retained.add(tab.id);
@@ -50,7 +58,7 @@ export function planStartupPins({bookmarks,tabs,states,claimed=new Set(),key=url
 // Native lifetime and bookmark tree events can invalidate an otherwise
 // identical before/after snapshot. Observe only for one startup association
 // pass; an event refuses further inference rather than turning it into proof.
-export function observeStartupPinInputs(windowId,api=chrome) {
+export function observeStartupPinInputs(windowId,api=chrome,openingSpaces=null) {
     let changed=false;const listeners=[];
     const on=(event,fn)=>{if(event?.addListener&&event.removeListener){event.addListener(fn);listeners.push([event,fn]);}};
     const hit=()=>{changed=true;},inWindow=id=>windowId===null||id===windowId;
@@ -62,9 +70,24 @@ export function observeStartupPinInputs(windowId,api=chrome) {
     on(api.tabs?.onAttached,(_id,info)=>{if(inWindow(info?.newWindowId))hit();});
     on(api.tabs?.onUpdated,(_id,delta,t)=>{if(inWindow(t?.windowId)&&['url','pendingUrl','pinned','splitViewId'].some(k=>k in delta))hit();});
     const memberships=rows=>(rows||[]).map(s=>[s.id,s.bookmarkFolderId,s.spaceBookmarks,s.temporaryTabs]);
+    // Startup and recovery retain the strict membership fence. Only a
+    // deliberate sidebar open can tolerate one unrelated empty Space being
+    // appended if all existing memberships and roots remain identical.
+    const opening = openingSpaces?.length ? structuredClone(memberships(openingSpaces)) : null;
     on(api.storage?.onChanged,(changes,area)=>{
-        if(area==='local'&&changes.spaces
-            &&JSON.stringify(memberships(changes.spaces.oldValue))!==JSON.stringify(memberships(changes.spaces.newValue)))hit();
+        if(area!=='local'||!changes.spaces)return;
+        const {oldValue,newValue}=changes.spaces;
+        const before=JSON.stringify(memberships(oldValue)), after=memberships(newValue);
+        if(before===JSON.stringify(after))return;
+        if(opening && after.length===opening.length+1 &&
+            (oldValue===undefined || before===JSON.stringify(opening)) &&
+            JSON.stringify(after.slice(0,-1))===JSON.stringify(opening)) {
+            const [id,root,pins,today]=after.at(-1);
+            if(typeof id==='string' && id && typeof root==='string' && root &&
+                opening.every(([sid,folder])=>sid!==id && folder!==root) &&
+                Array.isArray(pins) && !pins.length && Array.isArray(today) && !today.length)return;
+        }
+        hit();
     });
     return {check(){if(changed)throw Error('Saved tab or bookmark changed during recovery.');},
         stop(){for(const [event,fn] of listeners)event.removeListener(fn);}};

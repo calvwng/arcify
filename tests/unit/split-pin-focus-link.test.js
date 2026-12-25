@@ -64,7 +64,7 @@ test('explicit focus link never becomes strong witness or hides Today; worker re
  assert.equal((await f.action('activate')).focusOnly,true); noCreates(f);
  await assert.rejects(f.action('close')); assert.equal(f.tabs.length,2);
 });
-for (const kind of ['dissolve','navigation','private','loading','binding','global','root','pin','space','removed']) test(`stale ${kind} choice is rejected`,async()=>{
+for (const kind of ['dissolve','navigation','private','loading','binding','global','layout provisional','protected Favorite','pending creation','layout creation','root','pin','space','removed']) test(`stale ${kind} choice is rejected`,async()=>{
  const f=await ready(), c=await f.action('attachCandidates');
  if(kind==='dissolve')f.tabs[1].splitViewId=-1;
  if(kind==='navigation')f.tabs[0].url='https://different.test';
@@ -72,6 +72,10 @@ for (const kind of ['dissolve','navigation','private','loading','binding','globa
  if(kind==='loading')f.tabs[0].status='loading';
  if(kind==='binding')f.hooks.bindings={1:{bookmarkId:'x'}};
  if(kind==='global')f.hooks.global=1;
+ if(kind==='pending creation')f.store.pendingCreations=new Set([1]);
+ if(kind==='layout creation')f.store.layoutObservedCreations=new Map([[1,{windowId:10}]]);
+ if(kind==='layout provisional')f.store.layoutProvisional=new Set([1]);
+ if(kind==='protected Favorite')f.store.favoriteStore={recovery:{protects:t=>t.id===1&&t.windowId===10}};
  if(kind==='root')f.store.spaces[0].bookmarkFolderId='else';
  if(kind==='pin')f.nodes.find(n=>n.id===f.bookmarkId).title='Changed';
  if(kind==='space')f.store.active[10]='other';
@@ -309,6 +313,35 @@ test('one read-only proof confirms exact settled pair outside real FIFO',async()
  const result=focusConfirm(f,ticket);assert.deepEqual(await focusConfirm(f,ticket),{confirmed:false});
  assert.equal(await f.store.run(()=>{f.tabs[0].status='complete';emitUpdate(1,{status:'complete'});return 'unblocked';}),'unblocked');
  assert.deepEqual(await result,{confirmed:true});
+ assert.deepEqual(await focusConfirm(f,ticket),{confirmed:false});
+ assert.deepEqual({session:f.session,data:f.data,spaces:f.store.spaces},before);
+ assert.deepEqual(f.effects.filter(e=>e[0]==='update'),[['update',1,{active:true}]]);
+ assert.equal(chrome.tabs.onActivated.callbacks.size,0);noCreates(f);
+});
+for(const mode of ['same-receipt-reordered','unrelated-receipt','removed','changed-url','pane-order','extra-key'])test(`deferred focus receipt event: ${mode}`,async()=>{
+ const f=await loadingFixture(),ticket=await f.begin();assert(ticket.confirmationToken);
+ f.tabs[0].status='complete';
+ const key=`10:${f.bookmarkId}`,oldValue=structuredClone(f.session[SPLIT_PIN_FOCUS_LINKS_KEY]);
+ const newValue=reorder(oldValue);
+ assert.notEqual(JSON.stringify(newValue[key]),JSON.stringify(oldValue[key]));
+ if(mode==='unrelated-receipt'){
+  const other=structuredClone(newValue[key]);
+  other.bookmarkId=other.target.bookmark.id='other';
+  other.windowId=99;
+  other.entries.forEach((entry,i)=>{entry.tabId=100+i;});
+  newValue['99:other']=other;
+ }
+ if(mode==='removed')delete newValue[key];
+ if(mode==='changed-url')newValue[key].entries[0].url='https://changed.test';
+ if(mode==='pane-order')newValue[key].entries.reverse();
+ if(mode==='extra-key')newValue[key].extra=true;
+ const unchanged=['same-receipt-reordered','unrelated-receipt'].includes(mode);
+ if(unchanged)f.session[SPLIT_PIN_FOCUS_LINKS_KEY]=newValue;
+ // Changed receipts must retire the offer even when a later read matches again.
+ const before=structuredClone({session:f.session,data:f.data,spaces:f.store.spaces});
+ const pending=focusConfirm(f,ticket);
+ chrome.storage.onChanged.fire({splitPinFocusLinksV1:{oldValue,newValue}},'session');
+ assert.deepEqual(await pending,{confirmed:unchanged});
  assert.deepEqual(await focusConfirm(f,ticket),{confirmed:false});
  assert.deepEqual({session:f.session,data:f.data,spaces:f.store.spaces},before);
  assert.deepEqual(f.effects.filter(e=>e[0]==='update'),[['update',1,{active:true}]]);
@@ -591,4 +624,233 @@ test('explicit Attach still invalidates on unrelated cosmetic updates after ordi
     emitUpdate(45, {title: 'Other page'});
     await assert.rejects(f.action('attach', {candidateToken: strict.candidates[0].candidateToken}), /changed/);
     noCreates(f);
+});
+
+async function shiftedLink() {
+    const f = await coldReview(0);
+    const review = await f.action('activate');
+    await f.action('focusExisting', { candidateToken: review.candidates[0].candidateToken });
+    // Additional restored tabs land before both panes after the review.
+    f.tabs.forEach(t => t.index++);
+    f.tabs.unshift({ ...f.tabs[2], id: 104, index: 0 });
+    f.store.spaces[0].temporaryTabs.unshift(104);
+    f.store = { ...f.store }; // worker replacement
+    f.effects.length = 0;
+    return f;
+}
+test('after explicit cold review, reattach the same shifted pair by session identity with no receipt or Today rewrite', async () => {
+    const f = await shiftedLink();
+    const before = structuredClone({ data: f.data, session: f.session, spaces: f.store.spaces, tabs: f.tabs });
+    const view = await f.action('list');
+    assert.deepEqual(view.linkedSplitIndicators, [{ bookmarkId: f.bookmarkId, paneIds: [101, 102] }]);
+    assert.equal(view.activePaneId, 101);
+    assert.deepEqual(view.pins[0].tabIds, []);
+    assert.equal(view.pins[0].releaseAllowed, false);
+    assert.deepEqual({ data: f.data, session: f.session, spaces: f.store.spaces, tabs: f.tabs }, before);
+    assert.deepEqual((await f.action('activate')).tabIds, [101, 102]);
+    assert.deepEqual(f.effects.filter(e => e[0] === 'update'), [['update', 101, { active: true }]]);
+    await assert.rejects(f.action('close'));
+    assert.deepEqual({ data: f.data, session: f.session, spaces: f.store.spaces, tabs: f.tabs }, before);
+    noCreates(f);
+});
+for (const change of ['swap', 'reverse receipt', 'gap', 'replace', 'group', 'recipe', 'split ID', 'recovery', 'during focus check']) {
+    test('a shifted link does not excuse ' + change, async () => {
+        const f = await shiftedLink();
+        if (change === 'swap') [f.tabs[1].index, f.tabs[2].index] = [2, 1];
+        if (change === 'reverse receipt') f.session[SPLIT_PIN_FOCUS_LINKS_KEY]['20:' + f.bookmarkId].entries.reverse();
+        if (change === 'gap') f.tabs[2].index = 8;
+        if (change === 'replace') { f.tabs[2].id = 108; f.store.spaces[0].temporaryTabs[2] = 108; }
+        if (change === 'group') f.tabs[1].groupId = f.tabs[2].groupId = 8;
+        if (change === 'recipe') f.data[SAVED_SPLITS_KEY][0].pages.reverse();
+        if (change === 'split ID') f.tabs[1].splitViewId = f.tabs[2].splitViewId = 92;
+        if (change === 'recovery') f.store.recoveryCandidates = new Set([102]);
+        if (change === 'during focus check') {
+            let calls = 0;
+            f.hooks.query = () => { if (++calls === 3) f.tabs.forEach(tab => tab.index++); };
+        } else assert.equal((await f.action('list')).linkedSplitIndicators, undefined);
+        await assert.rejects(f.action('activate'));
+        assert.equal(f.effects.filter(e => ['create', 'update', 'remove', 'split'].includes(e[0])).length, 0);
+    });
+}
+
+async function navigatedReceipt(change) {
+    const f = fixture();
+    const { bookmarkId } = await f.run();
+    f.action = (action, extra = {}) => f.run({ action, bookmarkId, ...extra });
+    for (const tab of f.tabs) Object.assign(tab, { status: 'complete', url: 'https://navigated.test/' + tab.id });
+    if (change === 'reversed') [f.tabs[0].index, f.tabs[1].index] = [1, 0];
+    if (change === 'split changed') for (const tab of f.tabs) tab.splitViewId = 71;
+    if (change === 'provisional') f.store.provisional = new Set([2]);
+    if (change === 'partial') {
+        f.tabs.pop();
+        f.tabs[0].splitViewId = -1;
+        f.store.spaces[0].temporaryTabs = [1];
+    }
+    if (change === 'other Space') {
+        f.store.spaces[0].temporaryTabs = [];
+        f.store.spaces.push({ id: 'private', bookmarkFolderId: 'elsewhere', temporaryTabs: [1, 2], spaceBookmarks: [] });
+    }
+    f.effects.length = 0;
+    return f;
+}
+
+for (const change of ['reversed', 'split changed', 'provisional', 'partial', 'other Space']) {
+    test('navigated session panes require an explicit decision after ' + change, async () => {
+        const f = await navigatedReceipt(change);
+        const state = () => structuredClone([f.tabs, f.data, f.session, f.store.spaces, f.nodes]);
+        const before = state();
+        const review = await f.action('activate');
+        assert.equal(review.openReview, true);
+        assert.equal(review.unavailable, true);
+        assert.deepEqual(review.candidates, []);
+        assert.ok(review.openNewToken);
+        assert.deepEqual(state(), before);
+        assert(!f.effects.some(([op]) => ['create', 'split', 'update', 'remove'].includes(op)));
+    });
+}
+
+test('explicit Open new rechecks stale session pane identity even without native events', async () => {
+    const f = await navigatedReceipt('reversed');
+    const review = await f.action('activate');
+    f.tabs[0].url += '/again';
+    await assert.rejects(f.action('openNew', { candidateToken: review.openNewToken }));
+    noCreates(f);
+});
+
+test('explicit Open new after a stale receipt preserves navigated panes and opens only once', async () => {
+    const f = await navigatedReceipt('split changed');
+    const review = await f.action('activate');
+    const initial = structuredClone(f.tabs);
+    const open = () => f.action('openNew', { candidateToken: review.openNewToken });
+    const result = await open();
+    assert.deepEqual(result.tabIds, [3, 4]);
+    await assert.rejects(open());
+    assert.equal(f.effects.filter(e => e[0] === 'create').length, 2);
+    assert.deepEqual(f.tabs.slice(0, 2), initial);
+});
+
+test('an intact navigated session pair still focuses without creating a pair', async () => {
+    const f = await navigatedReceipt('intact');
+    const result = await f.action('activate');
+    assert.equal(result.reused, true);
+    assert.deepEqual(result.tabIds, [1, 2]);
+    noCreates(f);
+});
+
+test('a session receipt missing its Space cannot authorize a fresh pair', async () => {
+    const f = await navigatedReceipt('reversed');
+    delete Object.values(f.session[SPLIT_PIN_SESSION_KEY])[0].spaceId;
+    await assert.rejects(f.action('activate'), /changed/);
+    noCreates(f);
+});
+
+for (const change of ['loading', 'pending', 'discarded', 'unloaded', 'missing status']) {
+    test('cold restore offers no focus or automatic creation for one match and an unsettled ' + change + ' partner', async () => {
+        const f = await coldReview();
+        const partner = f.tabs[1];
+        partner.url = 'https://unrelated.test/';
+        if (change === 'pending') partner.pendingUrl = 'https://elsewhere.test/';
+        else if (change === 'discarded') partner.discarded = true;
+        else if (change === 'missing status') delete partner.status;
+        else partner.status = change;
+        const before = structuredClone([f.tabs, f.data, f.session, f.store.spaces]);
+        const review = await f.action('activate');
+        assert.equal(review.openReview, true);
+        assert.equal(review.unavailable, true);
+        assert.deepEqual(review.candidates, []);
+        assert.deepEqual([f.tabs, f.data, f.session, f.store.spaces], before);
+        Object.assign(partner, { status: 'complete', discarded: false });
+        delete partner.pendingUrl;
+        await assert.rejects(f.action('openNew', { candidateToken: review.openNewToken }));
+        noCreates(f);
+    });
+}
+
+test('an entirely unrelated unsettled pair does not trigger a review by native strip position', async () => {
+    const f = await coldReview();
+    f.tabs[0].url = 'https://unrelated-a.test/';
+    f.tabs[1].url = 'https://unrelated-b.test/';
+    f.tabs[1].status = 'loading';
+    assert.deepEqual((await f.action('activate')).tabIds, [104, 105]);
+});
+
+
+for (const phase of ['pending creation', 'layout creation']) {
+    test('cold matching pair with a ' + phase + ' cannot be offered for focus or implicitly reopened', async () => {
+        const f = await coldReview();
+        if (phase === 'pending creation') f.store.pendingCreations = new Set([102]);
+        else f.store.layoutObservedCreations = new Map([[102, { windowId: 20 }]]);
+        const result = await f.action('activate');
+        assert.equal(result.openReview, true);
+        assert.equal(result.unavailable, true);
+        assert.deepEqual(result.candidates, []);
+        assert(!f.effects.some(([op]) => ['create', 'split', 'update', 'remove'].includes(op)));
+    });
+}
+
+test('a stale Space in this bookmark’s session receipt cannot silently replace surviving navigated pages', async () => {
+    const f = await navigatedReceipt('partial');
+    Object.values(f.session[SPLIT_PIN_SESSION_KEY])[0].spaceId = 'previous';
+    const review = await f.action('activate');
+    assert.equal(review.openReview, true);
+    assert.deepEqual(review.candidates, []);
+    assert.equal(review.unavailable, true);
+    noCreates(f);
+});
+
+for (const state of ['other Space', 'duplicate owner', 'logical pin', 'dual membership', 'Favorite',
+    'transient', 'native pinned', 'layout partner', 'observed partner', 'protected partner']) {
+    test('cold restore guards a matching Today pane with an uncertain ' + state, async () => {
+        const f = await coldReview();
+        const local = f.store.spaces[0], other = {id:'private',bookmarkFolderId:'another',temporaryTabs:[],spaceBookmarks:[]};
+        f.store.spaces.push(other);
+        if (state === 'other Space' || state === 'logical pin') local.temporaryTabs.splice(1, 1);
+        if (state === 'other Space' || state === 'duplicate owner') other.temporaryTabs.push(102);
+        if (state === 'logical pin' || state === 'dual membership') local.spaceBookmarks.push(102);
+        if (state === 'Favorite') f.hooks.global = 102;
+        if (state === 'transient') f.store.transientWindows = { isTransientTab: id => id === 102 };
+        if (state === 'native pinned') f.tabs[1].pinned = true;
+        if (state.endsWith(' partner')) f.tabs[1].url = 'https://unrelated.test/';
+        if (state === 'layout partner') f.store.layoutProvisional = new Set([102]);
+        if (state === 'observed partner') f.store.layoutObservedCreations = new Map([[102, {windowId:20}]]);
+        if (state === 'protected partner') f.store.favoriteStore = {recovery:{protects:t => t.id === 102}};
+        const before = structuredClone([f.store.spaces, f.tabs, f.session, f.data]);
+        const review = await f.action('activate');
+        assert.equal(review.openReview, true);
+        assert.equal(review.unavailable, true);
+        assert.deepEqual(review.candidates, []);
+        assert.deepEqual([f.store.spaces, f.tabs, f.session, f.data], before);
+        assert(!f.effects.some(([op]) => ['create', 'split', 'update', 'remove'].includes(op)));
+    });
+}
+
+test('settled ownership after an unavailable review retires the prior Open new choice', async () => {
+    const f = await coldReview();
+    f.store.pendingCreations = new Set([102]);
+    const review = await f.action('activate');
+    assert.equal(review.unavailable, true);
+    f.store.pendingCreations.clear();
+    await assert.rejects(f.action('openNew', {candidateToken:review.openNewToken}));
+    noCreates(f);
+    const current = await f.action('activate');
+    assert.deepEqual(current.candidates[0].entries.map(e => e.tabId), [101, 102]);
+});
+
+test('a matching pair wholly in another Space remains private and does not block a distinct saved pin', async () => {
+    const f = await coldReview();
+    f.store.spaces[0].temporaryTabs = [103];
+    f.store.spaces.push({id:'other', bookmarkFolderId:'other-root', temporaryTabs:[101,102], spaceBookmarks:[]});
+    const before = structuredClone(f.tabs);
+    assert.deepEqual((await f.action('activate')).tabIds, [104,105]);
+    assert.deepEqual(f.tabs.slice(0, 3), before);
+});
+
+test('a different saved identity cannot claim surviving navigated pages on ordinary reopen', async () => {
+    const f = await navigatedReceipt('reversed');
+    const session = f.session[SPLIT_PIN_SESSION_KEY], [key] = Object.keys(session);
+    session['10:other'] = {...session[key], bookmarkId:'other'};
+    delete session[key];
+    const before = structuredClone(f.tabs);
+    assert.deepEqual((await f.action('activate')).tabIds, [3,4]);
+    assert.deepEqual(f.tabs.slice(0,2), before);
 });

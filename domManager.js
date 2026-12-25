@@ -158,14 +158,30 @@ export function showSpaceNameInput() {
 }
 
 export function activateTabInDOM(tabId) {
-    // Remove active class from all tabs and pinned favicons
-    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-    document.querySelectorAll('.pinned-favicon').forEach(f => f.classList.remove('active'));
+    clearAllActiveStates();
+    if (!Number.isSafeInteger(tabId) || tabId <= 0) return;
 
-    // If there's a tab element with this ID, mark it active
-    const targetTab = document.querySelector(`[data-tab-id="${tabId}"]`);
-    if (targetTab) {
-        targetTab.classList.add('active');
+    // Limit candidates before checking visibility. Cached Spaces, closed
+    // bookmarks, drag previews and inactive folder projections cannot win.
+    const live = `[data-tab-id="${tabId}"]`;
+    const scope = '#spacesList > .space.active';
+    const rows = document.querySelectorAll([
+        `${scope} .tab${live}:not(.bookmark-only)`,
+        `${scope} .unresolved-saved-pin[data-unresolved-tab-id="${tabId}"]`,
+        `#pinnedFavicons .pinned-favicon${live}:not(.favorite-closed)`
+    ].join(', '));
+    for (const row of rows) {
+        if (row.closest('[hidden], [inert], [aria-hidden="true"], .space-content.hidden, .folder-content.collapsed, .pinned-tabs.collapsed')) continue;
+        const collapsed = row.closest('.folder-collapsed-tabs');
+        if (collapsed && !collapsed.parentElement?.classList.contains('collapsed')) continue;
+        let visible = true;
+        for (let node = row; node; node = node.parentElement) {
+            if (node.style?.display === 'none' || node.style?.visibility === 'hidden') { visible = false; break; }
+        }
+        if (!visible) continue;
+        if (row.classList.contains('unresolved-saved-pin')) row.setAttribute('aria-current', 'true');
+        else row.classList.add('active');
+        break;
     }
 }
 
@@ -222,14 +238,16 @@ export function showTabContextMenu(x, y, tab, isPinned, isBookmarkOnly, tabEleme
             if (!session.active || !contextMenu.contains(item)) return;
             // Transfer focus before removing the menu; refresh then restores the
             // same live row identity without overriding later user focus.
-            if (['createSplitView', 'endSplitView', 'saveSplitView', 'attachSplitView', 'rename', 'editUrl', 'copySavedUrl'].includes(action) && contextMenu.contains(document.activeElement) && tabElement.isConnected) tabElement.focus({ preventScroll: true });
-            closeMenu(); void callback();
+            if (['createSplitView', 'endSplitView', 'saveSplitView', 'savePickedPinsAsSplit', 'attachSplitView', 'rename', 'editUrl', 'copySavedUrl'].includes(action) && contextMenu.contains(document.activeElement) && tabElement.isConnected) tabElement.focus({ preventScroll: true });
+            if (action === "savePickedPinsAsSplit") { try { void callback(); } finally { closeMenu(); } }
+            else { closeMenu(); void callback(); }
         }, { once: true });
         item.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); item.click(); } });
         contextMenu.append(item);
     };
     if (splitActions) {
         addAction('Create Split View', splitActions.create, 'createSplitView');
+        addAction('Save as Split View', splitActions.savePickedPins, 'savePickedPinsAsSplit');
         addAction('End Split View', splitActions.end, 'endSplitView');
         addAction('Pin Split View', splitActions.save, 'saveSplitView');
         addAction('Attach open Split View…', splitActions.attach, 'attachSplitView');
@@ -901,8 +919,10 @@ export function getTempContainer(spaceElement) {
  * Clear active state from all tabs and pinned favicons
  */
 export function clearAllActiveStates() {
-    document.querySelectorAll('.tab, .pinned-favicon')
+    document.querySelectorAll('.tab.active, .pinned-favicon.active')
         .forEach(el => el.classList.remove('active'));
+    document.querySelectorAll('.unresolved-saved-pin[aria-current]')
+        .forEach(el => el.removeAttribute('aria-current'));
 }
 
 // ============================================================================

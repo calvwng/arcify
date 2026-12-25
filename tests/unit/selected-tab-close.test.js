@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { closeSelectedTabs, registerSelectedTabClose } from '../../selected-tab-close.js';
-import { createSelectedTabClose, installSelectionCloseKeys } from '../../selected-tab-close-ui.js';
+import { createSelectedTabClose, createPinnedRowClose, installSelectionCloseKeys } from '../../selected-tab-close-ui.js';
 import { Utils } from '../../utils.js';
 import { parseHTML } from 'linkedom';
 function fixture() {
@@ -10,9 +11,11 @@ function fixture() {
  const store={spaces:[{id:'s',bookmarkFolderId:'root',temporaryTabs:[1,3],spaceBookmarks:[2]}],active:{10:'s'},run:fn=>fn(),isGlobalTab:id=>hooks.global===id,isTransientTab:id=>hooks.transient !== undefined && hooks.transient===(id?.id||id)};
  const nodes=[{id:'root',parentId:'arc'},{id:'pin',parentId:'root',url:'https://pin.test/'}];
  globalThis.chrome={windows:{get:async id=>({id,type:'normal'})},bookmarks:{get:async id=>nodes.filter(n=>n.id===id),search:async()=>[{id:'arc'}],getChildren:async id=>nodes.filter(n=>n.parentId===id)},tabs:{get:async id=>{await hooks.get?.(id);if(!tabs.has(id))throw Error('Missing');return {...tabs.get(id)};},remove:async id=>{removed.push(id);await hooks.remove?.(id);tabs.delete(id);}}};
+ const session={spaceSession:true, activeSpaces:{10:'s'}, spaceRecoveryCandidates:[]};
+ chrome.storage={session:{get:async()=>structuredClone(session)}};
  Utils.getPinnedTabState=async id=>{await hooks.binding?.(id);return bindings[id]};
  const request={windowId:10,spaceId:'s',bookmarkFolderId:'root',entries:[{tabId:1,url:tabs.get(1).url},{tabId:2,url:tabs.get(2).url,bookmarkId:'pin',parentId:'root'}]};
- return {removed,hooks,bindings,tabs,store,nodes,request,run:()=>closeSelectedTabs(store,request)};
+ return {removed,hooks,bindings,tabs,store,session,nodes,request,run:()=>closeSelectedTabs(store,request)};
 }
 test('closes exact Today and pin live IDs, leaves saved records and unrelated tab',async()=>{const f=fixture();const r=await f.run();assert.equal(r.success,true);assert.deepEqual(f.removed,[1,2]);assert(f.tabs.has(3));assert.equal(f.nodes.length,2);assert.equal(f.bindings[2].bookmarkId,'pin')});
 for(const reason of ['removed','replaced','moved','url','owner','duplicate','global','transient','binding','pin-parent','active','split','native-pin'])test(`rejects whole batch before remove: ${reason}`,async()=>{
@@ -211,4 +214,388 @@ test('Ctrl+W and Cmd+W remain untouched by the selection close listener',()=>{
  let captures=0;installSelectionCloseKeys(document,()=>{captures++;return {close(){throw Error('must not close')}}});
  for(const modifiers of [{ctrlKey:true},{metaKey:true}]){const e=new window.Event('keydown',{bubbles:true,cancelable:true});Object.assign(e,{key:'w',...modifiers});document.querySelector('.tab').dispatchEvent(e);assert.equal(e.defaultPrevented,false)}
  assert.equal(captures,0);
+});
+
+function pinnedRowClose() {
+    const f = todayRowClose();
+    f.request.entries = [{ tabId: 2, url: f.tabs.get(2).url, bookmarkId: 'pin', parentId: 'root' }];
+    delete f.request.keepTodayFocus;
+    delete f.request.reverseTodayOrder;
+    f.activate(2);
+    return f;
+}
+
+test('single pinned menu close uses a same-Space successor instead of the native foreign tab', async () => {
+    const f = pinnedRowClose(), requests = [], messages = [];
+    const close = createSelectedTabClose({ sendRequest: request => {
+        requests.push(request); return closeSelectedTabs(f.store, request);
+    }, showStatus: m => messages.push(m) });
+    await close(f.request, { validate: () => true, clear() {} }).close();
+    assert.deepEqual(f.effects, [['select', 1], ['close', 2]]);
+    assert.equal(requests[0].keepPinnedFocus, true);
+    assert.equal(f.tabs.get(1).active, true);
+    assert.equal(f.store.active[10], 's');
+    assert.equal(f.nodes[1].id, 'pin');
+    assert.equal(f.bindings[2].bookmarkId, 'pin');
+    assert.match(messages[0], /Saved pins and Favorites are kept/);
+    assert.equal(f.events.size, 0);
+});
+
+test('active pin uses a same-Space live pin when no Today tab can be used', async () => {
+    const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+    f.tabs.get(1).windowId = 20; f.tabs.delete(3); f.store.spaces[0].temporaryTabs = [1];
+    f.tabs.set(6, { id: 6, windowId: 10, url: 'https://same-space-pin.test/' });
+    f.nodes.push({ id: 'pin-sibling', parentId: 'root', url: 'https://same-space-pin.test/' });
+    f.bindings[6] = {bookmarkId: 'pin-sibling'};
+    f.store.spaces[0].spaceBookmarks.push(6);
+    assert.equal((await f.run()).success, true);
+    assert.deepEqual(f.effects, [['select', 6], ['close', 2]]);
+    assert(f.tabs.has(4)); assert(f.tabs.has(6)); assert(f.tabs.has(1));
+    assert.deepEqual(f.nodes.map(n => n.id), ['root', 'pin', 'pin-sibling']);
+});
+
+test('last live active pin keeps the Space with a verified quiet page', async () => {
+    const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+    f.tabs.get(1).windowId = 20; f.tabs.delete(3); f.store.spaces[0].temporaryTabs = [1];
+    const url = 'chrome-extension://test/empty-space.html';
+    chrome.runtime = { getURL: name => 'chrome-extension://test/' + name };
+    chrome.tabs.create = async params => {
+        assert.deepEqual(params, { windowId: 10, url, active: false });
+        f.effects.push(['create', 5]);
+        f.tabs.set(5, {id:5, windowId:10, url, active:false});
+        return { ...f.tabs.get(5) };
+    };
+    assert.equal((await f.run()).success, true);
+    assert.deepEqual(f.effects, [['create', 5], ['select', 5], ['close', 2]]);
+    assert.equal(f.tabs.get(5).active, true); assert(f.tabs.has(4));
+    assert.equal(f.store.active[10], 's'); assert.equal(f.nodes[1].id, 'pin');
+});
+
+for (const role of ['inactive pin', 'foreign tab is in another window']) test('pinned row close leaves native focus alone if ' + role, async () => {
+    const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+    if (role === 'inactive pin') f.activate(4);
+    else { f.tabs.get(4).windowId = 20; f.tabs.get(1).windowId = 20; f.tabs.get(3).windowId = 20; }
+    assert.equal((await f.run()).success, true);
+    assert.deepEqual(f.effects, [['close', 2]]);
+    assert.equal(f.nodes[1].id, 'pin');
+});
+
+test('later deliberate activation cancels active-pin close and is never overridden', async () => {
+    const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+    f.hooks.get = id => { if (id === 1) f.activate(4); };
+    assert.equal((await f.run()).success, false);
+    assert.deepEqual(f.effects, []); assert.equal(f.tabs.get(4).active, true);
+    assert(f.tabs.has(2)); assert.equal(f.nodes[1].id, 'pin'); assert.equal(f.events.size, 0);
+});
+
+test('pin successor that changed Space during validation cannot be activated', async () => {
+    const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+    f.hooks.get = id => { if (id === 1) {
+        f.store.spaces[0].temporaryTabs = [3];
+        f.store.spaces[1].temporaryTabs.push(1);
+    }};
+    assert.equal((await f.run()).success, false);
+    assert.deepEqual(f.effects, []); assert(f.tabs.has(2));
+});
+
+test('the singleton pin close policy rejects Today, mixed policies, and batch', async () => {
+    for (const kind of ['today','mixed','batch']) {
+        const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+        const today = { tabId:1,url:f.tabs.get(1).url };
+        if(kind==='today') f.request.entries = [today];
+        if(kind==='mixed') Object.assign(f.request,{ keepTodayFocus: true, reverseTodayOrder: false });
+        if(kind==='batch') f.request.entries.push(today);
+        assert.equal((await f.run()).success, false); assert.deepEqual(f.effects, []);
+    }
+});
+
+
+for (const lost of [false, true]) test('real sidebar pinned minus event stays guarded, lost identity ' + lost, async () => {
+    const f = pinnedRowClose();
+    const { document, window } = parseHTML('<html><body><div id="spacesList"><div class="space active" data-space-id="s"><div data-tab-type="pinned"><div class="folder" data-bookmark-id="nested"><div><div class="tab" data-tab-id="2" data-bookmark-id="pin" data-url="https://a.test/2"><button type="button" class="tab-close">-</button></div></div></div></div></div></div></body></html>');
+    f.nodes[1].parentId = 'nested';
+    f.nodes.push({ id:'nested', parentId:'root' });
+    const row = document.querySelector('.tab'), button = row.querySelector('button'), sends = [], reports = [];
+    const selectedTabClose = createSelectedTabClose({
+        sendRequest: message => { sends.push(message); return closeSelectedTabs(f.store, message); },
+        showStatus: text => reports.push(text)
+    });
+    const closePinnedRow = createPinnedRowClose({
+        getContext: () => ({windowId:10,activeSpaceId:'s',spaces:f.store.spaces}), selectedTabClose,
+        showStatus: text => reports.push(text)
+    });
+    const source = readFileSync(new URL('../../sidebar.js', import.meta.url), 'utf8').replaceAll('\r','');
+    const actionStart = source.indexOf("    actionButton.addEventListener('click', async (e) => {");
+    const actionEnd = source.indexOf('    // --- Function to update display based on overrides ---', actionStart);
+    const closeStart = source.indexOf('async function closeTab(tabElement,');
+    const closeEnd = source.indexOf('async function createTabElement(', closeStart);
+    assert(actionStart >= 0 && actionEnd > actionStart && closeStart >= 0 && closeEnd > closeStart);
+    const init = new Function('actionButton','tabElement','tab','isPinned','isBookmarkOnly','spaces','activeSpaceId','Logger','isSplitPinUrl','closePinnedRow',
+        source.slice(closeStart,closeEnd) + source.slice(actionStart,actionEnd));
+    const add = button.addEventListener.bind(button);
+    let closePromise;
+    button.addEventListener = (name, handler) => add(name, event => { closePromise = handler(event); });
+    init(button,row,{...f.tabs.get(2)},true,false,f.store.spaces,'s',{log(){}},() => false,closePinnedRow);
+    if (lost) {
+        delete row.dataset.bookmarkId;
+        f.store.spaces[0].spaceBookmarks = [];
+    }
+    button.dispatchEvent(new window.Event('click',{bubbles:true,cancelable:true}));
+    await closePromise;
+    if (lost) {
+        assert.deepEqual(sends, []);
+        assert.deepEqual(f.effects, []);
+        assert(f.tabs.has(2));
+        return;
+    }
+    assert.equal(sends.length, 1);
+    assert.deepEqual(sends[0].entries,[{tabId:2,url:'https://a.test/2',bookmarkId:'pin',parentId:'nested'}]);
+    assert.equal(sends[0].keepPinnedFocus,true);
+    assert.deepEqual(f.effects,[['select',1],['close',2]]);
+    assert.deepEqual(f.nodes.map(n => n.id),['root','pin','nested']);
+    assert(f.tabs.has(4)); assert.equal(f.tabs.get(4).active,false);
+    assert.match(reports.join(' '),/Saved pins and Favorites are kept/);
+});
+
+test('pinned minus refuses a stale or detached row instead of direct native remove', async () => {
+    const f = pinnedRowClose();
+    const { document } = parseHTML('<html><body><div class="space" data-space-id="s"><div data-tab-type="pinned"><div class="tab" data-tab-id="7" data-bookmark-id="pin" data-url="https://a.test/2"></div></div></div></body></html>');
+    const messages = [];
+    const closePinnedRow = createPinnedRowClose({
+        getContext: () => ({windowId:10,activeSpaceId:'s',spaces:f.store.spaces}),
+        selectedTabClose: () => { throw Error('must not send'); }, showStatus: m => messages.push(m)
+    });
+    const row = document.querySelector('.tab');
+    await closePinnedRow(row,2);
+    row.dataset.tabId='2'; row.hidden = true;
+    await closePinnedRow(row,2);
+    row.hidden = false; row.remove();
+    await closePinnedRow(row,2);
+    assert.equal(messages.length,3); assert.deepEqual(f.effects,[]);
+});
+
+for (const scope of ['inactive', 'hidden', 'collapsed', 'inert', 'aria-hidden', 'offscreen Space']) {
+    test('minus requires a visible live row in the current Space for ' + scope, async () => {
+        const f = pinnedRowClose();
+        const { document } = parseHTML('<main id="spacesList"><div class="space active" data-space-id="s"><div data-tab-type="pinned"><div class="tab" data-tab-id="2" data-bookmark-id="pin" data-url="https://a.test/2"></div></div></div></main>');
+        const row = document.querySelector('.tab'), space = row.closest('.space');
+        if (scope === 'inactive') space.classList.remove('active');
+        if (scope === 'hidden') row.hidden = true;
+        if (scope === 'collapsed') row.parentElement.className = 'pinned-tabs collapsed';
+        if (scope === 'inert') space.setAttribute('inert','');
+        if (scope === 'aria-hidden') row.setAttribute('aria-hidden','true');
+        if (scope === 'offscreen Space') space.style.display = 'none';
+        const minus = createPinnedRowClose({
+            getContext: () => ({ windowId:10, activeSpaceId:'s', spaces:f.store.spaces }),
+            selectedTabClose: () => assert.fail('hidden row requested close'), showStatus: () => {}
+        });
+        await minus(row, 2);
+        assert.deepEqual(f.effects, []);
+    });
+}
+
+for (const mode of ['provisional', 'recovery', 'inactive split', 'duplicate root', 'activation before queue', 'activation during preflight', 'source rebound', 'successor rebound']) {
+    test('active-pin close refuses ' + mode + ' without removing a tab', async () => {
+        const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+        if (mode === 'provisional') f.store.provisional = new Set([2]);
+        if (mode === 'recovery') f.store.recoveryCandidates = new Set([2]);
+        if (mode === 'inactive split') { f.tabs.get(2).splitViewId = 7; f.activate(1); }
+        if (mode === 'duplicate root') f.store.spaces[1].bookmarkFolderId = 'root';
+        if (mode === 'activation before queue') f.store.run = fn => { f.activate(4); return fn(); };
+        if (mode === 'activation during preflight') f.hooks.get = id => { if (id === 2) f.activate(4); };
+        if (mode === 'source rebound') {
+            let reads = 0;
+            f.hooks.get = id => { if (id === 2 && ++reads === 4) f.bindings[2].bookmarkId = 'new'; };
+        }
+        if (mode === 'successor rebound') {
+            f.store.spaces[0].temporaryTabs = [];
+            f.store.spaces[0].spaceBookmarks.push(6);
+            f.tabs.set(6, { ...f.tabs.get(2), id:6, active:false });
+            f.nodes.push({ id:'twin', parentId:'root', url:f.nodes[1].url });
+            f.bindings[6] = { bookmarkId:'twin' };
+            f.hooks.get = id => { if (id === 6) f.bindings[6].bookmarkId = 'new'; };
+        }
+        assert.equal((await f.run()).success, false);
+        assert.deepEqual(f.removed, []);
+        if (mode !== 'source rebound') assert.deepEqual(f.effects, []);
+        assert(f.tabs.has(2));
+        assert.equal(f.events.size, 0);
+    });
+}
+
+test('an activation in another window does not invalidate an exact same-URL source close', async () => {
+    const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+    f.tabs.get(1).url = f.tabs.get(2).url;
+    f.hooks.get = () => f.activate(77, 99);
+    assert.equal((await f.run()).success, true);
+    assert.deepEqual(f.effects, [['select',1],['close',2]]);
+    assert(f.tabs.has(1)); assert.equal(f.nodes[1].id, 'pin');
+});
+
+for (const mode of ['navigate', 'loading', 'detach', 'split', 'replaced', 'inactive detach', 'inactive split', 'inactive replaced', 'bookmark removed', 'bookmark moved',
+    'ancestor moved', 'successor split', 'successor gone', 'successor bookmark', 'successor rebound',
+    'unrelated tab', 'unrelated bookmark', 'unrelated binding', 'favicon']) {
+    test('late active-pin close observation during final binding read: ' + mode, async () => {
+        const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+        const attached = new Set();
+        function event() {
+            const listeners = new Set();
+            return {
+                addListener(fn) { listeners.add(fn); attached.add(fn); },
+                removeListener(fn) { listeners.delete(fn); attached.delete(fn); },
+                emit(...args) { for (const fn of listeners) fn(...args); }
+            };
+        }
+        Object.assign(chrome.tabs, { onUpdated:event(), onRemoved:event(), onReplaced:event(), onDetached:event() });
+        Object.assign(chrome.bookmarks, { onRemoved:event(), onMoved:event(), onChanged:event() });
+        chrome.storage.onChanged = event();
+        f.nodes.push({ id:'sub', parentId:'root' }, { id:'folder', parentId:'sub' });
+        f.nodes[1].parentId = f.request.entries[0].parentId = 'folder';
+        f.store.spaces[0].temporaryTabs = [];
+        f.store.spaces[0].spaceBookmarks.push(6);
+        f.tabs.set(6, { ...f.tabs.get(2), id:6, active:false });
+        f.nodes.push({ id:'twin', parentId:'root', url:f.nodes[1].url });
+        f.bindings[6] = { bookmarkId:'twin' };
+        const inactive = mode.startsWith('inactive ');
+        if (inactive) f.activate(1);
+        let selected = false, afterNativeRead = false, fired = false, reads = 0;
+        f.hooks.afterSelect = () => { selected = true; };
+        f.hooks.get = id => { if (id === 2 && (selected || (inactive && ++reads === 2))) afterNativeRead = true; };
+        f.hooks.binding = id => {
+            if (!afterNativeRead || id !== 2 || fired) return;
+            fired = true;
+            const { tabs, bookmarks, storage } = chrome;
+            const change = (tabId, delta) => tabs.onUpdated.emit(tabId, delta, Object.assign(f.tabs.get(tabId), delta));
+            if (mode === 'navigate') change(2, { url:'https://unsaved.test/' });
+            if (mode === 'loading') change(2, { status:'loading' });
+            if (mode.endsWith('detach')) { f.tabs.get(2).windowId = 20; tabs.onDetached.emit(2, { oldWindowId:10 }); }
+            if (mode === 'split' || mode === 'inactive split') change(2, { splitViewId:9 });
+            if (mode.endsWith('replaced')) tabs.onReplaced.emit(22, 2);
+            if (mode === 'bookmark removed') { f.nodes.splice(1, 1); bookmarks.onRemoved.emit('pin', { parentId:'folder' }); }
+            if (mode === 'bookmark moved') { f.nodes[1].parentId = 'archive'; bookmarks.onMoved.emit('pin', { parentId:'archive' }); }
+            if (mode === 'ancestor moved') { f.nodes[2].parentId = 'archive'; bookmarks.onMoved.emit('sub', { parentId:'archive' }); }
+            if (mode === 'successor split') change(6, { splitViewId:9 });
+            if (mode === 'successor gone') { f.tabs.delete(6); tabs.onRemoved.emit(6, { windowId:10 }); }
+            if (mode === 'successor bookmark') { f.nodes.pop(); bookmarks.onRemoved.emit('twin', { parentId:'root' }); }
+            if (mode === 'successor rebound' || mode === 'unrelated binding') {
+                const target = mode === 'successor rebound' ? 6 : 4;
+                const oldValue = { ...f.bindings };
+                f.bindings[target] = { bookmarkId:'other' };
+                storage.onChanged.emit({ pinnedTabStatesById:{ oldValue, newValue:f.bindings } }, 'local');
+            }
+            if (mode === 'unrelated tab') change(4, { url:'https://unsaved.test/' });
+            if (mode === 'unrelated bookmark') bookmarks.onRemoved.emit('other', { parentId:'root' });
+            if (mode === 'favicon') change(2, { favIconUrl:'https://example.test/icon.png' });
+        };
+        const result = await f.run();
+        assert(fired);
+        const ok = mode.startsWith('unrelated') || mode === 'favicon';
+        assert.deepEqual(f.removed, ok ? [2] : []);
+        assert.equal(result.success, ok);
+        assert.deepEqual(f.effects.filter(([operation]) => operation === 'select'), inactive ? [] : [['select', 6]]);
+        assert.equal(f.events.size, 0);
+        assert.equal(attached.size, 0);
+    });
+}
+
+for (const mode of ['load', 'navigate', 'split', 'reassigned']) {
+    test('a new quiet successor must still belong to this close at dispatch: ' + mode, async () => {
+        const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+        f.tabs.get(1).windowId = 20; f.tabs.delete(3);
+        const events = new Set();
+        chrome.tabs.onUpdated = { addListener:fn => events.add(fn), removeListener:fn => events.delete(fn) };
+        chrome.runtime = { getURL:name => 'chrome-extension://test/' + name };
+        chrome.tabs.create = async options => {
+            f.tabs.set(5, { id:5, ...options });
+            return { ...f.tabs.get(5) };
+        };
+        f.hooks.afterSelect = () => {
+            f.hooks.binding = () => {
+                delete f.hooks.binding;
+                if (mode === 'reassigned') { f.store.spaces[1].temporaryTabs.push(5); return; }
+                const change = mode === 'navigate' ? { url:'https://unsaved.test/' } :
+                    mode === 'split' ? { splitViewId:7 } : { status:'loading', url:chrome.runtime.getURL('empty-space.html') };
+                const tab = Object.assign(f.tabs.get(5), change);
+                for (const fn of events) fn(5, change, tab);
+            };
+        };
+        const result = await f.run();
+        assert.deepEqual(f.removed, mode === 'load' ? [2] : []);
+        assert.equal(result.success, mode === 'load');
+        assert.equal(events.size, 0);
+    });
+}
+
+for (const active of [true, false]) {
+    for (const [reason, mutate] of Object.entries({
+        'stale persisted Space': f => f.session.activeSpaces[10] = 'other',
+        'unavailable session': f => f.session.spaceSession = false,
+        'persisted recovery': f => f.session.spaceRecoveryCandidates.push(2),
+        'pending layout recovery': f => f.store.layoutProvisional = new Set([2]),
+        'protected Favorite recovery': f => f.store.favoriteStore = { recovery: { protects: t => t.id === 2 && t.windowId === 10 } }
+    })) test((active ? 'active' : 'inactive') + ' pin close rejects ' + reason + ' before choosing a successor', async () => {
+        const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+        if (!active) f.activate(1);
+        mutate(f);
+        assert.equal((await f.run()).success, false);
+        assert.deepEqual(f.effects, []);
+    });
+    for (const [reason, mutate, allowed] of [
+        ['recursive Arcify removal', f => {
+            // Recursive folder removal sends only the ancestor notification.
+            f.nodes.splice(0); chrome.bookmarks.onRemoved.emit('arc', { parentId:'places' });
+        }],
+        ['same-window active Space ABA', () => {
+            chrome.storage.onChanged.emit({ activeSpaces: { oldValue: {10:'s'}, newValue:{10:'other'} } }, 'session');
+            chrome.storage.onChanged.emit({ activeSpaces: { oldValue: {10:'other'}, newValue:{10:'s'} } }, 'session');
+        }],
+        ['pending session recovery', () => chrome.storage.onChanged.emit({
+            spaceRecoveryCandidates: { oldValue: [], newValue: [2] }
+        }, 'session')],
+        ['window removal', () => chrome.windows.onRemoved.emit(10)],
+        ['another window closing', () => chrome.windows.onRemoved.emit(11), true],
+        ['other-window selection', () => chrome.storage.onChanged.emit({
+            activeSpaces: { oldValue: {10:'s',11:'s'}, newValue:{10:'s',11:'another'} }
+        }, 'session'), true],
+        ['unrelated recovery', () => chrome.storage.onChanged.emit({
+            spaceRecoveryCandidates: { oldValue: [], newValue: [4] }
+        }, 'session'), true],
+        ['unchanged bookmark identity', () => chrome.storage.onChanged.emit({
+            pinnedTabStatesById: { oldValue: {2:{bookmarkId:'pin', pinnedUrl:'https://old.test/'}},
+                newValue: {2:{bookmarkId:'pin', pinnedUrl:'https://pin.test/'}} }
+        }, 'local'), true]
+    ]) test((active ? 'active' : 'inactive') + ' pin close during final binding read, ' + reason, async () => {
+        const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+        if (!active) f.activate(1);
+        const listeners = new Set();
+        const event = () => {
+            const handlers = new Set();
+            return {
+                addListener(fn) { listeners.add(fn); handlers.add(fn); },
+                removeListener(fn) { listeners.delete(fn); handlers.delete(fn); },
+                emit(...args) { for (const fn of handlers) fn(...args); }
+            };
+        };
+        chrome.windows.onRemoved = event();
+        chrome.bookmarks.onRemoved = event();
+        chrome.storage.onChanged = event();
+        let reads = 0, selected = false, afterRead = false, fired = false;
+        f.hooks.afterSelect = () => { selected = true; };
+        f.hooks.get = id => { if (id === 2 && (selected || (!active && ++reads === 2))) afterRead = true; };
+        f.hooks.binding = id => {
+            if (id === 2 && afterRead && !fired) { fired = true; mutate(f); }
+        };
+        const result = await f.run();
+        assert.equal(fired, true);
+        assert.equal(result.success, Boolean(allowed));
+        assert.deepEqual(f.removed, allowed ? [2] : []);
+        assert.equal(listeners.size, 0);
+    });
+}
+for (const mode of ['layout', 'protected']) test('pin close skips a successor in ' + mode + ' recovery', async () => {
+    const f = pinnedRowClose(); f.request.keepPinnedFocus = true;
+    if (mode === 'layout') f.store.layoutProvisional = new Set([1]);
+    else f.store.favoriteStore = { recovery: { protects: tab => tab.id === 1 } };
+    assert.equal((await f.run()).success, true);
+    assert.deepEqual(f.effects, [['select', 3], ['close', 2]]);
 });

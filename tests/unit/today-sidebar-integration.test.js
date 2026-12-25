@@ -1073,7 +1073,11 @@ test('real sidebar destination picker holds exact rows, and every dismissal rele
         }
         if (exit === 'removed') document.getElementById('tab-context-menu').remove();
         if (['blur', 'hidden', 'pagehide'].includes(exit)) leaveSidebar(exit);
-        await wait(260); assert.notEqual(live(301), original, `${exit} releases the picker refresh gate`);
+        // A refresh queued by this dismissal can outlive a fixed debounce delay.
+        const deadline = Date.now() + 3000;
+        while ((!live(301) || live(301) === original) && Date.now() < deadline) await wait(10);
+        assert(live(301), `${exit} repaints the destination source row`);
+        assert.notEqual(live(301), original, `${exit} releases the picker refresh gate`);
         if (['blur', 'hidden', 'pagehide'].includes(exit)) assert.equal(document.activeElement, document.getElementById('newTabBtn'));
         event(stale, 'click'); await wait(10); assert.equal(todayMoveRequests.length, 0);
         clear();
@@ -1756,4 +1760,77 @@ for(const detachId of [4,5]) test(`return probe detaching ${detachId===4?'the ex
    tabs.splice(0,tabs.length,...saved.tabs);folders.splice(0,folders.length,...saved.folders);
    mutations.length=saved.mutationCount;clear();await publishSpaces();await refresh();
  }
+});
+
+test('return picked split menu uses saved row order once, preserves both tabs and ignores stale feedback', async () => {
+    const original = chrome.runtime.sendMessage, requests = [];
+    let respond;
+    chrome.runtime.sendMessage = message => {
+        if (message.type !== 'splitPinAction' || message.action !== 'saveFromBookmarks') return original(message);
+        requests.push(structuredClone(message));
+        return new Promise(done => { respond = done; });
+    };
+    const status = document.getElementById('favoritesDropStatus');
+    const beforeTabs = structuredClone(tabs), beforeBookmarks = structuredClone(bookmarks);
+    const open = async (ids, keyboard) => {
+        clear();
+        for (const id of ids) event(row(id), 'click', { ctrlKey: true });
+        const target = row(ids[0]);
+        target.focus();
+        if (keyboard) event(target, 'keydown', { key: 'F10', shiftKey: true });
+        else event(target, 'contextmenu', { pageX: 30, pageY: 40 });
+        await wait(50);
+        assert(document.getElementById('tab-context-menu'));
+        return menuItem('savePickedPinsAsSplit');
+    };
+    try {
+        for (const invalid of [{success:true}, {success:true,bookmarkId:'b10'}, {success:'yes',bookmarkId:'saved'},
+            {success:true,bookmarkId:'saved',reused:'true'}]) {
+            const action = await open(['b10','b11'], false);
+            const count = requests.length;
+            event(action, 'click');
+            respond(invalid);
+            await wait(80);
+            assert.match(status.textContent, /save was not confirmed/i);
+            assert.equal(requests.length, count + 1);
+        }
+        assert.equal(await open(['b10'], false), null);
+        assert.equal(await open(['b10', 'b11', 'b12'], true), null);
+        for (const keyboard of [true, false]) {
+            const count = requests.length, ids = keyboard ? ['b30', 'b0'] : ['b11', 'b10'];
+            const action = await open(ids, keyboard);
+            assert.equal(action.textContent, 'Save as Split View');
+            const displayed = [...content().querySelectorAll('.bookmark-selected')].map(node => node.dataset.bookmarkId);
+            assert.equal(displayed.length, 2);
+            action.focus();
+            if (keyboard) event(action, 'keydown', { key: 'Enter' });
+            else event(action, 'click');
+            event(action, 'click'); // An old detached action cannot replay the request.
+            assert.equal(document.getElementById('tab-context-menu'), null);
+            assert.equal(requests.length, count + 1);
+            assert.deepEqual(requests.at(-1), {type:'splitPinAction', action:'saveFromBookmarks',
+                windowId:10, spaceId:'alpha', bookmarkFolderId:'p', entries:displayed.map(bookmarkId => {
+                    const {parentId, title, url} = bookmarks.find(n => n.id === bookmarkId);
+                    return {bookmarkId, parentId, title, url};
+                }) });
+            if (keyboard) {
+                assert(document.activeElement === row(ids[0]), 'keyboard action should return focus to its current originating pin');
+                respond({success:true, bookmarkId:'saved'});
+                await wait(300);
+                assert.match(status.textContent, /Both original pins were kept/);
+            } else {
+                // The user leaves this presentation while the worker is saving.
+                event(document, 'visibilitychange');
+                const previous = status.textContent;
+                respond({success:false, error:'outdated result'});
+                await wait(40);
+                assert.equal(status.textContent, previous);
+            }
+        }
+        assert.deepEqual(tabs, beforeTabs);
+        assert.deepEqual(bookmarks, beforeBookmarks);
+    } finally {
+        chrome.runtime.sendMessage = original;
+        clear();
+    }
 });

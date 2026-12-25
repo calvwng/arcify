@@ -91,7 +91,7 @@ export class SpotlightArchiveActions {
             throw bridgeError('UNAUTHORIZED', 'The Arcify connection changed.');
         await this.store.archiveStore.contextUnlocked(intent.context.windowId, withoutGeneration(intent.context));
         await this.normalWindow(intent.context.windowId, true);
-        if (intent.invalidated || this.intents.get(intent.token) !== intent) stale();
+        if (intent.invalidated || this.intents.get(intent.token) !== intent || intent.expires <= this.now()) stale();
         });
     }
     open(request, sender, respond) {

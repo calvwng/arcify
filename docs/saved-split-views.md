@@ -7,6 +7,10 @@ controls. The bookmark title is the pair's name. Closing the pair keeps its pin;
 Remove Pin deliberately removes only the shortcut, not its open pages.
 
 Clicking an intact, witnessed live pair focuses it without duplicating pages.
+If a session record still names a tab in this window for this Space and pin,
+a changed or dissolved pair requires review even after both pages navigate.
+The surviving IDs can prevent an accidental second pair. They cannot authorize
+focus, hide Today rows or grant permission to close the tabs.
 If the pin has no live witness or advisory focus link, an ordinary click checks
 the current window for native pairs that resemble the saved pages. A possible
 match opens a review, not more tabs. **Focus existing** sets a session-only link
@@ -23,13 +27,34 @@ the notice covers failures of that callback itself, not every later asynchronous
 repaint. The ordinary saved-pin review may await its immediate follow-up.
 If another action has already shown a newer result, the older Split callback
 leaves that message and its Undo control alone. It also skips any late pending-focus notice; this does not replay or undo native tab actions.
+If only one saved page matches and its partner is still loading, pending,
+unloaded or discarded, review waits for that partner to settle before offering
+focus. A settled pair with just one matching page remains unrelated.
 Loading or unavailable evidence is not silently treated as absence. Equal URLs
 may trigger review but never establish identity or grant ownership.
 The row replaces the two Today rows only while the background verifies an exact
 normal-window, same-Space, two-member native split witness. A closed member,
 changed split, missing receipt or uncertain metadata reveals Today rather than
-hiding or closing an unrelated page. Witnesses are session-only; browser restart
-reattachment is not implemented by this change.
+hiding or closing an unrelated page. Only this browser session can attest to
+the live panes. After a full browser restart, use **Focus existing** to confirm
+the restored pair. Reused tab IDs, matching URLs, the same Space and even an
+identical tab strip cannot establish which pages survived the restart.
+
+### When the saved row is active
+
+An outline and `aria-current` identify the saved row when either pane is active.
+New session witnesses bind the exact committed pin, recipe, Space folder and two
+native tab IDs in left-to-right order. Both panes must still be adjacent in the
+same native split and group, each owned by that Space exactly once. An intact
+witness survives a worker restart. Older unversioned session witnesses keep
+their existing controls without supplying this indicator.
+
+An explicit focus link can also mark the row as active while keeping each pane in
+Today. If other tabs arrive or close before this exact pair, both indices may
+shift together. Arcify rechecks the same pane IDs, order, group, split, URLs,
+Space and saved marker before using the link. It freezes the new positions
+during the focus action. A completed page load can refresh the indicator
+without another click. These display checks never write a link or move a tab.
 
 A live pair can be reordered or placed in folders within its Space. Moving its
 pin (or containing folder) to another Space is currently refused with a clear

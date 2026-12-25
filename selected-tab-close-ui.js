@@ -1,3 +1,5 @@
+import { isVisibleSavedPin } from './saved-pin-visibility.js';
+
 export function createSelectedTabClose({ sendRequest, showStatus, begin = () => {}, end = () => {}, refresh = async () => {} }) {
     let pending = false;
     return (snapshot, selection) => {
@@ -11,7 +13,8 @@ export function createSelectedTabClose({ sendRequest, showStatus, begin = () => 
             pending = true; begin(); selection.clear();
             try {
                 const result = await sendRequest({ type: 'closeSelectedTabs', windowId: snapshot.windowId,
-                    spaceId: snapshot.spaceId, bookmarkFolderId: snapshot.bookmarkFolderId, entries });
+                    spaceId: snapshot.spaceId, bookmarkFolderId: snapshot.bookmarkFolderId, entries,
+                    ...(snapshot.entries.length === 1 && entries[0].bookmarkId ? { keepPinnedFocus: true } : {}) });
                 const valid = typeof result?.success === 'boolean' && typeof result?.uncertain === 'boolean' && Array.isArray(result?.completed) && new Set(result.completed).size === result.completed.length &&
                     result.completed.every(id => entries.some(e => e.tabId === id));
                 if (!valid) throw new Error('The close result could not be confirmed. Check the tabs before trying again.');
@@ -21,6 +24,33 @@ export function createSelectedTabClose({ sendRequest, showStatus, begin = () => 
             } catch (error) { showStatus(`${error.message} Nothing was retried.`); }
             finally { pending = false; end(); try { await refresh(); } catch { showStatus('Reload the sidebar to check the close result.'); } }
         } };
+    };
+}
+
+// The minus button acts on its own live pin, not on a multi-selection.
+// Freeze the rendered row identity and let the worker recheck the bookmark,
+// its binding, and current native tab/Space ownership before changing focus.
+export function createPinnedRowClose({ getContext, selectedTabClose, showStatus }) {
+    const read = (row, tabId) => {
+        const { windowId, activeSpaceId, spaces, blocked } = getContext();
+        const space = spaces.find(item => item.id === activeSpaceId);
+        if (blocked || !row.isConnected || !Number.isSafeInteger(windowId) || windowId <= 0 ||
+            !space?.bookmarkFolderId || !row.closest('[data-tab-type="pinned"]') || !isVisibleSavedPin(row) ||
+            row.classList.contains('bookmark-only') ||
+            row.closest('#spacesList > .space.active')?.dataset.spaceId !== space.id || !Number.isSafeInteger(tabId) || tabId <= 0 ||
+            row.dataset.tabId !== String(tabId) || !row.dataset.bookmarkId || typeof row.dataset.url !== 'string') return null;
+        return { windowId, spaceId: space.id, bookmarkFolderId: space.bookmarkFolderId, entries: [{
+            tabId, url: row.dataset.url, bookmarkId: row.dataset.bookmarkId,
+            parentId: row.parentElement?.closest('.folder')?.dataset.bookmarkId || space.bookmarkFolderId
+        }] };
+    };
+    return async (row, tabId) => {
+        const snapshot = read(row, tabId);
+        if (!snapshot) { showStatus('This pinned tab changed. Reopen the sidebar before closing it.'); return; }
+        const same = current => current && ['windowId','spaceId','bookmarkFolderId'].every(k => current[k] === snapshot[k]) &&
+            ['tabId','url','bookmarkId','parentId'].every(k => current.entries[0][k] === snapshot.entries[0][k]);
+        const action = selectedTabClose(snapshot, { validate: () => same(read(row, tabId)), clear() {} });
+        await action?.close();
     };
 }
 

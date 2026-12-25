@@ -57,7 +57,8 @@ const bookmarks = Array.from({ length: 40 }, (_, index) => ({ id: `b${index}`, p
 const folders = [{ id: 'root', title: 'Arcify' }, { id: 'p', title: 'Alpha', parentId: 'root' }];
 const local = { spaces: storedSpaces, tabGroupImportDismissed: true,
     pinnedTabStatesById: { 1: { bookmarkId: 'b0', pinnedUrl: tabs[0].url }, 2: { bookmarkId: 'b30', pinnedUrl: tabs[1].url } } };
-const session = { activeSpaces: { 10: 'alpha' } };
+// Match SpaceStore.persist() for a settled session. A missing recovery list must veto live pin closes.
+const session = { spaceSession: true, spaceRecoveryCandidates: [], activeSpaces: { 10: 'alpha' } };
 const area = (state, areaName) => ({ async get(keys) {
     if (typeof keys === 'string') return { [keys]: structuredClone(state[keys]) };
     return structuredClone({ ...(Array.isArray(keys) ? {} : keys), ...state });

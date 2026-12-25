@@ -63,8 +63,12 @@ const area = state => ({ async get(keys) {
 const onActivated = listeners();
 
 const lockQueues = new Map();
-Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks: { request(key, callback) {
-    const run = (lockQueues.get(key) || Promise.resolve()).then(callback); lockQueues.set(key, run.catch(() => {})); return run;
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks: { request(key, options, callback = options) {
+    if (options.ifAvailable && lockQueues.has(key)) return Promise.resolve().then(() => callback(null));
+    const run = (lockQueues.get(key) || Promise.resolve()).then(() => callback({ name: key }));
+    const tail = run.catch(() => {}).finally(() => { if (lockQueues.get(key) === tail) lockQueues.delete(key); });
+    lockQueues.set(key, tail);
+    return run;
 } } } });
 globalThis.window = window;
 globalThis.document = document;
@@ -183,6 +187,9 @@ async function drop(source, target, y) {
     const handle = source.classList.contains('folder') ? source.querySelector(':scope > .folder-header') : source;
     drag(handle, 'dragstart'); drag(target, 'dragover', y);
     drag(target, 'drop', y); drag(handle, 'dragend'); await wait(180);
+    await waitForFavoriteDrop();
+}
+async function waitForFavoriteDrop() {
     // Wait for this one dispatched operation's visible completion, never replay
     // input. Async evidence hashing may finish after the old fixed delay.
     const deadline = Date.now() + 3000;
@@ -370,6 +377,13 @@ test('native Favorite dragged back to a space copies a pin without relocating it
     await drop(row('b'), target(), 25);
     const saved = structuredClone(getNode('b'));
     await drop(favorites().querySelector('[data-tab-id="2"]'), root(), 700);
+    // A reverse drop ends in the Space, outside the Favorites aria-busy cycle.
+    // Wait for both the new binding and the original draggable row to be ready.
+    const deadline = Date.now() + 3000;
+    const ready = () => row('b')?.classList.contains('bookmark-only') &&
+        writes.some(write => write.kind === 'create' && write.id === local.pinnedTabStatesById[2]?.bookmarkId);
+    while (!ready() && !alerts.length && Date.now() < deadline) await wait(10);
+    assert(ready(), JSON.stringify({ alerts, writes, effects }));
     assert.deepEqual(getNode('b'), saved); assert(ids('f').includes('b'));
     assert(!writes.some(write => write.id === 'b'));
     assert.equal(writes.filter(write => write.kind === 'create').length, 1, JSON.stringify({ alerts, writes, effects }));
@@ -1033,8 +1047,9 @@ test('actual mixed preview preserves a skipped existing Favorite as the exact in
     const source = row('d'), destination = savedIcon('saved-c');
     drag(source, 'dragstart'); drag(destination, 'dragover', 25);
     assert.equal(favoriteMarker().hidden, false); assert.equal(favoriteMarker().dataset.beforeId, 'saved-c');
-    drag(destination, 'drop', 25); drag(source, 'dragend'); await wait(180);
+    drag(destination, 'drop', 25); drag(source, 'dragend'); await waitForFavoriteDrop();
     assert.equal(favorites().dataset.dropState, 'warning', status());
+    assert.equal(batchRequests().length, 1);
     assert.equal(batchRequests()[0].beforeId, 'saved-c');
     assert.deepEqual(local.persistentFavorites.map(item => item.sourceBookmarkId), ['d', 'e', 'c']);
     assert.deepEqual(local.persistentFavorites.at(-1), old);
@@ -1199,4 +1214,51 @@ test('a genuinely closed pin can still be removed beside a live same-URL twin', 
     assert(getNode('a'));
     assert(tabs.some(tab => tab.id === 1));
     assert.equal(local.pinnedTabStatesById[1].bookmarkId, 'a');
+});
+
+test('a later click on a different live pin is honored while a creation reply is held', async () => {
+    await resetFavorites();
+    session.spaceSession = true;
+    let enter, release;
+    const entered = new Promise(resolve => { enter = resolve; });
+    const blocked = new Promise(resolve => { release = resolve; });
+    hooks.pinReply = async reply => { enter(reply); await blocked; };
+    try {
+        selectBookmark('c', {});
+        const reply = await entered;
+        assert.equal(reply.success, true);
+        selectBookmark('a', {});
+        await wait(60);
+        assert(effects.some(([kind, id, change]) => kind === 'update' && id === 1 && change.active), status());
+    } finally {
+        release();
+        await wait(240);
+    }
+    assert.equal(effects.filter(([kind]) => kind === 'create').length, 1);
+    assert.deepEqual(effects.filter(([kind, , change]) => kind === 'update' && change.active).map(([,id]) => id), [1]);
+    assert.equal(local.pinnedTabStatesById[1].bookmarkId, 'a');
+    assert(getNode('c'));
+});
+
+test('a stale open failure does not replace the newer pin management notice', async () => {
+    await resetFavorites();
+    let enter, release;
+    const entered = new Promise(resolve => { enter = resolve; });
+    const blocked = new Promise(resolve => { release = resolve; });
+    hooks.create = async () => { enter(); await blocked; throw new Error('Earlier pin request failed'); };
+    let newer;
+    try {
+        selectBookmark('c', {});
+        await entered;
+        drag(row('c'), 'auxclick', 100, { button: 1 });
+        await wait(40);
+        newer = status();
+        assert.match(newer, /busy/);
+    } finally {
+        release();
+        await wait(240);
+    }
+    assert.equal(status(), newer);
+    assert(!writes.some(item => item.kind === 'remove'));
+    assert(getNode('c'));
 });
