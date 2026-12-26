@@ -154,6 +154,23 @@ if (workerData.open) {
     const row = document.querySelector(`.space.active .tab[data-bookmark-id="${id}"]`);
     const { stale, liveTabId } = workerData.open;
     if (workerData.open.collapsed) assert(row.closest('.folder-content.collapsed'));
+    if (workerData.open.favicon) {
+        chrome.windows.getCurrent = async () => ({id:windowId,type:'normal',focused:true,incognito:false});
+        if (stale === 'edited saved address') {
+            mark.url += '/edited';
+            local.pinnedTabStatesById[liveTabId].pinnedUrl = mark.url;
+        }
+        if (stale === 'address away and back') {
+            const get = chrome.tabs.get;
+            chrome.tabs.get = async key => {
+                chrome.tabs.get = get;
+                const binding = local.pinnedTabStatesById[liveTabId];
+                await chrome.storage.onChanged.emit({pinnedTabStatesById:{newValue:{[liveTabId]:{...binding,pinnedUrl:binding.pinnedUrl+'/edited'}}}},'local');
+                await chrome.storage.onChanged.emit({pinnedTabStatesById:{newValue:local.pinnedTabStatesById}},'local');
+                return get(key);
+            };
+        }
+    }
     if (liveTabId) {
         assert.equal(row?.dataset.tabId, String(liveTabId));
         if (stale === 'early focus loss') {
@@ -242,6 +259,7 @@ if (workerData.open) {
     };
     chrome.tabs.update = async (id, options) => {
         actions.push(['update', id, options]); if (options.active) choose(id);
+        if (options.url) tabs.find(tab => tab.id === id).url = options.url;
         const focused = await chrome.tabs.get(id);
         const during = workerData.open.duringUpdate;
         if (during === 'session recovery' || during === 'foreign recovery') session.spaceRecoveryCandidates = [during === 'session recovery' ? id : 99];
@@ -311,7 +329,7 @@ if (workerData.open) {
     if (runtime) await chrome.runtime.onMessage.emit({ action: 'activatePinnedTab', spaceId: space.id, spaceName: space.name,
         bookmarkUrl: row.dataset.url, bookmarkId: omitId ? undefined : id }, {}, () => {});
     else for (let n = 0; n < (twice ? 2 : 1); n++) {
-        const event = new window.Event('click', { bubbles: true }); event.button = 0; row.dispatchEvent(event);
+        const event = new window.Event('click', { bubbles: true }); event.button = 0; (workerData.open.favicon ? row.querySelector('.tab-favicon') : row).dispatchEvent(event);
     }
     // All simulated Chrome APIs resolve via microtasks. Allow the ordinary
     // debounced view reconciliation to settle after the gesture.

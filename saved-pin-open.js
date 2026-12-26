@@ -107,8 +107,9 @@ export function observePinIntent(windowId, route = null) {
 
 // Once a live ID is known, foreign window activity and unrelated edits
 // must not veto its focus. Keep the stricter opening guard for creation.
-export function observeLivePinFocus({ windowId, spaceId, folderId, tabId, bookmarkId, path, intent }) {
+export function observeLivePinFocus({ windowId, spaceId, folderId, tabId, bookmarkId, path, intent, pinnedUrl = null }) {
     let changed = false, switching = false, activating = false;
+    const bound = binding => binding?.bookmarkId === bookmarkId && (pinnedUrl === null || binding.pinnedUrl === pinnedUrl);
     const owns = spaces => {
         if (!Array.isArray(spaces)) return false;
         const owners = spaces.filter(s => s.id === spaceId || s.bookmarkFolderId === folderId);
@@ -138,7 +139,7 @@ export function observeLivePinFocus({ windowId, spaceId, folderId, tabId, bookma
         [chrome.storage.onChanged, (changes, area) => {
             if (area === 'local' && (changes.spaceSavedMoveJournal ||
                 changes.spaces && !owns(changes.spaces.newValue) ||
-                changes.pinnedTabStatesById && changes.pinnedTabStatesById.newValue?.[tabId]?.bookmarkId !== bookmarkId)) changed = true;
+                changes.pinnedTabStatesById && !bound(changes.pinnedTabStatesById.newValue?.[tabId]))) changed = true;
             if (area !== 'session') return;
             const { activeSpaces:active, spaceWindowKeys:keys } = changes;
             if (active && active.oldValue?.[windowId] !== active.newValue?.[windowId] &&
@@ -164,7 +165,7 @@ export function observeLivePinFocus({ windowId, spaceId, folderId, tabId, bookma
         activating() { activating = true; intent.allow(tabId); },
         valid(tab, binding, spaces) {
             return !changed && intent.current() && tab?.id === tabId && tab.windowId === windowId && !tab.incognito && !tab.pinned &&
-                (!activating || tab.active === true) && binding?.bookmarkId === bookmarkId && owns(spaces);
+                (!activating || tab.active === true) && bound(binding) && owns(spaces);
         },
         stop
     };

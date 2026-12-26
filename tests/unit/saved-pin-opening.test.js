@@ -33,6 +33,11 @@ async function run({ saved = [], bindings = {}, marks = ['pin'], open = {} } = {
         assert.deepEqual(result.warnings, []);
         assert.equal(result.tabs[0].url, url);
         assert.deepEqual(result.tabs.slice(1, 1 + saved.length), saved.map(tab => {
+            if (open?.favicon && tab.id === open.liveTabId) {
+                if (open.favicon === 'return') return {...tab,active:true,url};
+                if (open.favicon === 'query only') return {...tab,active:true};
+                return tab;
+            }
             if (tab.id === open?.movedTabId || open?.stale === 'detached during get') return { ...tab, windowId:20 };
             if (open?.duringUpdate === 'newer Today') return tab;
             if (open?.duringUpdate === 'newer pin') return { ...tab, active:tab.id === 3 };
@@ -354,4 +359,22 @@ test('only a sidebar open tolerates an unrelated empty Space alongside unchanged
         }, null, oldValue), /changed/);
     }
     assert.equal(listeners.size, 0);
+});
+
+for (const [mode, stale, currentUrl] of [
+    ['return', null, 'https://draft.invalid/edit'],
+    ['query only', null, url+'?draft=2#here'],
+    ['saved URL edited', 'edited saved address', 'https://draft.invalid/edit'],
+    ['saved URL changed away and back', 'address away and back', 'https://draft.invalid/edit'],
+    ['rebound', 'binding', 'https://draft.invalid/edit'],
+    ['Space changed', 'session', 'https://draft.invalid/edit']
+]) test('the pinned favicon respects the exact live document and saved address: '+mode, async()=>{
+    const saved = [native(2,{url:currentUrl}),native(3,{url:currentUrl})];
+    const result = await run({saved,bindings:{2:binding(),3:binding('twin')},marks:['pin','twin'],
+        open:{liveTabId:2,favicon:mode,stale}});
+    const expected = mode === 'return' ? [['update',2,{url,active:true}]] :
+        mode === 'query only' ? [['update',2,{active:true}],['window',10,{focused:true}]] : [];
+    assert.deepEqual(result.actions,expected);
+    assert.deepEqual(result.tabs.map(tab=>tab.id),[1,2,3]);
+    assert.equal(result.tabs[2].url,currentUrl);
 });
