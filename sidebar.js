@@ -471,7 +471,7 @@ async function updatePinnedFavicons() {
 
 // Sidebar gestures and runtime requests share one decision. The row may
 // still look closed after another panel has opened the pin in this window.
-async function openSidebarPin(row, spaceId, bookmarkId, url, { direct = false, liveTabId = null } = {}) {
+async function openSidebarPin(row, spaceId, bookmarkId, url, { direct = false, liveTabId = null, returnFromUrl = null } = {}) {
     if (liveTabId === null && pendingBookmarkOpens > 0) return;
     const windowId = currentWindow.id;
     const intent = ++savedPinIntent;
@@ -488,21 +488,26 @@ async function openSidebarPin(row, spaceId, bookmarkId, url, { direct = false, l
             ? row.classList.contains('bookmark-only') && !row.dataset.tabId
             : !row.classList.contains('bookmark-only') && row.dataset.tabId === String(liveTabId))));
     const opening = liveTabId === null;
+    if (returnFromUrl !== null && (opening || !direct || Utils.getPinnedUrlKey(returnFromUrl) === Utils.getPinnedUrlKey(url))) return;
     const focusIntent = observePinIntent(windowId);
+    const path = new Set([bookmarkId, folderId]);
+    const parentId = row?.parentElement?.closest('.folder')?.dataset.bookmarkId || folderId;
+    const returnWatch = returnFromUrl === null ? null : observeLivePinFocus({
+        windowId, spaceId, folderId, tabId:liveTabId, bookmarkId, pinnedUrl:url, path, intent:focusIntent
+    });
     if (opening) pendingBookmarkOpens++;
     // A queued repaint (for example, from adding a Favorite) must not
     // replace the clicked row during validation. Keep native events and
     // all stale-row, Space and ownership checks active during live focus.
     else pendingLivePinFocuses++;
-    let refresh = opening, activated = false;
+    let refresh = opening, activated = false, navigationAttempted = false;
     try {
         await pendingSpaceSaves;
         if (!current()) throw new Error('The saved pin changed. Choose it again in Pinned.');
         await withSavedPinOpen(windowId, bookmarkId, async check => {
             await assertSavedMoveSettled();
-            const path = new Set();
             const [canonical, bookmark, bindings, tabs, session] = await Promise.all([
-                spaceRequest('get', opening ? { openingPin:{ windowId, spaceId, bookmarkId } } : {}),
+                spaceRequest('get', opening || returnWatch ? { openingPin:{ windowId, spaceId, bookmarkId } } : {}),
                 getSpaceBookmarkById(space, bookmarkId, path), Utils.getPinnedTabStates(),
                 chrome.tabs.query({ windowId }), chrome.storage.session.get('activeSpaces')
             ]);
@@ -522,6 +527,27 @@ async function openSidebarPin(row, spaceId, bookmarkId, url, { direct = false, l
             check();
             if (!current()) throw new Error('The saved pin changed. Choose it again in Pinned.');
             if (existing !== null) {
+                if (returnWatch) {
+                    // The favicon changes a document. Compare the exact displayed
+                    // current address as well as the saved bookmark/ownership.
+                    const [native, binding, panel] = await Promise.all([
+                        chrome.tabs.get(existing), Utils.getPinnedTabState(existing), chrome.windows.getCurrent(),
+                        returnWatch.refreshSession()
+                    ]);
+                    check();
+                    if (!current() || row.dataset.url !== returnFromUrl || bookmark.parentId !== parentId ||
+                        !returnWatch.valid(native,binding,canonical) || !panel?.focused || panel.type !== 'normal' ||
+                        panel.id !== windowId || panel.incognito !== false || native.url !== returnFromUrl ||
+                        native.pendingUrl && native.pendingUrl !== returnFromUrl || hasNativeSplit(native)) {
+                        throw new Error('The open pin or saved address changed. Check Pinned again.');
+                    }
+                    returnWatch.activating();
+                    navigationAttempted = true;
+                    const result = await chrome.tabs.update(existing,{url,active:true});
+                    if (result?.id !== existing || result.windowId !== windowId || !result.active ||
+                        (result.url !== url && result.pendingUrl !== url)) throw new Error('The browser has not confirmed the saved address.');
+                    return;
+                }
                 const watch = observeLivePinFocus({ windowId, spaceId, folderId, tabId:existing, bookmarkId, path, intent:focusIntent });
                 const stale = () => new Error('The open tab changed. Check Pinned again.');
                 try {
@@ -557,9 +583,11 @@ async function openSidebarPin(row, spaceId, bookmarkId, url, { direct = false, l
         if (intent === savedPinIntent) {
             refresh = true;
             if (feedback === splitFeedbackScope())
-                showFavoritesStatus(activated ? 'The tab was activated, but Arcify could not confirm window focus.' : error.message);
+                showFavoritesStatus(navigationAttempted ? 'The browser may have returned this tab to its saved address. Check the open page.' :
+                    activated ? 'The tab was activated, but Arcify could not confirm window focus.' : error.message);
         }
     } finally {
+        returnWatch?.stop();
         focusIntent.stop();
         if (opening) pendingBookmarkOpens--;
         else pendingLivePinFocuses--;
@@ -3135,18 +3163,18 @@ async function createTabElement(tab, isPinned = false, isBookmarkOnly = false, d
 
         await setBackButtonState();
 
-        favicon.addEventListener('click', async (e) => {
-            e.stopPropagation();
-            if (!tab?.id) return;
-            try {
-                const pinnedUrl = await computePinnedUrl();
-                if (!pinnedUrl) return;
-                const current = await chrome.tabs.get(tab.id);
-                if (!current?.url || current.url === pinnedUrl) return;
-                await chrome.tabs.update(tab.id, { url: pinnedUrl, active: true });
-            } catch (err) {
-                Logger.warn('[PinnedTab] Failed to navigate back to pinned URL:', err);
+        favicon.addEventListener('click', async event => {
+            // With no Back cue, let the row's normal activation handle the click.
+            if (!favicon.classList.contains('pinned-back')) return;
+            event.stopPropagation();
+            if (!renderedPinId || !Number.isSafeInteger(tab.id) || !tabElement.dataset.url || !tabElement.dataset.pinnedUrl) {
+                showFavoritesStatus('The saved pin could not be identified. Check Pinned again.');
+                refreshCoordinator.invalidateRender();
+                return;
             }
+            await openSidebarPin(tabElement, activeSpaceId, renderedPinId, tabElement.dataset.pinnedUrl, {
+                direct:true, liveTabId:tab.id, returnFromUrl:tabElement.dataset.url
+            });
         });
     }
 
