@@ -1,12 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { Worker } from 'node:worker_threads';
 import { registerSplitPinMessages, runSplitPinAction, validSplitPinState, SPLIT_PINS_KEY, SPLIT_PIN_SESSION_KEY } from '../../split-pins.js';
 import { SpaceStore } from '../../space-store.js';
+import { registerSelectedRecoveryDiagnostics, SELECTED_RECOVERY_DIAGNOSTIC } from '../../selected-recovery-diagnostics.js';
+import { DURABLE_LAYOUT_KEY } from '../../durable-today-layout.js';
+import { LAYOUT_GUARD_COUNT_KEYS } from '../../durable-layout-diagnostics.js';
+import { FavoriteStore } from '../../favorite-store.js';
+import { createFavoriteContinuity } from '../../favorite-continuity.js';
+import { createTransientWindowStore } from '../../transient-window-store.js';
 import { SPLIT_PIN_FOCUS_LINKS_KEY, sameFocusValue } from '../../split-pin-focus-links.js';
 import { SAVED_SPLITS_KEY } from '../../saved-splits.js';
 import { splitPinUrl } from '../../split-pin-identity.js';
 import { Utils } from '../../utils.js';
 const reorder = v => Array.isArray(v) ? v.map(reorder) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k,reorder(v[k])])) : v;
+const events = () => ({ callbacks: [], addListener(fn) { this.callbacks.push(fn); }, removeListener(fn) { this.callbacks = this.callbacks.filter(f => f !== fn); } });
 function fixture() {
     const effects = [], hooks = {}, data = {}, listeners = [];
     const tabs = [1, 2].map((id, index) => ({ id, windowId: 10, url: `https://page.test/${id}`, title: `Page ${id}`, index, groupId: -1, pinned: false, splitViewId: 70, incognito: false }));
@@ -39,7 +47,6 @@ function fixture() {
         async search(q) { return nodes.filter(n => Object.entries(q).every(([k,v]) => n[k] === v)).map(copy); },
         async create(input) { effects.push(['bookmark', input]); const item = { id: String(next++), ...input }; const siblings = nodes.filter(n => n.parentId === input.parentId); const before = siblings[input.index]; nodes.splice(before ? nodes.indexOf(before) : nodes.length, 0, item); await hooks.bookmarkCreate?.(); return copy(item); }
     };
-    const events = () => ({ callbacks: [], addListener(fn) { this.callbacks.push(fn); }, removeListener(fn) { this.callbacks = this.callbacks.filter(f => f !== fn); } });
     for (const key of ['onMoved', 'onRemoved', 'onChanged']) chrome.bookmarks[key] = events();
     chrome.bookmarks.remove = async id => { await hooks.beforeRemove?.(); const at = nodes.findIndex(n => n.id === id); if (at < 0) throw new Error('Missing bookmark'); nodes.splice(at, 1); effects.push(['bookmarkRemove', id]); await hooks.afterRemove?.(); };
     for (const key of ['onCreated','onUpdated','onRemoved','onReplaced','onAttached','onDetached','onMoved']) chrome.tabs[key] = events();
@@ -502,6 +509,163 @@ for(const kind of ['cosmetic','structural','inactive'])test(`late post-focus rea
  noCreates(f);assert.equal(f.effects.filter(e=>e[0]==='update').length,1);
 });
 
+// Chromium can keep a split ID when a member changes. Start with an actual
+// committed pin, then model several possible histories after its last save.
+// Only the fixture knows which pre-restart tab occupied each restored slot.
+async function splitCheckpoint(twins = false) {
+    const f = fixture();
+    if (twins) {
+        f.tabs[1].url = f.tabs[0].url;
+        f.tabs[1].title = f.tabs[0].title;
+        f.request.entries[1].url = f.tabs[1].url;
+    }
+    for (const tab of f.tabs) Object.assign(tab, {
+        status: 'complete', discarded: false, active: tab.index === 0
+    });
+    const { bookmarkId } = await f.run();
+    const live = await f.run({ action: 'list' });
+    assert.deepEqual(live.pins[0].tabIds, [1, 2]);
+    assert.equal(live.pins[0].releaseAllowed, true);
+    return structuredClone({ data: f.data, nodes: f.nodes, tabs: f.tabs, bookmarkId });
+}
+
+function relaunchSplit(checkpoint, predecessors) {
+    // A fresh store, session and browser IDs. Repeat the native split number
+    // even for a same-URL replacement. Do not copy any session-only records.
+    const f = fixture();
+    const { data, nodes, tabs, bookmarkId } = structuredClone(checkpoint);
+    Object.assign(f.data, data);
+    f.nodes.splice(0, f.nodes.length, ...nodes);
+    const prior = new Map(tabs.map(tab => [tab.id, tab]));
+    prior.set(3, { ...tabs[0], id: 3 });
+    prior.set(4, { ...tabs[1], id: 4 });
+    const restored = predecessors.map((id, index) => ({
+        ...prior.get(id), id: 101 + index, index, windowId: 20, active: index === 0
+    }));
+    f.tabs.splice(0, f.tabs.length, ...restored);
+    f.store.active = { 20: 's' };
+    f.store.spaces[0].temporaryTabs = restored.map(tab => tab.id);
+    f.hooks.beforeSessionSet = values => {
+        for (const [key, records] of Object.entries(values)) {
+            f.effects.push(['session', key, records?.['20:' + bookmarkId]?.phase]);
+        }
+    };
+    chrome.tabs.unsplit = async () => assert.fail('unexpected unsplit');
+    f.action = (action, extra = {}) => runSplitPinAction(f.store, {
+        type: 'splitPinAction', action, windowId: 20, spaceId: 's',
+        bookmarkFolderId: 'root', bookmarkId, ...extra
+    });
+    return f;
+}
+
+for (const twins of [false, true]) {
+    test('one restored split number cannot prove both original panes with ' +
+        (twins ? 'equal destinations' : 'distinct destinations'), async () => {
+        const checkpoint = await splitCheckpoint(twins);
+        const histories = [[1, 2], [3, 2], [1, 4], [3, 4]];
+        if (twins) histories.push([2, 1]);
+        let baseline;
+        for (const predecessors of histories) {
+            const f = relaunchSplit(checkpoint, predecessors);
+            const observed = () => structuredClone([
+                f.tabs, f.store.active, f.store.spaces, f.nodes, f.data, f.session
+            ]);
+            baseline ??= observed();
+            assert.deepEqual(observed(), baseline);
+            const view = await f.action('list');
+            const pin = view.pins[0];
+            assert.equal(pin.bookmarkId, checkpoint.bookmarkId);
+            assert.deepEqual(pin.tabIds, []);
+            assert.equal(pin.focusLinkPresent, false);
+            assert.equal(pin.releaseAllowed, false);
+            assert.equal(view.linkedSplitIndicators, undefined);
+            const review = await f.action('activate');
+            assert.equal(review.openReview, true);
+            assert.equal(review.unavailable, false);
+            assert.deepEqual(review.candidates.map(c => c.entries.map(e => e.tabId)), [[101, 102]]);
+            // A review candidate confers no authority to close or unpin.
+            const entries = review.candidates[0].entries.map(({ title, ...entry }) => entry);
+            await assert.rejects(f.action('close', { entries }), /live pair changed/);
+            const { parentId, url, title } = f.nodes.find(n => n.id === pin.bookmarkId);
+            await assert.rejects(f.action('release', {
+                entries, bookmark: { parentId, url, title },
+                today: { expectedCanonicalIds: [101, 102], beforeId: null }
+            }), /pin or its Space changed/);
+            assert.deepEqual(observed(), baseline);
+            assert.ok(f.effects.every(([effect]) => effect === 'read'));
+        }
+    });
+}
+
+for (const deferred of [0, 1]) {
+    test('restored split with deferred pane ' + deferred + ' needs fresh explicit review after loading', async () => {
+        const checkpoint = await splitCheckpoint();
+        const f = relaunchSplit(checkpoint, [1, 2]);
+        // A background split can have one deferred pane until selected.
+        f.tabs[0].active = false;
+        const setup = { ...f.tabs[0], id: 103, index: 2, splitViewId: -1, active: true,
+            url: 'chrome://setup/', title: 'Setup' };
+        f.tabs.push(setup);
+        f.hooks.update = () => { setup.active = false; };
+        f.store.spaces[0].temporaryTabs.push(103);
+        const tab = f.tabs[deferred];
+        Object.assign(tab, { discarded: true, status: 'unloaded' });
+        const waiting = await f.action('activate');
+        assert.equal(waiting.openReview, true);
+        assert.equal(waiting.unavailable, true);
+        assert.ok(waiting.openNewToken);
+        assert.deepEqual(waiting.candidates, []);
+        Object.assign(tab, { discarded: false, status: 'complete' });
+        await assert.rejects(f.action('openNew', { candidateToken: waiting.openNewToken }), /changed/);
+        const review = await f.action('activate');
+        assert.equal(review.candidates.length, 1);
+        assert.deepEqual(f.session, {});
+        assert.ok(f.effects.every(([effect]) => effect === 'read'));
+        const result = await f.action('focusExisting', { candidateToken: review.candidates[0].candidateToken });
+        assert.deepEqual(result.tabIds, [101, 102]);
+        const linked = await f.action('list');
+        assert.deepEqual(linked.linkedSplitIndicators, [{ bookmarkId: checkpoint.bookmarkId, paneIds: [101, 102] }]);
+        assert.equal(linked.pins[0].focusLinkPresent, true);
+        assert.equal(linked.pins[0].releaseAllowed, false);
+        assert.deepEqual(linked.pins[0].tabIds, []);
+        assert.deepEqual(f.store.spaces[0].temporaryTabs, [101, 102, 103]);
+        assert.deepEqual(f.tabs.filter(t => t.active).map(t => t.id), [101]);
+        const entries = review.candidates[0].entries.map(({ title, ...entry }) => entry);
+        await assert.rejects(f.action('close', { entries }), /live pair changed/);
+        assert.deepEqual(f.data, checkpoint.data);
+        assert.deepEqual(f.nodes, checkpoint.nodes);
+        assert.deepEqual(f.effects.filter(([op]) => op !== 'read'), [
+            ['session', SPLIT_PIN_FOCUS_LINKS_KEY, 'pending'],
+            ['session', SPLIT_PIN_FOCUS_LINKS_KEY, 'linked'],
+            ['update', 101, { active: true }]
+        ]);
+        assert.equal(f.session[SPLIT_PIN_SESSION_KEY], undefined);
+    });
+}
+
+// The first submission consumes both choices. Give each action its own review.
+for (const side of [0, 1]) for (const action of ['focusExisting', 'openNew']) {
+    test(action + ' rejects a same-URL replacement of restored pane ' + side, async () => {
+        const f = relaunchSplit(await splitCheckpoint(), [1, 2]);
+        const review = await f.action('activate');
+        assert.equal(review.candidates.length, 1);
+        const { candidateToken } = review.candidates[0];
+        assert.ok(candidateToken && review.openNewToken);
+        // No change event is delivered. Recheck the native pair at dispatch.
+        f.tabs[side] = { ...f.tabs[side], id: 103 };
+        f.store.spaces[0].temporaryTabs[side] = 103;
+        const before = structuredClone([f.tabs, f.store.spaces, f.nodes, f.data, f.session]);
+        const token = action === 'focusExisting' ? candidateToken : review.openNewToken;
+        await assert.rejects(f.action(action, { candidateToken: token }), /changed/);
+        const fresh = await f.action('activate');
+        assert.deepEqual(fresh.candidates.map(c => c.entries.map(e => e.tabId)), [f.tabs.map(t => t.id)]);
+        assert.notEqual(fresh.candidates[0].candidateToken, candidateToken);
+        assert.notEqual(fresh.openNewToken, review.openNewToken);
+        assert.deepEqual([f.tabs, f.store.spaces, f.nodes, f.data, f.session], before);
+        assert.ok(f.effects.every(([op]) => op === 'read'));
+    });
+}
+
 // Cold restart: the browser gives new tab/window IDs, but Arcify has a durable
 // recipe/marker and no session receipt. Equal URLs are only a prompt hint.
 async function coldReview(selected=2) {
@@ -855,4 +1019,336 @@ test('a different saved identity cannot claim surviving navigated pages on ordin
     const before = structuredClone(f.tabs);
     assert.deepEqual((await f.action('activate')).tabIds, [3,4]);
     assert.deepEqual(f.tabs.slice(0,2), before);
+});
+
+// Give each worker a fresh queue, lifecycle listeners and storage reads that
+// support the multi-key/default queries made by the real startup path.
+function restartBrowser() {
+    const f = fixture();
+    chrome.runtime.getURL = path => 'chrome-extension://fixture/' + path; // Same origin as the sidebar worker.
+    chrome.tabs.onActivated = events();
+    chrome.tabGroups = { onRemoved: events(), onUpdated: events(), async query() { return []; } };
+    chrome.tabs.unsplit = async () => assert.fail('unexpected unsplit');
+    const area = state => ({
+        async get(keys) {
+            const names = typeof keys === 'string' ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys || state);
+            return Object.fromEntries(names.map(key => [key, structuredClone(state[key] ?? keys?.[key])]));
+        },
+        async set(values) {
+            f.effects.push(['write', Object.keys(values)]);
+            Object.assign(state, structuredClone(values));
+        }
+    });
+    Object.assign(chrome.storage, { local: area(f.data), session: area(f.session), sync: area({}) });
+    return f;
+}
+
+function installRestoreStores({ automaticLayoutRestore }) {
+    const store = new SpaceStore({ automaticLayoutRestore });
+    store.transientWindows = createTransientWindowStore();
+    store.install();
+    new FavoriteStore(store, { ownershipPersistence: createFavoriteContinuity() }).install();
+    return store;
+}
+
+function fireNative(event, ...args) {
+    for (const callback of [...event.callbacks]) callback(...structuredClone(args));
+}
+
+function checkSplitUntouched(f) {
+    const splitKeys = [SPLIT_PIN_SESSION_KEY, SPLIT_PIN_FOCUS_LINKS_KEY, SAVED_SPLITS_KEY, SPLIT_PINS_KEY];
+    // Ordinary Space checkpoints are expected on initialization and native events.
+    assert.deepEqual(f.effects.filter(([op, keys]) => op !== 'write' || keys.some(key => splitKeys.includes(key))), []);
+    f.effects.length = 0;
+}
+
+async function restartSavedSplit(active, { cold, lateSplit, deferred, automaticLayoutRestore } = {}) {
+    const old = restartBrowser();
+    old.tabs.push({ ...old.tabs[0], id: 3, index: 2, splitViewId: -1, title: 'Neutral', url: 'https://neutral.test/' });
+    for (const tab of old.tabs) Object.assign(tab, { active: tab.index === 0, status: 'complete', discarded: false });
+    Object.assign(old.data, { spaceModelVersion: 2, tabGroupImportDismissed: true,
+        spaces: [{ ...old.store.spaces[0], name: 'Personal', color: 'blue', temporaryTabs: [1, 2, 3] }] });
+    Object.assign(old.session, { spaceSession: true, activeSpaces: { 10: 's' } });
+    const first = installRestoreStores({ automaticLayoutRestore });
+    const route = { type: 'splitPinAction', windowId: 10, spaceId: 's', bookmarkFolderId: 'root' };
+    const { bookmarkId } = await runSplitPinAction(first, { ...route, action: 'pin', entries: old.request.entries });
+    assert.deepEqual(old.session[SPLIT_PIN_SESSION_KEY]['10:' + bookmarkId].tabIds, [1, 2]);
+    // Put another saved row with the same title and destinations first.
+    old.bookmarkId = bookmarkId;
+    anotherPin(old);
+    assert.equal(old.data[SAVED_SPLITS_KEY].length, 2);
+    const [original, twin] = old.data[SAVED_SPLITS_KEY];
+    assert.notEqual(original.id, twin.id);
+    assert.deepEqual(original.pages, twin.pages);
+    old.nodes.push(...old.nodes.splice(old.nodes.findIndex(n => n.id === bookmarkId), 1));
+    // Record the user's last native selection after saving the split.
+    for (const tab of old.tabs) tab.active = tab.index === active;
+    fireNative(chrome.tabs.onActivated, { tabId: old.tabs[active].id, windowId: 10 });
+    await first.chain;
+    assert.equal(old.data.spaces[0].lastTab, old.tabs[active].id);
+    const strip = structuredClone(old.tabs);
+    if (cold) {
+        for (const tab of old.tabs.splice(0)) fireNative(chrome.tabs.onRemoved, tab.id, { windowId: 10, isWindowClosing: true });
+        await first.chain;
+        // The closing events must reach the old worker before the cold query.
+        assert.equal(first.liveTabs.size, 0);
+        assert.deepEqual(old.data.spaces[0].temporaryTabs, []);
+        assert.equal(old.data[DURABLE_LAYOUT_KEY].cohorts[0].placements.length, 3);
+        route.windowId = 20;
+        for (const tab of strip) {
+            tab.id += 100;
+            tab.windowId = route.windowId;
+            if (lateSplit) tab.splitViewId = -1;
+        }
+        if (deferred) Object.assign(strip[1], { discarded: true, status: 'unloaded' });
+    }
+
+    const f = restartBrowser();
+    f.bookmarkId = bookmarkId;
+    f.tabs.splice(0, f.tabs.length, ...structuredClone(strip));
+    f.nodes.splice(0, f.nodes.length, ...structuredClone(old.nodes));
+    Object.assign(f.data, structuredClone(old.data));
+    if (!cold) Object.assign(f.session, structuredClone(old.session));
+    f.store = installRestoreStores({ automaticLayoutRestore });
+    // Sidebar startup selects the Space with updateTab=false.
+    await f.store.dispatch({ action: 'activate', windowId: route.windowId, spaceId: 's' });
+    assert.deepEqual(f.tabs, strip);
+    assert.deepEqual(f.nodes, old.nodes);
+    checkSplitUntouched(f);
+    f.action = (action, extra = {}) => runSplitPinAction(f.store, { ...route, action, bookmarkId, ...extra });
+    return f;
+}
+
+async function renderRestartedSplit(f, splitPinList) {
+    const worker = new Worker(new URL('../fixtures/sidebar-pin-initialization.mjs', import.meta.url), {
+        workerData: { windowId: f.tabs[0].windowId, tabs: f.tabs, bookmarks: f.nodes,
+            local: f.data, session: f.session, splitPinList }
+    });
+    try {
+        const result = await new Promise((resolve, reject) => {
+            worker.once('message', resolve);
+            worker.once('error', reject);
+            worker.once('exit', code => reject(new Error('Sidebar fixture exited before rendering (' + code + ')')));
+        });
+        assert.deepEqual(result.warnings, []);
+        assert.deepEqual(result.bookmarkWrites, []);
+        assert.deepEqual(result.patches, []);
+        assert.deepEqual(result.actions, [['split', { type: 'splitPinAction', action: 'list',
+            windowId: f.tabs[0].windowId, spaceId: 's', bookmarkFolderId: 'root' }]]);
+        // Worker data is cloned. Checking only the parent misses direct writes.
+        assert.deepEqual(result.local, f.data);
+        assert.deepEqual(result.session, f.session);
+        assert.deepEqual(result.tabs, f.tabs);
+        return result;
+    } finally { await worker.terminate(); }
+}
+
+// A marker alone can render as a closed row even if the list dropped its pin.
+function checkRestartRows(f, view) {
+    assert.deepEqual(view.pins.map(p => p.bookmarkId).sort(), [f.bookmarkId, 'another'].sort());
+    const saved = view.pins.find(p => p.bookmarkId === f.bookmarkId);
+    const twin = view.pins.find(p => p.bookmarkId === 'another');
+    assert.equal(twin.name, saved.name);
+    assert.deepEqual(twin.tabIds, []);
+    assert.deepEqual(twin.entries, []);
+    assert.equal(twin.splitViewId, null);
+    assert.equal(twin.focusLinkPresent, false);
+    assert.equal(twin.releaseAllowed, false);
+    return saved;
+}
+
+for (const cold of [false, true]) for (const [active, label] of ['left', 'right', 'neutral'].entries()) {
+    test((cold ? 'browser' : 'worker') + ' restart with ' + label + ' active preserves native focus and exact split rows', async () => {
+        const f = await restartSavedSplit(active, { cold });
+        const before = structuredClone([f.tabs, f.nodes, f.data, f.session]);
+        const view = await f.action('list');
+        const ids = cold ? [101, 102, 103] : [1, 2, 3];
+        const pair = ids.slice(0, 2);
+        const pin = checkRestartRows(f, view);
+        assert.equal(pin.splitViewId, cold ? null : 70);
+        assert.deepEqual(pin.tabIds, cold ? [] : pair);
+        assert.deepEqual(pin.entries.map(e => e.tabId), cold ? [] : pair);
+        assert.equal(pin.releaseAllowed, !cold);
+        assert.equal(pin.focusLinkPresent, false);
+        assert.deepEqual(view.linkedSplitIndicators, cold ? undefined : [{ bookmarkId: f.bookmarkId, paneIds: pair, live: true }]);
+        if (!cold) assert.equal(view.activePaneId, ids[active]);
+        const { splitPresentation } = await renderRestartedSplit(f, view);
+        assert.deepEqual(splitPresentation.current, !cold && active !== 2
+            ? [{ bookmarkId: f.bookmarkId, outlined: true, ariaCurrent: 'true' }] : []);
+        assert.deepEqual(splitPresentation.pins.map(p => [p.bookmarkId, p.live, p.closeControl, p.actionHidden]), [
+            ['another', 'false', false, true], [f.bookmarkId, String(!cold), !cold, cold]
+        ]);
+        // Today can have its own display order. Native order is checked independently.
+        assert.deepEqual(splitPresentation.today.sort((a, b) => a.tabId - b.tabId),
+            (cold ? ids : [3]).map(tabId => ({ tabId, active: tabId === ids[active] })));
+        if (cold) {
+            // The ordinary layout checkpoint cannot restore native split members.
+            assert.ok(pair.every(id => f.store.layoutProvisional.has(id)));
+            const review = await f.action('activate', { deferFocusConfirmation: true });
+            assert.equal(review.openReview, true);
+            assert.equal(review.unavailable, true);
+            assert.deepEqual(review.candidates, []);
+        }
+        assert.deepEqual(f.tabs.filter(tab => tab.active).map(tab => tab.id), [ids[active]]);
+        assert.deepEqual([f.tabs, f.nodes, f.data, f.session], before);
+        assert.deepEqual(f.effects, []);
+    });
+}
+
+async function completeRestoredPane(f, afterChange) {
+    const tab = f.tabs.find(t => t.id === 102);
+    assert.equal(tab.discarded, true);
+    assert.equal(tab.status, 'unloaded');
+    for (const change of [{ discarded: false, status: 'loading' }, { status: 'complete' }, { url: tab.url }]) {
+        Object.assign(tab, change);
+        fireNative(chrome.tabs.onUpdated, tab.id, change, tab);
+        await f.store.chain;
+        await afterChange?.(tab);
+    }
+    // The final URL event refreshes the store even when status alone does not.
+    const observed = f.store.liveTabs.get(tab.id);
+    assert.equal(observed.status, 'complete');
+    assert.equal(observed.discarded, false);
+}
+
+test('a deferred restored pane completing does not settle disputed layout ownership', async () => {
+    const f = await restartSavedSplit(2, { cold: true, deferred: true });
+    await completeRestoredPane(f, async tab => {
+        const review = await f.action('activate');
+        assert.equal(review.openReview, true);
+        assert.equal(review.unavailable, true);
+        assert.deepEqual(review.candidates, []);
+        assert.equal(f.store.layoutProvisional.has(tab.id), true);
+    });
+    assert.deepEqual(f.tabs.filter(t => t.active).map(t => t.id), [103]);
+    checkSplitUntouched(f);
+});
+
+async function reportRestoredSplit(f, t) {
+    // The first observation had no native split. Complete the real delayed
+    // checkpoint after both split membership notifications before reviewing.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const membership = () => [101, 102, 103].map(id => f.store.liveTabs.get(id).splitViewId);
+    assert.deepEqual(membership(), [-1, -1, -1]);
+    for (const id of [101, 102]) {
+        const tab = f.tabs.find(t => t.id === id);
+        tab.splitViewId = 70;
+        fireNative(chrome.tabs.onUpdated, tab.id, { splitViewId: 70 }, tab);
+    }
+    t.mock.timers.tick(200);
+    await f.store.chain;
+    // A fresh tabs.query can see membership before the delayed checkpoint.
+    assert.deepEqual(membership(), [70, 70, -1]);
+    assert.ok(f.effects.some(([op, keys]) => op === 'write' && keys.includes(DURABLE_LAYOUT_KEY)));
+    checkSplitUntouched(f);
+}
+
+for (const automaticLayoutRestore of [true, false]) {
+    test('late native split arrives after ordinary layout recovery, automatic restore ' + automaticLayoutRestore, async t => {
+        const f = await restartSavedSplit(2, { cold: true, lateSplit: true, automaticLayoutRestore });
+        await reportRestoredSplit(f, t);
+        const view = await f.action('list');
+        const pin = checkRestartRows(f, view);
+        assert.deepEqual(pin.tabIds, []);
+        assert.deepEqual(pin.entries, []);
+        assert.equal(pin.splitViewId, null);
+        assert.equal(pin.focusLinkPresent, false);
+        assert.equal(pin.releaseAllowed, false);
+        assert.equal(view.linkedSplitIndicators, undefined);
+        const review = await f.action('activate');
+        assert.equal(review.openReview, true);
+        assert.equal(review.unavailable, !automaticLayoutRestore);
+        assert.deepEqual(review.candidates.map(c => c.entries.map(e => e.tabId)), automaticLayoutRestore ? [[101, 102]] : []);
+        assert.deepEqual(f.tabs.filter(t => t.active).map(t => t.id), [103]);
+        assert.deepEqual(f.effects, []);
+    });
+}
+
+function observeNeutralRow(f, t) {
+    chrome.windows.getAll = async () => [await chrome.windows.get(20)];
+    chrome.bookmarks.onCreated = events();
+    chrome.runtime.onMessage.removeListener = fn => {
+        const index = f.listeners.indexOf(fn);
+        if (index !== -1) f.listeners.splice(index, 1);
+    };
+    t.after(registerSelectedRecoveryDiagnostics(f.store));
+    const listen = f.listeners.at(-1);
+    const neutral = f.tabs.find(tab => tab.id === 103);
+    const request = { type: SELECTED_RECOVERY_DIAGNOSTIC, spaceId: 's', bookmarkFolderId: 'root', windowId: 20,
+        entries: [{ tabId: neutral.id, url: neutral.url }] };
+    return async () => {
+        const state = () => [f.tabs, f.nodes, f.data, f.session, f.store.spaces, f.store.active, f.store.layoutProvisional];
+        const before = structuredClone(state());
+        const result = await new Promise(resolve => {
+            assert.equal(listen(request, { id: 'test', url: chrome.runtime.getURL('sidebar.html') }, resolve), true);
+        });
+        assert.equal(result.success, true);
+        assert.equal(result.report.status, 'stable');
+        assert.equal(result.report.selectedCount, 1);
+        // The selected row and the layout report measure different things.
+        assert.equal(result.report.counts.blockedSelected, 0);
+        assert.equal(result.report.counts.provisional, 0);
+        assert.equal(result.layoutReport.status, 'stable');
+        // The observer serializes its reads on the existing Space queue.
+        await f.store.chain;
+        assert.deepEqual(state(), before);
+        assert.deepEqual(f.effects, []);
+        return result;
+    };
+}
+
+for (const lateSplit of [false, true]) for (const disabled of [false, true]) {
+    const order = lateSplit ? 'after' : 'before';
+    test('neutral Today diagnostic with a split ' + order + ' placement, restore ' + (disabled ? 'disabled' : 'default'), async t => {
+        const f = await restartSavedSplit(2, { cold: true, lateSplit, deferred: true,
+            automaticLayoutRestore: disabled ? false : undefined });
+        if (lateSplit) await reportRestoredSplit(f, t);
+        const read = observeNeutralRow(f, t);
+        const result = await read();
+        const counts = result.layoutReport.counts;
+        assert.equal(result.layoutReport.automaticRestore, disabled ? 'disabled' : 'enabled');
+        assert.equal(result.layoutReport.nativeGroupSync, 'disabled');
+        assert.equal(counts.observedEligibleWindows, 1);
+        assert.equal(counts.observedEligibleSlots, 3);
+        assert.equal(counts.confirmedWindowLayouts, 1);
+        assert.equal(counts.confirmedTodayPlacements, 3);
+        const pending = disabled || !lateSplit;
+        const provisional = new Set(pending ? [101, 102, 103] : []);
+        assert.deepEqual(f.store.layoutProvisional, provisional);
+        assert.equal(counts.pendingWindowLayouts, pending ? 1 : 0);
+        assert.equal(counts.pendingTodayPlacements, pending ? 3 : 0);
+        assert.equal(counts.completeUniqueCandidates, pending ? 1 : 0);
+        // A candidate can be blocked by both membership and the restore setting.
+        const blockers = LAYOUT_GUARD_COUNT_KEYS.filter(key => counts[key] > 0).sort();
+        assert.deepEqual(blockers, disabled ? ['readyBlockedByAutomaticRestore', 'readyBlockedByNativeSplit']
+            : pending ? ['readyBlockedByNativeSplit'] : []);
+        assert.equal(counts.readyBlockedByNativeSplit, pending ? 1 : 0);
+        assert.equal(counts.readyPassingObservedGuards, 0);
+        // Compare the same row in the same window after the deferred pane loads.
+        await completeRestoredPane(f);
+        checkSplitUntouched(f);
+        assert.deepEqual(f.store.layoutProvisional, provisional);
+        assert.deepEqual(await read(), result);
+        assert.deepEqual(f.tabs.filter(tab => tab.active).map(tab => tab.id), [103]);
+    });
+}
+
+test('selecting restored panes and returning to neutral cannot settle a disputed layout', async () => {
+    const f = await restartSavedSplit(2, { cold: true });
+    const original = structuredClone([f.tabs, f.nodes]);
+    for (const selected of [101, 102, 103]) {
+        for (const tab of f.tabs) tab.active = tab.id === selected;
+        fireNative(chrome.tabs.onActivated, { tabId: selected, windowId: 20 });
+        await f.store.chain;
+        assert.equal(f.data.spaces[0].lastTab, selected);
+        checkSplitUntouched(f);
+        const review = await f.action('activate', { deferFocusConfirmation: true });
+        assert.equal(review.unavailable, true);
+        assert.deepEqual(review.candidates, []);
+        assert.deepEqual((await f.action('attachCandidates')).candidates, []);
+        assert.ok([101, 102].every(id => f.store.layoutProvisional.has(id)));
+        assert.deepEqual(f.tabs.filter(t => t.active).map(t => t.id), [selected]);
+        assert.deepEqual(f.effects, []);
+    }
+    assert.deepEqual([f.tabs, f.nodes], original);
 });

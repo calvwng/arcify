@@ -49,6 +49,10 @@ globalThis.chrome = {
             if (message.type === 'splitPinAction') {
                 if (message.action === 'migrate') return { success: true, migrated: 0 };
                 if (workerData.splitPinsUnavailable) throw new Error('Temporary metadata failure');
+                if (workerData.splitPinList) {
+                    actions.push(['split', structuredClone(message)]);
+                    return { success: true, ...workerData.splitPinList };
+                }
                 return { success: true, pins: workerData.splitPins || [] };
             }
             if (message.type === 'arcifySharedToday') return { success: true, entries: [] };
@@ -320,6 +324,11 @@ parentPort.postMessage({
     unresolved: document.querySelectorAll('.space.active .unresolved-saved-pin').length,
     handoffObserved, handoffBefore, focusRefresh,
     splitPresentation: { panelCount: document.querySelectorAll('.saved-splits-panel').length,
+        current: [...document.querySelectorAll('.space.active .split-pin-current, .space.active .split-pin[aria-current]')]
+            .map(row => ({ bookmarkId: row.dataset.bookmarkId, outlined: row.classList.contains('split-pin-current'),
+                ariaCurrent: row.getAttribute('aria-current') })),
+        today: [...document.querySelectorAll('.space.active [data-tab-type="temporary"] .tab[data-tab-id]')]
+            .map(row => ({ tabId: Number(row.dataset.tabId), active: row.classList.contains('active') })),
         pins: [...document.querySelectorAll('.space.active .split-pin')].map(row => ({ bookmarkId: row.dataset.bookmarkId,
             live: row.dataset.splitLive, closeControl: Boolean(row.querySelector('.tab-close')), actionHidden: row.querySelector('.tab-close, .tab-remove')?.hidden,
             title: row.querySelector('.tab-title-display')?.textContent })) },
