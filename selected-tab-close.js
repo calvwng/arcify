@@ -220,8 +220,8 @@ export async function closeSelectedTabs(store, request) {
             const binding = await Utils.getPinnedTabState(entry.tabId);
             if (entry.bookmarkId ? binding?.bookmarkId !== entry.bookmarkId : binding?.bookmarkId) throw stale();
             const tab = await chrome.tabs.get(entry.tabId);
+            if (entry.bookmarkId && hasNativeSplit(tab)) throw new Error('End Split View before closing this pinned tab.');
             if (request.keepPinnedFocus) {
-                if (hasNativeSplit(tab)) throw new Error('End Split View before closing this pinned tab.');
                 // SpaceStore persists its provisional and recovery candidates
                 // together. Require the same selected session for this window.
                 const [latest, session] = await Promise.all([

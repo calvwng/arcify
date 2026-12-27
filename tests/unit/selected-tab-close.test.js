@@ -668,3 +668,40 @@ for (const windowId of [10, 11]) test('queued Space activation in window ' + win
     assert.equal(f.tabs.has(5), windowId !== 10);
     assert.equal(f.events.size, 0);
 });
+
+for (const split of [false, true]) {
+    test(`selection with a closed bookmark and one active live pin observes the live pin close policy (split=${split})`, async () => {
+        const f = pinnedRowClose();
+        const snapshot = { ...f.request, entries: [
+            { bookmarkId: 'closed', parentId: 'root', tabId: null, url: 'https://closed.test/' },
+            ...f.request.entries
+        ] };
+        if (split) {
+            f.tabs.get(2).splitViewId = 0;
+            f.tabs.get(3).splitViewId = 0;
+        }
+        let result;
+        const action = createSelectedTabClose({
+            sendRequest: async request => (result = await closeSelectedTabs(f.store, request)),
+            showStatus() {}
+        })(snapshot, { validate: () => true, clear() {} });
+        assert.equal(action.count, 1);
+        await action.close();
+        assert.equal(result.success, !split);
+        assert.deepEqual(f.effects, split ? [] : [['select', 1], ['close', 2]]);
+        assert(f.tabs.has(3));
+        assert.equal(f.nodes[1].id, 'pin');
+    });
+}
+
+test('singleton bookmarked close requests from older panels preserve both native split peers', async () => {
+    const f = pinnedRowClose();
+    f.tabs.get(2).splitViewId = 0;
+    f.tabs.get(3).splitViewId = 0;
+    const result = await f.run();
+    assert.equal(result.success, false);
+    assert.deepEqual(result.completed, []);
+    assert.deepEqual(f.effects, []);
+    assert(f.tabs.has(2));
+    assert(f.tabs.has(3));
+});
