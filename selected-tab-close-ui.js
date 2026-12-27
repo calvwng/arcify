@@ -14,7 +14,7 @@ export function createSelectedTabClose({ sendRequest, showStatus, begin = () => 
             try {
                 const result = await sendRequest({ type: 'closeSelectedTabs', windowId: snapshot.windowId,
                     spaceId: snapshot.spaceId, bookmarkFolderId: snapshot.bookmarkFolderId, entries,
-                    ...(snapshot.entries.length === 1 && entries[0].bookmarkId ? { keepPinnedFocus: true } : {}) });
+                    ...(entries.length === 1 && entries[0].bookmarkId ? { keepPinnedFocus: true } : {}) });
                 const valid = typeof result?.success === 'boolean' && typeof result?.uncertain === 'boolean' && Array.isArray(result?.completed) && new Set(result.completed).size === result.completed.length &&
                     result.completed.every(id => entries.some(e => e.tabId === id));
                 if (!valid) throw new Error('The close result could not be confirmed. Check the tabs before trying again.');
