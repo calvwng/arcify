@@ -196,6 +196,87 @@ test.beforeEach(async t=>{
  event(document.querySelector('#spaceSwitcher button[data-space-id="alpha"]'),'click');await wait(100);await refresh();
 });
 
+test('Archive Tab uses the clicked row once per menu activation', async t => {
+    const original = chrome.runtime.sendMessage;
+    const requests = [];
+    let reply;
+    chrome.runtime.sendMessage = message => {
+        if (message.type !== 'archiveStore' || message.action !== 'archive') return original(message);
+        requests.push(structuredClone(message));
+        return new Promise(resolve => { reply = resolve; });
+    };
+    const menu = () => document.getElementById('tab-context-menu');
+    const archive = () => [...menu().querySelectorAll('.context-menu-item')].find(item => item.textContent === 'Archive Tab');
+    const expected = { type: 'archiveStore', action: 'archive', tabId: 4, windowId: 10, spaceId: 'alpha',
+        bookmarkFolderId: 'p', url: 'https://same.test/' };
+    try {
+        for (const key of ['Enter', ' ']) await t.test(`keyboard activation with ${key === ' ' ? 'Space' : key}`, async () => {
+            clear();
+            await splitKeyboardMenu(4);
+            const option = archive();
+            assert.equal(option.getAttribute('role'), 'menuitem');
+            assert.equal(option.getAttribute('tabindex'), '0');
+            event(menu(), 'keydown', { key: 'Home' });
+            const itemCount = menu().querySelectorAll('[role="menuitem"]').length;
+            for (let n = 0; n < itemCount && document.activeElement !== option; n++) {
+                event(document.activeElement, 'keydown', { key: 'ArrowDown' });
+            }
+            assert.equal(document.activeElement, option);
+            const before = requests.length;
+            for (const extra of [{ repeat: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }]) {
+                event(option, 'keydown', { key, ...extra });
+            }
+            assert.equal(requests.length, before);
+            assert(event(option, 'keydown', { key }).defaultPrevented);
+            event(option, 'keydown', { key, repeat: true }); option.click();
+            assert.deepEqual(requests.slice(before), [expected]);
+            reply({ success: true, result: { archived: true } });
+            await wait(30);
+            assert.equal(menu(), null);
+            option.click();
+            assert.equal(requests.length, before + 1);
+        });
+
+        await t.test('dismissed menus do nothing and double click sends one request', async () => {
+            clear();
+            const before = requests.length;
+            await context(4);
+            const staleOption = archive();
+            clear();
+            staleOption.click(); event(staleOption, 'keydown', { key: 'Enter' });
+            assert.equal(requests.length, before);
+
+            await context(4);
+            const pointerOption = archive();
+            pointerOption.click(); pointerOption.click();
+            assert.deepEqual(requests.slice(before), [expected]);
+            assert.equal(pointerOption.getAttribute('aria-disabled'), 'true');
+            reply({ success: false, error: 'This tab changed. Reopen its menu.' });
+            await wait(30);
+            assert.equal(archive(), pointerOption);
+            assert.equal(pointerOption.hasAttribute('aria-disabled'), false);
+            assert.match(document.body.textContent, /This tab changed\. Reopen its menu\./);
+        });
+
+        await t.test('closed pins and a two-tab selection have no Archive Tab action', async () => {
+            clear();
+            await pinContext('b10');
+            assert.equal(archive(), undefined);
+            clear();
+            event(live(3), 'click', { ctrlKey: true });
+            event(live(4), 'click', { ctrlKey: true });
+            await context(4);
+            assert.equal(archive(), undefined);
+            assert.deepEqual(selected().sort(), [3, 4]);
+            assert.equal(tabs.find(tab => tab.active).id, 1);
+        });
+    } finally {
+        reply?.({ success: true, result: { archived: true } });
+        chrome.runtime.sendMessage = original;
+        clear();
+    }
+});
+
 test('built-in diagnostic captures plain-click batch through real sidebar menu without recovery writes',async()=>{
  const original=chrome.runtime.sendMessage,requests=[];let respond;
  chrome.runtime.sendMessage=message=>{
