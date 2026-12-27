@@ -376,10 +376,25 @@ export function showTabContextMenu(x, y, tab, isPinned, isBookmarkOnly, tabEleme
         const archiveOption = document.createElement('div');
         archiveOption.className = 'context-menu-item';
         archiveOption.textContent = 'Archive Tab';
+        archiveOption.setAttribute('role', 'menuitem');
+        archiveOption.tabIndex = 0;
+        archiveOption.addEventListener('keydown', event => {
+            if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey ||
+                event.shiftKey || !['Enter', ' '].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat) archiveOption.click();
+        });
         archiveOption.addEventListener('click', async () => {
-            if (!session.active || !contextMenu.contains(archiveOption)) return;
-            try { await Utils.archiveTab(tab.id, tab, archiveSource); closeMenu(); }
-            catch (error) { (tabActions?.report || Logger.warn)(error.message); }
+            if (!session.active || !contextMenu.contains(archiveOption) || archiveOption.hasAttribute('aria-disabled')) return;
+            archiveOption.setAttribute('aria-disabled', 'true');
+            try {
+                await Utils.archiveTab(tab.id, tab, archiveSource);
+                closeMenu();
+            } catch (error) {
+                archiveOption.removeAttribute('aria-disabled');
+                (tabActions?.report || Logger.warn)(error.message);
+            }
         });
         contextMenu.appendChild(archiveOption);
     }
