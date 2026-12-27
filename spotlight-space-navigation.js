@@ -57,16 +57,30 @@ export async function readSpaceNavigationContext(store, request, options = {}) {
 
 // This guard knows only exact state changes staged/confirmed by this operation.
 // It never treats an arbitrary currently selected Space as an authorized transition.
-function createGuard(store, request, beforeMutation) {
+function createGuard(store, request, beforeMutation, { keyboardFinalRead = false } = {}) {
     const context = request.context, originalActive = structuredClone(store.active);
     if (originalActive[request.windowId] !== context.spaceId) throw stale();
     const destinationActive = { ...originalActive, [request.windowId]: request.destination.spaceId };
     const tracked = new Set([context.sourceTabId]);
     const transition = { membershipStaged: false, selectionStaged: false, focusCommitted: false, focus: null };
     let expectedSpaces = null;
+    // A direct keyboard switch has no remaining mutation after the exact native
+    // activation. Browser presentation bookkeeping can trail the update promise;
+    // only ignore properties unrelated to identity and ownership in this final read.
+    // The paired Spotlight route still uses its original full-strength fence,
+    // including the tab-focus guard before raising a window.
+    const finalRead = () => keyboardFinalRead && transition.focusCommitted;
+    const presentationKeys = new Set(['lastAccessed', 'favIconUrl', 'frozen']);
+    const stableTabSnapshot = tab => finalRead() ? Object.fromEntries(Object.entries(tab).filter(([key]) => !presentationKeys.has(key))) : tab;
     const ownEvent = (kind, key, value) => {
-        if (kind === 'tab') return key === 'onActivated' && transition.focusCommitted
-            && value.windowId === request.windowId && value.tabId === transition.focus?.id;
+        if (kind === 'tab') {
+            if (key === 'onActivated') return transition.focusCommitted && value.windowId === request.windowId && value.tabId === transition.focus?.id;
+            if (key === 'onUpdated' && finalRead() && tracked.has(value[0])) {
+                const changed = Object.keys(value[1] || {});
+                return changed.length > 0 && changed.every(field => presentationKeys.has(field));
+            }
+            return false;
+        }
         if (kind !== 'storage') return false;
         if (key === 'activeSpaces') return transition.selectionStaged && same(value.newValue, destinationActive);
         if (key === 'spaces') return expectedSpaces !== null && same(value.newValue, expectedSpaces);
@@ -107,7 +121,7 @@ function createGuard(store, request, beforeMutation) {
         const freshTabs = await chrome.tabs.query({});
         for (const id of tracked) {
             const before = tabs.filter(tab => tab.id === id), after = freshTabs.filter(tab => tab.id === id);
-            if (before.length !== 1 || after.length !== 1 || !same(before[0], after[0])) throw stale();
+            if (before.length !== 1 || after.length !== 1 || !same(stableTabSnapshot(before[0]), stableTabSnapshot(after[0]))) throw stale();
         }
         const freshActive = freshTabs.filter(tab => tab.windowId === request.windowId && tab.active);
         if (freshActive.length !== 1 || freshActive[0].id !== activeId) throw stale();
@@ -133,9 +147,10 @@ function createGuard(store, request, beforeMutation) {
     } };
 }
 
-// Called only from the bridge's existing SpaceStore.run() queue.
-export async function runSpaceNavigation(store, request, { beforeMutation = async () => {} } = {}) {
-    const { guard, transition, stageSpaces, chooseFocus } = createGuard(store, request, beforeMutation);
+// Both the paired navigation bridge and direct keyboard commands enter SpaceStore.run().
+export async function runSpaceNavigation(store, request, { beforeMutation = async () => {},
+    activateTab = id => chrome.tabs.update(id, { active: true }), raiseWindow = true } = {}) {
+    const { guard, transition, stageSpaces, chooseFocus } = createGuard(store, request, beforeMutation, { keyboardFinalRead: !raiseWindow && request.command === 'switchSpace' });
     await guard();
     if (request.command === 'moveCurrentTodayTab') {
         try {
@@ -167,11 +182,13 @@ export async function runSpaceNavigation(store, request, { beforeMutation = asyn
         await guard();
         if (transition.focus) {
             await guard();
-            await chrome.tabs.update(transition.focus.id, { active: true });
+            await activateTab(transition.focus.id);
             transition.focusCommitted = true;
             await guard();
-            await chrome.windows.update(request.windowId, { focused: true });
-            await guard();
+            if (raiseWindow) {
+                await chrome.windows.update(request.windowId, { focused: true });
+                await guard();
+            }
         }
         return { spaceId: request.destination.spaceId, tabId: transition.focus?.id ?? null };
     } catch (error) {

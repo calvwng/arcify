@@ -1311,6 +1311,7 @@ const spaceSwitcherController = createSpaceSwitcher({
     container: spaceSwitcher,
     getSpaces: () => spaces,
     getActiveSpaceId: () => activeSpaceId,
+    getShortcutAssignments: () => chrome.commands.getAll(),
     activate: setActiveSpace,
     move: reorderSpace,
     onDragState: dragging => {

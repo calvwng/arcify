@@ -69,6 +69,21 @@
     "PrevTabInSpace": {
       "description": "Navigates to prev tab in space"
     },
+    "goToSpace1": {
+      "description": "Go to Space 1 in the current Space order"
+    },
+    "goToSpace2": {
+      "description": "Go to Space 2 in the current Space order"
+    },
+    "goToSpace3": {
+      "description": "Go to Space 3 in the current Space order"
+    },
+    "goToSpace4": {
+      "description": "Go to Space 4 in the current Space order"
+    },
+    "goToSpace5": {
+      "description": "Go to Space 5 in the current Space order"
+    },
     "copyCurrentUrl": {
       "description": "Copy current tab URL"
     }
