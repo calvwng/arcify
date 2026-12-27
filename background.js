@@ -1,3 +1,4 @@
+import { switchToSpaceSlot } from './space-shortcuts.js';
 import { registerSplitPinMessages } from './split-pins.js';
 import { registerGeneralUndoMessages } from './general-undo.js';
 import { registerSavedSplitMessages } from './saved-splits.js';
@@ -180,7 +181,13 @@ chrome.runtime.onMessage.addListener(function (request, sender, sendResponse) {
     }
 });
 
-chrome.commands.onCommand.addListener(async function (command) {
+chrome.commands.onCommand.addListener(async function (command, tab) {
+    const directSpace = /^goToSpace([1-5])$/.exec(command);
+    if (directSpace) {
+        try { await switchToSpaceSlot(spaceStore, Number(directSpace[1]), tab); }
+        catch (error) { Logger.warn('Space shortcut could not finish:', error.message); }
+        return;
+    }
     if (command === "quickPinToggle") {
         // Send a message to the sidebar
         chrome.runtime.sendMessage({ command: "quickPinToggle" });

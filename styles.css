@@ -2082,6 +2082,21 @@ select:focus-visible,
 .space-drop-anchor::before { top: 0; }
 .space-drop-anchor::after { top: 100%; }
 .space-drop-anchor[hidden] { display: none; }
+/* A single, read-only footer tooltip: no native title snapshot, no layout or
+   drag marker effects. Its visible text can update when browser getAll returns. */
+.space-shortcut-hint {
+    position: fixed; z-index: 1001; box-sizing: border-box;
+    max-width: min(260px, calc(100vw - 8px)); padding: 7px 9px;
+    background: var(--sidebar-bg, Canvas); color: var(--sidebar-text-color, CanvasText);
+    border: 1px solid var(--sidebar-border-color, ButtonBorder); border-radius: 8px;
+    box-shadow: 0 3px 12px #0003; font: 12px/1.4 system-ui, sans-serif;
+    white-space: pre-line; overflow-wrap: anywhere;
+}
+.space-shortcut-hint[hidden] { display: none; }
+@media (forced-colors: active) {
+    .space-shortcut-hint { background: Canvas; color: CanvasText; border-color: ButtonText; box-shadow: none; }
+}
+
 #spaceSwitcher button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 
 .space-order-status:not(:empty) {
