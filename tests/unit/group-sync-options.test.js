@@ -205,7 +205,7 @@ function actualOptionsEditor(f){
         createElement:()=>({}),documentElement:{dataset:{},style:{}},defaultView:view};
     const context={document,chrome:{...f.api,runtime:{sendMessage:async()=>({success:true})}},mountGroupSyncPreference,
         mountStartupPromptDiagnostic(){},mountRecoveryVisibility(){},mountGroupProjectionStatus(){},mountFavoriteRestartDiagnostics(){},mountSavedLinksInventory(){},
-        Utils:{getTodayOrderInverted:async()=>{await hooks.legacyRead?.();return false;},getSettings:async()=>{
+        Utils:{getTodayOrderInverted:async()=>{await hooks.legacyRead?.();return false;},setInvertTabOrder:async enabled=>{await hooks.legacyRead?.();await f.api.storage.sync.set({invertTabOrder:enabled});},getSettings:async()=>{
             const snapshot={defaultSpaceName:'Home',autoArchiveIdleMinutes:360,...structuredClone(f.values)};
             await hooks.settingsRead?.();return snapshot;
         }},
@@ -236,6 +236,37 @@ for(const initial of [false,true])test('actual stale legacy save cannot overwrit
     assert(!Object.hasOwn(f.writes[1],GROUP_SYNC_KEY));assert.equal(f.writes[1].debugLoggingEnabled,true);
     assert.equal(f.values.autoArchiveEnabled,false);assert.equal(f.values.autoArchiveIdleMinutes,1440);assert.equal(f.values.unowned,'keep');
     await stale.dispose();await fresh.dispose();
+});
+const prospectiveKeys=['ordinaryFavoriteTabs','invertTabOrder','todayNewTabsAtTop'];
+for(const value of [false,true])test('actual delayed stale form cannot replay three prospective preference choices '+String(value),async()=>{
+    const initial=Object.fromEntries(prospectiveKeys.map(key=>[key,value]));
+    const f=shared({...initial,autoArchiveEnabled:false,autoArchiveIdleMinutes:1440,syncTabGroups:true,unowned:'keep'});
+    const stale=actualOptionsEditor(f),fresh=actualOptionsEditor(f);await Promise.all([stale.open(),fresh.open()]);
+    const entered=defer(),gate=defer();stale.hooks.legacyRead=async()=>{entered.resolve();await gate.promise;};
+    stale.elements.debugLoggingEnabled.checked=true;
+    const oldSave=stale.elements.debugLoggingEnabled.fire('change');await entered.promise;
+    try {
+        for(const key of prospectiveKeys){
+            assert.equal(fresh.elements[key].checked,value);
+            fresh.elements[key].checked=!value;await fresh.elements[key].fire('change');
+        }
+    } finally { gate.resolve();await oldSave; }
+    assert.deepEqual(Object.fromEntries(prospectiveKeys.map(key=>[key,f.values[key]])),Object.fromEntries(prospectiveKeys.map(key=>[key,!value])),'all three explicit choices must survive stale debug save');
+    assert.deepEqual(f.writes.slice(0,3),prospectiveKeys.map(key=>({[key]:!value})));
+    assert.equal(f.writes.length,4);assert(prospectiveKeys.every(key=>!Object.hasOwn(f.writes[3],key)));
+    assert.equal(f.values.autoArchiveEnabled,false);assert.equal(f.values.autoArchiveIdleMinutes,1440);
+    assert.equal(f.values.syncTabGroups,true);assert.equal(f.values.unowned,'keep');
+    await stale.dispose();await fresh.dispose();
+});
+test('legacy Settings edits never materialize absent prospective keys',async()=>{
+    const f=shared({unowned:'keep'}),old=actualOptionsEditor(f);await old.open();
+    old.elements.defaultSpaceName.value='Work';await old.elements.defaultSpaceName.fire('change');
+    old.elements.colorBlue.value='#abcdef';await old.elements.colorBlue.fire('input');await old.drainColor();
+    await old.reset.fire('click');await new Promise(done=>setImmediate(done));
+    assert.equal(f.writes.length,3);
+    assert(f.writes.every(patch=>prospectiveKeys.every(key=>!Object.hasOwn(patch,key))));
+    assert(prospectiveKeys.every(key=>!Object.hasOwn(f.values,key)));
+    await old.dispose();
 });
 test('actual legacy default/color/debounce/reset paths never create or overwrite the Group Sync key',async()=>{
     for(const initial of [{},{syncTabGroups:false},{syncTabGroups:true}]){
