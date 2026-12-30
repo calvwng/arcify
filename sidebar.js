@@ -2653,6 +2653,17 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
     const { pinnedStatesById } = displayMetadata;
     const savedSignature = savedSectionSignature(space, tabs, displayMetadata, invertTabOrder, savedSectionChanges.structureCurrent(), folderGeneration);
     const exactSaved = committedSavedSections.read(pinnedContainer, savedSignature);
+    const retrySupersededDisplay = () => {
+        if (displayIsCurrent() && savedRevision === savedSectionChanges.current()) return false;
+        // Retry observation/rendering only. Never replay an opening or mutation.
+        refreshCoordinator.invalidateSpaces();
+        refreshCoordinator.invalidateBookmarks();
+        refreshCoordinator.retrySupersededRender();
+        return true;
+    };
+    // The retained ordinary root needs no migration or replacement work. A
+    // display already superseded here cannot commit its later shared/Today rows.
+    if (exactSaved && !splitData.splitPinsV1 && !splitData.savedSplitRecipesV1?.length && retrySupersededDisplay()) return false;
     const rowPlan = exactSaved ? null : committedSavedSections.planRows(pinnedContainer, savedSignature);
     const retainedSaved = exactSaved || rowPlan?.represented;
     const replacementRows = [];
@@ -2902,13 +2913,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
         tempFragment.appendChild(tabElement);
     }
 
-    if (!displayIsCurrent() || savedRevision !== savedSectionChanges.current()) {
-        // Retry observation/rendering only. Never replay an opening or mutation.
-        refreshCoordinator.invalidateSpaces();
-        refreshCoordinator.invalidateBookmarks();
-        refreshCoordinator.retrySupersededRender();
-        return false;
-    }
+    if (retrySupersededDisplay()) return false;
     if (editorSessions.isActive()) {
         refreshCoordinator.invalidateSpaces();
         return false;
