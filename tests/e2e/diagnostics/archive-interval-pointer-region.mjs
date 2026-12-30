@@ -1,3 +1,4 @@
+import {armDigitRange} from './archive-interval-digit-range.mjs';
 import { watchSelectionStart } from './select-start.mjs';
 import { measureNumberParts } from './number-hit.mjs';
 import assert from 'node:assert/strict';
@@ -44,6 +45,7 @@ async function run(mode) {
         assert(entry.openerFocused && entry.foreground && entry.exactField);
         assert.equal((await page.evaluate(observer)).armed, true);
         const selectWatch=await page.evaluateHandle(watchSelectionStart,field);
+        const stopRanges = await armDigitRange(page, field);
         stage = 'measured';
         try {
             const hit = await measureNumberParts(page, field);
@@ -82,7 +84,15 @@ async function run(mode) {
         } catch (error) { editingError = error; }
         try { console.info('Native selectstart scope',JSON.stringify(await selectWatch.evaluate(w=>w.stop()))); }
         finally { await selectWatch.dispose(); }
-        try { trace = await page.evaluate(() => globalThis.__archiveIntervalRead()); }
+        try {
+            trace = await page.evaluate(() => globalThis.__archiveIntervalRead());
+            const ranges = await stopRanges();
+            console.info('Exact native digit selection', JSON.stringify({mode, ranges}));
+            assert.equal(ranges.duplicate, false);
+            assert.deepEqual(ranges.samples.map(s => s.phase), ['after-select','before-delete']);
+            assert(ranges.samples.every(s => s.same && s.focused && s.value === '7'
+                && ['editor','ua-root','outside-root'].includes(s.scope)), 'Native selection witness incomplete');
+        }
         finally { if (editingError) throw editingError; }
         assert(trace.same && trace.dropped === 0);
         assert.equal(trace.after, '');
