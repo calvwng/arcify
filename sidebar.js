@@ -318,7 +318,12 @@ function actionsForTabRow(tabElement, { selectionCount = 1, muted = false, valid
         target.bookmarkId = tabElement.dataset.bookmarkId;
         target.parentId = tabElement.parentElement?.closest('.folder')?.dataset.bookmarkId || space.bookmarkFolderId;
     }
-    const actions = tabMenuActions(target, { selectionCount, muted, copySavedUrlExpected, validate: () => tabElement.isConnected
+    // Opening a separate tab requires both displayed addresses to agree
+    // with the exact pin and live tab read when preparing this menu.
+    const savedAddress = copySavedUrlExpected && !tabElement.classList.contains('split-pin') &&
+        copySavedUrlExpected.currentUrl === tabElement.dataset.url &&
+        copySavedUrlExpected.savedUrl === tabElement.dataset.pinnedUrl ? copySavedUrlExpected : null;
+    const actions = tabMenuActions(target, { selectionCount, muted, copySavedUrlExpected, savedAddress, validate: () => tabElement.isConnected
         && (tabElement.dataset.tabId ? Number(tabElement.dataset.tabId) : undefined) === target.tabId
         && tabElement.closest('.space')?.dataset.spaceId === target.spaceId
         && (tabElement.dataset.bookmarkId || undefined) === target.bookmarkId && validate() });

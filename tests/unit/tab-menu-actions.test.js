@@ -18,6 +18,11 @@ function fixture() {
         tabs: { async get(id) { await hooks.tabGet?.(id); const tab = tabs.find(tab => tab.id === id); if (!tab) throw new Error('Closed'); return structuredClone(tab); },
             async query(query = {}) { await hooks.tabQuery?.(query); return structuredClone(tabs.filter(tab => query.windowId === undefined || tab.windowId === query.windowId)); },
             async update(id, values) { effects.push(['update-tab', id, values]); const tab = tabs.find(tab => tab.id === id); if ('muted' in values) tab.mutedInfo.muted = values.muted; return structuredClone(tab); },
+            async create(options) {
+                effects.push(['create-tab', structuredClone(options)]);
+                const next = { id: 101, groupId: -1, index: tabs.length, incognito: false, pinned: false, ...options };
+                tabs.push(next); await hooks.create?.(next); return structuredClone(next);
+            },
             async duplicate(id) { const next = { ...structuredClone(tabs.find(tab => tab.id === id)), id: 100 }; tabs.push(next); effects.push(['duplicate', id]); await hooks.duplicate?.(next); return next; } },
         bookmarks: { ...Object.fromEntries(['onMoved', 'onRemoved', 'onChanged'].map(name => [name, event()])),
             async get(id) { await hooks.bookmarkGet?.(id); return structuredClone(nodes.filter(node => node.id === id)); }, async search({ title }) { return structuredClone(nodes.filter(node => node.title === title)); },
@@ -89,6 +94,85 @@ test('duplicate creates ordinary tab beside source in same Space without copying
     assert.deepEqual(f.store.spaces[0].temporaryTabs, [1, 100, 3]); assert.deepEqual(f.store.spaces[0].spaceBookmarks, [2, 9]);
     assert.equal(f.local.tabNameOverridesById[100], undefined); assert.equal(f.local.pinnedTabStatesById[100], undefined);
     assert.equal(f.tabs.find(tab => tab.id === 100).windowId, 10); await assert.rejects(f.run(f.pin, 'duplicate')); await assert.rejects(f.run(f.closed, 'duplicate'));
+});
+
+const makeAwayPin = f => {
+    const tab = f.tabs.find(t => t.id === f.pin.tabId);
+    tab.url = 'https://away.test/form'; tab.status = 'complete';
+    return { tab, expected: { currentUrl: tab.url, savedUrl: 'https://same.test/' } };
+};
+test('saved address opens as exactly one Today tab, leaving original live pin and untargeted equal-URL twin alone', async () => {
+    const f = fixture(), { expected } = makeAwayPin(f);
+    const originals = structuredClone(f.tabs), bookmarks = structuredClone(f.nodes), storage = structuredClone(f.local);
+    const result = await f.run(f.pin, 'openSavedAddress', { expected });
+    assert.equal(result.tabId, 101);
+    assert.deepEqual(f.effects, [['create-tab', { windowId: 10, active: true, url: expected.savedUrl }], ['persist']]);
+    assert.deepEqual(f.tabs.slice(0, originals.length), originals);
+    assert.deepEqual(f.nodes, bookmarks); assert.deepEqual(f.local, storage);
+    assert.deepEqual(f.store.spaces[0].temporaryTabs, [101, 1, 3]);
+    assert.deepEqual(f.store.spaces[0].spaceBookmarks, [2, 9]);
+});
+
+for (const [kind, alter] of [
+    ['no exact live source', f => { f.pin = f.closed; }],
+    ['ordinary row', f => { f.pin = f.ordinary; }],
+    ['switched Space', f => { f.store.active[10] = 'other'; }],
+    ['foreign window', (f, t) => { t.windowId = 20; }],
+    ['same URL (fragment only)', (f, t, e) => { e.currentUrl = t.url = e.savedUrl + '#draft'; }],
+    ['same URL (query only)', (f, t, e) => { e.currentUrl = t.url = e.savedUrl + '?draft'; }],
+    ['source navigated after menu', (f, t) => { t.url = 'https://different.test/'; }],
+    ['pending navigation', (f, t) => { t.pendingUrl = 'https://busy.test/'; }],
+    ['loading page', (f, t) => { t.status = 'loading'; }],
+    ['discarded page', (f, t) => { t.discarded = true; }],
+    ['native split zero id', (f, t) => { t.splitViewId = 0; }],
+    ['native pin', (f, t) => { t.pinned = true; }],
+    ['private source', (f, t) => { t.incognito = true; }],
+    ['wrong saved binding', f => { f.local.pinnedTabStatesById[2].bookmarkId = 'twin'; }],
+    ['stale binding URL', f => { f.local.pinnedTabStatesById[2].pinnedUrl = 'https://stale.test/'; }],
+    ['bookmark edited', f => { f.nodes.find(n => n.id === 'pin').url = 'https://changed.test/'; }],
+    ['bookmark moved', f => { f.nodes.find(n => n.id === 'pin').parentId = 'root'; }],
+    ['unsupported saved URL', (f, t, e) => { e.savedUrl = f.nodes.find(n => n.id === 'pin').url = f.local.pinnedTabStatesById[2].pinnedUrl = 'chrome://settings'; }],
+    ['credential-bearing URL', (f, t, e) => { e.currentUrl = t.url = 'https://username:password@docs.test/'; }],
+]) test(`saved address rejects ${kind} without opening or changing anything`, async () => {
+    const f = fixture(), { tab, expected } = makeAwayPin(f); alter(f, tab, expected);
+    await assert.rejects(f.run(f.pin, 'openSavedAddress', { expected }));
+    assert.deepEqual(f.effects, []);
+});
+
+test('saved address rechecks bookmark/route after awaiting Today settings', async () => {
+    const f = fixture(), { expected } = makeAwayPin(f);
+    f.hooks.storageGet = key => {
+        if (key === 'todayOrderRepresentation') f.nodes.find(node => node.id === 'pin').url = 'https://changed.test/';
+    };
+    await assert.rejects(f.run(f.pin, 'openSavedAddress', { expected }), /tab or pin changed/);
+    assert.deepEqual(f.effects, []);
+});
+test('saved address rejects bookmark relocation during its final exact native source read', async () => {
+    const f = fixture(), { expected } = makeAwayPin(f);
+    let interrupted = false;
+    f.hooks.tabGet = () => {
+        if (!chrome.bookmarks.onMoved.size()) return;
+        const node = f.nodes.find(n => n.id === 'pin');
+        node.parentId = 'root';
+        chrome.bookmarks.onMoved.emit('pin', { parentId: 'root', oldParentId: 'nested' });
+        node.parentId = 'nested';
+        chrome.bookmarks.onMoved.emit('pin', { parentId: 'nested', oldParentId: 'root' });
+        interrupted = true;
+    };
+    await assert.rejects(f.run(f.pin, 'openSavedAddress', { expected }), /saved pin changed before opening/);
+    assert(interrupted); assert.deepEqual(f.effects, []); assert.equal(chrome.bookmarks.onMoved.size(), 0);
+});
+
+for (const [name, setHook, error] of [
+    ['native creation returns unknown', f => { f.hooks.create = () => { throw new Error('unknown'); }; }, /not confirmed/],
+    ['Space changes once new tab exists', f => { f.hooks.create = () => { f.store.active[10] = 'other'; }; }, /placement in Today was not confirmed/],
+    ['browser placed new tab in group', f => { f.hooks.create = tab => { tab.groupId = 7; }; }, /placement in Today was not confirmed/],
+    ['persist fails', f => { f.hooks.persist = () => { throw new Error('storage'); }; }, /placement in Today was not confirmed/],
+]) test(`saved address reports partial result: ${name}; no close, rebinding or retry`, async () => {
+    const f = fixture(), { expected } = makeAwayPin(f), originals = structuredClone(f.tabs);
+    setHook(f); await assert.rejects(f.run(f.pin, 'openSavedAddress', { expected }), error);
+    assert.deepEqual(f.effects.filter(([verb]) => verb !== 'persist'), [['create-tab', { windowId: 10, active: true, url: expected.savedUrl }]]);
+    assert.deepEqual(f.tabs.slice(0, originals.length), originals);
 });
 
 test('duplicate validates window after creation and reports partial result without closing any tab', async () => {
