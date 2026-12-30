@@ -483,3 +483,38 @@ test('same-folder native bookmark reorder still forces full structural refresh',
 
 
 
+
+test('a retained ordinary saved root skips the shared Today read after an exact lastTab-only invalidation',async()=>{
+    await refresh(); await settle();
+    const saved=pinnedIdentity(), originalSend=chrome.runtime.sendMessage, originalGet=chrome.storage.local.get;
+    let firstReady, retryReady, releaseFirst, releaseRetry, metadataReads=0, sharedReads=0;
+    const first=new Promise(r=>firstReady=r), retry=new Promise(r=>retryReady=r);
+    const firstGate=new Promise(r=>releaseFirst=r), retryGate=new Promise(r=>releaseRetry=r);
+    const until=(p,name)=>Promise.race([p,wait(2500).then(()=>{throw Error('missing '+name);})]);
+    chrome.storage.local.get=async function(keys){
+        const result=await originalGet.call(this,keys);
+        if(Array.isArray(keys) && keys.includes('pinnedTabStatesById') && keys.includes('tabNameOverridesById')){
+            if(++metadataReads===1){firstReady();await firstGate;}
+            else if(metadataReads===2){retryReady();await retryGate;}
+        }
+        return result;
+    };
+    chrome.runtime.sendMessage=function(message){
+        if(message.type==='arcifySharedToday' && message.action==='read')sharedReads++;
+        return originalSend.call(this,message);
+    };
+    const rendering=chrome.tabs.onAttached.emit(1,{newWindowId:10});
+    try{
+        await until(first,'first metadata');
+        const previous=structuredClone(storedSpaces);
+        storedSpaces[0].lastTab=storedSpaces[0].temporaryTabs.find(id=>id!==storedSpaces[0].lastTab);
+        await onChanged.emit({spaces:{oldValue:previous,newValue:structuredClone(storedSpaces)}},'local');
+        releaseFirst();
+        await until(retry,'retry metadata');
+        assert.equal(sharedReads,0,'the already superseded display still requested shared rows');
+        assert.equal(pinnedIdentity(),saved);
+        releaseRetry();await rendering;await settle();
+        assert(sharedReads>0,'the current render must still request shared rows');
+        assert.equal(pinnedIdentity(),saved);
+    }finally{releaseFirst();releaseRetry();await rendering;await settle();chrome.runtime.sendMessage=originalSend;chrome.storage.local.get=originalGet;}
+});
