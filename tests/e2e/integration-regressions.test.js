@@ -119,7 +119,14 @@ describe('Upstream integration regressions', () => {
             ]);
             if (Object.hasOwn(session, 'spaceSession') || !spaceTabSnapshot?.length
                 || !spaceTabSnapshot.every((t, i) => t.tabId === -100 - i)) {
-                throw Error('Cold restore seed changed before wake.');
+                const rows = Array.isArray(spaceTabSnapshot) ? spaceTabSnapshot : null;
+                const receipt = {
+                    sessionMarkerPresent: Object.hasOwn(session, 'spaceSession'),
+                    snapshotKind: rows ? 'array' : spaceTabSnapshot == null ? 'absent' : 'other',
+                    snapshotCount: rows?.length ?? null,
+                    ordinalMismatchCount: rows ? rows.filter((row, index) => row?.tabId !== -100 - index).length : null
+                };
+                throw Error('Cold restore seed changed before wake. ' + JSON.stringify(receipt));
             }
         });
         const wake = () => page.evaluate(async ({ a, b }) => {
