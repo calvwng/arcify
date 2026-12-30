@@ -657,7 +657,7 @@ async function archiveFixture(adapters, run) {
     const favorite = async message => { const reply = await sendArchiveFixtureRequest(fixtureApi, { type: 'favoriteStore', ...message }); assert.equal(reply?.success, true, JSON.stringify(reply)); return reply; };
     const activate = async tabId => apiPage.evaluate(async tabId => { const tab = await chrome.tabs.update(tabId, { active: true }); await chrome.windows.update(tab.windowId, { focused: true }); }, tabId);
     const option = async value => {
-        await ui(apiPage, 'Set isolated Archive fixture group-sync option', async () => { if (await apiPage.$eval('#syncTabGroups', node => node.checked) !== value) await apiPage.click('label.toggle-label[for="syncTabGroups"]'); });
+        await ui(apiPage, 'Set isolated Archive fixture group-sync option', async () => { await apiPage.waitForSelector('#syncTabGroups:not([disabled])'); if (await apiPage.$eval('#syncTabGroups', node => node.checked) !== value) await apiPage.click('label.toggle-label[for="syncTabGroups"]'); });
         await poll(() => apiPage.evaluate(() => chrome.storage.sync.get('syncTabGroups')), settings => Boolean(settings.syncTabGroups) === value, 'Archive fixture group-sync setting saved');
     };
     const read = async () => {

@@ -1,7 +1,8 @@
 // Only report this extension's registered command assignments. Browser and
 // operating-system interception can still prevent a reported key from firing.
 export const ARCIFY_COMMANDS = Object.freeze([
-    '_execute_action', 'quickPinToggle', 'NextTabInSpace', 'PrevTabInSpace', 'copyCurrentUrl'
+    '_execute_action', 'quickPinToggle', 'NextTabInSpace', 'PrevTabInSpace',
+    'goToSpace1', 'goToSpace2', 'goToSpace3', 'goToSpace4', 'goToSpace5', 'copyCurrentUrl'
 ]);
 
 export function formatShortcutAssignments(commands) {

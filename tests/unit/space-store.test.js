@@ -4,6 +4,7 @@ import { SpaceStore, applySpacePatch, ownerOf } from '../../space-store.js';
 import { syncSpaceGroups } from '../../tab-group-sync.js';
 import { Utils } from '../../utils.js';
 import { registerArchiveMessages } from '../../archive-store.js';
+import { runSplitPinAction, SPLIT_PIN_SESSION_KEY } from '../../split-pins.js';
 
 let local, session, sync, tabs, mutations, groups;
 const area = data => ({
@@ -14,11 +15,11 @@ const area = data => ({
     async set(values) { Object.assign(data, structuredClone(values)); }
 });
 const space = (id, ids = []) => ({ id, spaceUuid: id, name: id, color: 'blue', bookmarkFolderId: id, spaceBookmarks: [], temporaryTabs: ids });
+const event = () => ({ listeners: [], addListener(fn) { this.listeners.push(fn); }, removeListener(fn) { this.listeners = this.listeners.filter(listener => listener !== fn); }, emit(...args) { this.listeners.forEach(fn => fn(...args)); } });
 beforeEach(() => {
     local = { spaceModelVersion: 2, spaces: [space('a', [1]), space('b', [2])] };
     session = { spaceSession: true }; sync = {}; mutations = []; groups = [];
     tabs = [{ id: 1, windowId: 1, url: 'https://one.test/', groupId: -1 }, { id: 2, windowId: 1, url: 'https://two.test/', groupId: -1 }];
-    const event = () => ({ listeners: [], addListener(fn) { this.listeners.push(fn); }, removeListener(fn) { this.listeners = this.listeners.filter(listener => listener !== fn); }, emit(...args) { this.listeners.forEach(fn => fn(...args)); } });
     globalThis.chrome = {
         runtime: { getURL: path => `chrome-extension://arcify/${path}` },
         windows: { get: async id => ({id,type:'normal',incognito:false}) },
@@ -2251,7 +2252,8 @@ for (const [prior, commit] of [['','committed'], ['https://restore.test/previous
     });
 }
 
-test('Moving a compromised duplicate strip cannot launder its late-arriving legacy identity', async () => {
+test('Moving a compromised duplicate strip cannot launder its late-arriving legacy identity', async context => {
+    context.mock.timers.enable({ apis: ['setTimeout'] });
     const F='https://restore.test/move-f', X='https://restore.test/move-x', Y='https://restore.test/other';
     const tab=(id,windowId,index,url)=>({id,windowId,index,url,pinned:false,incognito:false,groupId:-1,status:'complete'});
     const record={windowKey:'original',tabId:11,tabIndex:1,url:F,spaceId:'b',section:'temporaryTabs',order:0,nameOverride:{title:'Original only'}};
@@ -2275,6 +2277,9 @@ test('Moving a compromised duplicate strip cannot launder its late-arriving lega
     filler.index=0;await store.chain;
     assert.deepEqual(store.restoreQueue[0]?.legacyDuplicateCloseHold?.windowIds,[1,2]);
     const anchor=tab(220,2,2,X);tabs.push(anchor);chrome.tabs.onCreated.emit(anchor);await store.chain;
+    // onDetached schedules a later write. Finish it while this test still owns the mock browser.
+    context.mock.timers.tick(200);
+    await store.chain;
     assert.deepEqual(local.tabNameOverridesById||{},{});
     assert.equal(ownerOf(store.spaces,999)?.id,'a');
     assert.deepEqual(store.restoreQueue.map(r=>r.tabId),[11]);
@@ -2311,3 +2316,183 @@ for (const start of ['before initialization','after initialization']) {
         assert.deepEqual(mutations,[]);
     });
 }
+
+// Use the real queue and persist a previous browser session. The new strip
+// is different, so the old layout must remain unresolved throughout the open.
+async function savedSplitAfterRestart(t, { priorUrl = 'about:blank', destinationOverlap = false,
+    lateCreation = false, pending = false, queuedChange, duringQuery } = {}) {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    chrome.windows.onRemoved = event();
+    chrome.tabs.onAttached = event();
+    chrome.tabs.onDetached = event();
+    const originals = ['right', 'left'].map((title, index) => ({
+        id: String(20 - index), title, parentId: 'a', url: 'https://example.test/' + title
+    }));
+    const nodes = [{ id: 'root', title: 'Arcify' }, ...['a', 'b'].map(id => ({ id, parentId: 'root', title: id })),
+        ...structuredClone(originals)];
+    Object.assign(chrome.bookmarks, {
+        search: async query => structuredClone(nodes.filter(node => Object.entries(query).every(([k,v]) => node[k] === v))),
+        get: async id => structuredClone(nodes.filter(node => node.id === id)),
+        getChildren: async parent => structuredClone(nodes.filter(node => node.parentId === parent)),
+        create: async values => {
+            const node = { id: '23', ...values };
+            nodes.push(node);
+            return structuredClone(node);
+        }
+    });
+    const seed = (id, windowId, index, url) => ({ id, windowId, index, url, active: index === 0,
+        groupId: -1, splitViewId: -1, pinned: false, incognito: false, status: 'complete' });
+    local.spaces = [space('a', [1, 2]), space('b')];
+    tabs = [seed(1, 1, 0, priorUrl), seed(2, 1, 1, destinationOverlap ? originals[0].url : 'https://before.test/')];
+    await new SpaceStore().dispatch({ action: 'get' });
+    for (const key of Object.keys(session)) delete session[key];
+    tabs = [seed(11, 11, 0, 'about:blank'), seed(12, 11, 1, 'https://after.test/')];
+    const store = new SpaceStore();
+    // Finish the debounced split projection and any activation work before
+    // the next test replaces the browser and its storage.
+    t.after(async () => {
+        t.mock.timers.tick(200);
+        await store.chain;
+    });
+    store.install();
+    await store.dispatch({ action: 'activate', windowId: 11, spaceId: 'a' });
+    const tab = id => tabs.find(t => t.id === id);
+    const creations = [], splits = [], provisionalAtSplit = [];
+    Object.assign(chrome.tabs, {
+        get: async id => structuredClone(tab(id)),
+        create: async opts => {
+            const out = seed(100 + creations.length, opts.windowId, tabs.length, opts.url);
+            tabs.push(out);
+            creations.push(structuredClone(out));
+            if (!lateCreation) chrome.tabs.onCreated.emit(structuredClone(out));
+            return structuredClone(out);
+        },
+        createSplit: async ids => {
+            splits.push([...ids]);
+            provisionalAtSplit.push(...ids.filter(id => store.layoutProvisional.has(id)));
+            if (lateCreation === 'split') for (const created of creations) chrome.tabs.onCreated.emit(created);
+            for (const id of ids) {
+                tab(id).splitViewId = 87;
+                chrome.tabs.onUpdated.emit(id, { splitViewId: 87 }, structuredClone(tab(id)));
+            }
+            return 87;
+        },
+        unsplit: async () => assert.fail('unexpected unsplit'),
+        update: async (id, opts) => {
+            if (opts.active) for (const t of tabs) t.active = t.id === id;
+            if (opts.url) {
+                const change = pending ? { pendingUrl: opts.url } : { url: opts.url };
+                Object.assign(tab(id), change, { status: 'loading' });
+                chrome.tabs.onUpdated.emit(id, change, structuredClone(tab(id)));
+                if (id === 101 && lateCreation === 'query') {
+                    const query = chrome.tabs.query;
+                    chrome.tabs.query = async filter => {
+                        chrome.tabs.query = query;
+                        for (const created of creations) chrome.tabs.onCreated.emit(created);
+                        return query(filter);
+                    };
+                }
+                if (id === 101 && (queuedChange || duringQuery)) store.run(() => {
+                    queuedChange?.({ store, nodes, tab });
+                    if (!duringQuery) return;
+                    const query = chrome.tabs.query;
+                    chrome.tabs.query = async filter => {
+                        const snapshot = await query(filter);
+                        if (filter.windowId === 11) {
+                            chrome.tabs.query = query;
+                            duringQuery({ tab, nodes });
+                        }
+                        return snapshot;
+                    };
+                });
+            }
+            if (opts.active) chrome.tabs.onActivated.emit({ tabId: id, windowId: 11 });
+            return structuredClone(tab(id));
+        }
+    });
+    const run = (action, extra = {}) => runSplitPinAction(store, {
+        type: 'splitPinAction', action, windowId: 11, spaceId: 'a', bookmarkFolderId: 'a', ...extra
+    });
+    const entries = originals.map(({ id: bookmarkId, ...rest }) => ({ bookmarkId, ...rest }));
+    const { bookmarkId } = await run('saveFromBookmarks', { entries });
+    assert.equal(tabs.length, 2);
+    const activate = () => run('activate', { bookmarkId, deferFocusConfirmation: true });
+    const list = () => run('list');
+    function checkPreserved() {
+        assert.equal(creations.length, 2);
+        assert.deepEqual(splits, [[100, 101]]);
+        assert.equal(tabs.length, 4);
+        assert.deepEqual(nodes.filter(n => originals.some(o => o.id === n.id)), originals);
+    }
+    return { store, activate, list, bookmarkId, originals, provisionalAtSplit, checkPreserved };
+}
+
+for (const [name, options] of [
+    ['historical blank', {}],
+    ['navigation pending', { pending: true }],
+    ['late onCreated', { priorUrl: 'https://old.test/', lateCreation: 'split' }],
+    ['onCreated during the witness read', { priorUrl: 'https://old.test/', lateCreation: 'query' }]
+]) test('saved split recognizes only the freshly opened panes after restart with ' + name, async t => {
+    const fixture = await savedSplitAfterRestart(t, options);
+    const { store, bookmarkId, activate, list } = fixture;
+    const ids = [100, 101];
+    assert.deepEqual((await activate()).tabIds, ids);
+    if (!options.lateCreation) {
+        assert.deepEqual(fixture.provisionalAtSplit, ids);
+        assert.equal(store.layoutProvisional.has(11), true, 'unrelated blank stays protected');
+    }
+    const receipt = session[SPLIT_PIN_SESSION_KEY]['11:' + bookmarkId];
+    assert.equal(receipt.version, 2);
+    assert.equal(receipt.splitViewId, 87);
+    assert.deepEqual(receipt.tabIds, ids);
+    const current = await list();
+    assert.equal(current.activePaneId, 100);
+    assert.deepEqual(current.linkedSplitIndicators, [{ bookmarkId, paneIds: ids, live: true }]);
+    for (const [index, t] of tabs.slice(2).entries()) {
+        assert.equal(t.pendingUrl || t.url, fixture.originals[index].url);
+        t.url = t.pendingUrl || t.url;
+        delete t.pendingUrl;
+        t.status = 'complete';
+        chrome.tabs.onUpdated.emit(t.id, { url: t.url, status: t.status }, structuredClone(t));
+    }
+    await chrome.tabs.update(101, { active: true });
+    const settled = await list();
+    assert.equal(settled.activePaneId, 101);
+    assert.deepEqual(settled.pins[0].tabIds, ids);
+    assert.deepEqual(await activate(), { tabIds: ids, reused: true });
+    fixture.checkPreserved();
+});
+
+for (const [name, options] of [
+    ['a destination remains in recovery', { destinationOverlap: true }],
+    ['a pending destination would reenter recovery', { pending: true, destinationOverlap: true }],
+    ['a pending destination is protected without historical blanks', {
+        priorUrl: 'https://after.test/', pending: true, destinationOverlap: true
+    }],
+    ['a competing navigation starts', { queuedChange: ({ tab }) => { tab(100).pendingUrl = 'https://elsewhere.test/'; } }],
+    ['a competing navigation races the final read', { duringQuery: ({ tab }) => {
+        tab(100).pendingUrl = 'https://elsewhere.test/';
+        chrome.tabs.onUpdated.emit(100, { pendingUrl: tab(100).pendingUrl }, structuredClone(tab(100)));
+    } }],
+    ['a binding races the final read', { duringQuery: () => {
+        local.pinnedTabStatesById = { 100: { bookmarkId: '20' } };
+        chrome.storage.onChanged.emit({ pinnedTabStatesById: { newValue: local.pinnedTabStatesById } }, 'local');
+    } }],
+    ['the panes reverse', { queuedChange: ({ tab }) => { tab(100).index = 3; tab(101).index = 2; } }],
+    ['the saved marker changes', { queuedChange: ({ nodes }) => { nodes.at(-1).title = 'Changed'; } }],
+    ['the Space changes', { queuedChange: ({ store }) => { store.active[11] = 'b'; } }],
+    ['another receipt wins', { queuedChange: () => { session[SPLIT_PIN_SESSION_KEY] = { '11:23': { tabIds: [300, 301] } }; } }]
+]) test('saved split leaves both panes open without claiming them when ' + name, async t => {
+    const fixture = await savedSplitAfterRestart(t, options);
+    await assert.rejects(fixture.activate(), /Split View pin or its Space changed/);
+    await fixture.store.chain;
+    if (options.pending) for (const t of tabs.slice(2)) {
+        t.url = t.pendingUrl;
+        delete t.pendingUrl;
+        chrome.tabs.onUpdated.emit(t.id, { url: t.url }, structuredClone(t));
+    }
+    await fixture.store.chain;
+    if (options.destinationOverlap) assert.equal(fixture.store.layoutProvisional.has(100), true);
+    assert.deepEqual(session[SPLIT_PIN_SESSION_KEY]?.['11:23'], name === 'another receipt wins' ? { tabIds: [300, 301] } : undefined);
+    fixture.checkPreserved();
+});

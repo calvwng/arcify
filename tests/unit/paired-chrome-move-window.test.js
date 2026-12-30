@@ -1,7 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { assertMovedWindowPage, invokeWindowMoveOnce } from '../../scripts/paired-chrome-move-window.mjs';
+import { parseHTML } from 'linkedom';
+import { openFreshTabMenu } from '../../scripts/paired-chrome-tab-menu.mjs';
+import { assertMovedWindowPage, invokeWindowMoveOnce, livePinMoveSelector } from '../../scripts/paired-chrome-move-window.mjs';
+
+test('a saved window move right-clicks only the rendered live pin in the expected Space', async () => {
+    const { document } = parseHTML(`<div class="space" data-space-id="work">
+        <div class="tab" data-bookmark-id="pin" data-tab-id="7"></div></div>
+        <div class="space active" data-space-id="work">
+        <div class="tab bookmark-only" data-bookmark-id="pin"></div>
+        <div class="tab" data-bookmark-id="twin" data-tab-id="7"></div>
+        <div class="tab" data-bookmark-id="pin" data-tab-id="8"></div></div>`);
+    const selector = livePinMoveSelector('work', 'pin', 7);
+    const row = document.querySelector('.bookmark-only');
+    const clicks = [];
+    const page = { async waitForSelector(query, options) {
+        assert.equal(options.visible, true);
+        if (query === '#tab-context-menu') return {};
+        assert(options.timeout > 0 && options.timeout <= 20_000);
+        assert(!document.querySelector(query), 'a committed binding can precede the live row');
+        row.dataset.tabId = '7';
+        assert(!document.querySelector(query), 'still a bookmark-only row');
+        row.classList.remove('bookmark-only');
+        const space = row.closest('.space');
+        space.dataset.spaceId = 'other';
+        assert(!document.querySelector(query), 'a different active Space cannot satisfy the move');
+        space.dataset.spaceId = 'work';
+        const target = document.querySelector(query);
+        assert(target === row);
+        return { async click({ button }) { clicks.push([target, button]); }, async dispose() {} };
+    }};
+    await openFreshTabMenu({ page, selector, menuSelector: '#tab-context-menu' });
+    assert.deepEqual(clicks, [[row, 'right']]);
+});
 
 function fixture({saved=false,favorite=false,last=false}={}) {
  const before={tabs:[{id:7,windowId:10,url:'https://fixture.test',pinned:favorite,incognito:false},...(!last?[{id:8,windowId:10,url:'https://twin.test'}]:[])],windows:[{id:10}],page:{documentId:'nonce',value:'typed-kept'},bookmarks:[{id:'pin',parentId:'folder',url:'https://fixture.test'}],pinBindings:saved?{7:{bookmarkId:'pin'}}:{},favorites:favorite?[{id:'fav',url:'https://fixture.test'}]:[],favoriteBindings:favorite?[{favoriteId:'fav',windowId:10,tabId:7}]:[],spaces:[{id:'s',spaceBookmarks:saved?[7]:[],temporaryTabs:!saved&&!favorite?[7]:[]}]};
@@ -33,6 +65,7 @@ test('hosted case is mandatory in existing full tab-menu step and preserves laun
  assert.match(adapter,/host.tab===null&&host.windowId===windowId/);
  assert.match(adapter,/contextTypes:\['SIDE_PANEL'\]/);assert.match(adapter,/data.events.some/);
  const fixtureSource=await readFile(new URL('../../scripts/paired-chrome-move-window.mjs',import.meta.url),'utf8');
+ assert.match(fixtureSource,/selector:\s*livePinMoveSelector\(space\.id,\s*seed\.pin\.id,\s*pinId\)/);
  assert.match(fixtureSource,/assertTabMenuFixtureEnvironment\(\)/);
  assert.match(fixtureSource,/await choose\('Move to New Window',last\)/);
  assert.match(fixtureSource,/last:true/);assert.match(fixtureSource,/assert.equal\(refusal\?\.success,false\)/);

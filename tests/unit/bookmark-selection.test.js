@@ -59,6 +59,13 @@ test('dismiss Favorites message preserves exact selected bookmark IDs and range 
     f.click('d',{shiftKey:true});assert.deepEqual(f.ids(),['b','c','projected','d']);
 });
 
+test('saved-folder preview controls preserve the captured folder interaction, but outside clicks and Escape still invalidate it', () => {
+    const f=fixture(),panel=f.document.createElement('section'),control=f.document.createElement('button');panel.className='saved-folder-preview';panel.append(control);f.document.body.append(panel);
+    f.selection.clear();const captured=f.selection.captureInteraction();f.event(control,'click');assert(captured());
+    f.event(f.document,'keydown',{key:'Escape'});assert.equal(captured(),false);
+    const fresh=f.selection.captureInteraction();f.event(f.document.body,'click');assert.equal(fresh(),false);
+});
+
 test('Shift ranges span visible open folder boundaries; hidden descendants/folders are excluded and projections included', () => {
     const f = fixture(); f.click('a', { ctrlKey: true }); f.click('d', { shiftKey: true });
     assert.deepEqual(f.ids(), ['a', 'b', 'c', 'projected', 'd']);

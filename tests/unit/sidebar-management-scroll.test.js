@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { closeSelectedTabs } from '../../selected-tab-close.js';
 import { readFile } from 'node:fs/promises';
 import { parseHTML } from 'linkedom';
 import { applySpacePatch } from '../../space-store.js';
@@ -56,7 +57,8 @@ const bookmarks = Array.from({ length: 40 }, (_, index) => ({ id: `b${index}`, p
 const folders = [{ id: 'root', title: 'Arcify' }, { id: 'p', title: 'Alpha', parentId: 'root' }];
 const local = { spaces: storedSpaces, tabGroupImportDismissed: true,
     pinnedTabStatesById: { 1: { bookmarkId: 'b0', pinnedUrl: tabs[0].url }, 2: { bookmarkId: 'b30', pinnedUrl: tabs[1].url } } };
-const session = { activeSpaces: { 10: 'alpha' } };
+// Match SpaceStore.persist() for a settled session. A missing recovery list must veto live pin closes.
+const session = { spaceSession: true, spaceRecoveryCandidates: [], activeSpaces: { 10: 'alpha' } };
 const area = (state, areaName) => ({ async get(keys) {
     if (typeof keys === 'string') return { [keys]: structuredClone(state[keys]) };
     return structuredClone({ ...(Array.isArray(keys) ? {} : keys), ...state });
@@ -86,6 +88,9 @@ Object.assign(globalThis, { window, document, Event: window.Event, Node: window.
 globalThis.chrome = {
     runtime: { onMessage, getURL: path => `chrome-extension://fixture/${path}`, getManifest: () => ({ version: 'test' }),
         async sendMessage(message) {
+            if (message.type === 'closeSelectedTabs') return closeSelectedTabs({
+                spaces: storedSpaces, active: session.activeSpaces, run: task => task()
+            }, message);
             if (message.type === 'favoriteStore') return { success: true, favorites: [], nativeTabs: [] };
             if (message.type === 'sidebarTour') return { success: true, state: null };
             if (message.type === 'arcifySharedToday') return { success: true, entries: [] };
@@ -107,7 +112,7 @@ globalThis.chrome = {
             return { success: true, spaces: structuredClone(storedSpaces) };
         } },
     storage: { onChanged, local: area(local, 'local'), sync: area({ invertTabOrder: false }, 'sync'), session: area(session, 'session') },
-    windows: { getCurrent(_options, callback) { callback?.({ id: 10 }); return Promise.resolve({ id: 10 }); } },
+    windows: { async get(id) { return { id, type: 'normal', incognito: false }; }, getCurrent(_options, callback) { callback?.({ id: 10 }); return Promise.resolve({ id: 10 }); } },
     tabs: { ...Object.fromEntries(['onActivated', 'onCreated', 'onUpdated', 'onRemoved', 'onAttached', 'onDetached', 'onMoved'].map(name => [name, listeners()])),
         async query(query) { if(beforeQuery)await beforeQuery(query); return structuredClone(tabs.filter(tab => (!query.windowId || tab.windowId === query.windowId) && (!query.active || tab.active))); },
         async get(id) { return structuredClone(tabs.find(tab => tab.id === id)); },

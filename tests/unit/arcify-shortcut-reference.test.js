@@ -20,7 +20,8 @@ function fixture(getAll) {
     return { details, button, status, read, controller, document, emit };
 }
 const fresh = [{ name: '_execute_action', shortcut: 'Alt+S' }, { name: 'quickPinToggle', shortcut: 'Alt+Shift+D' },
-    { name: 'NextTabInSpace', shortcut: '' }, { name: 'PrevTabInSpace', shortcut: 'Ctrl+Shift+J' }];
+    { name: 'NextTabInSpace', shortcut: '' }, { name: 'PrevTabInSpace', shortcut: 'Ctrl+Shift+J' },
+    { name: 'goToSpace2', shortcut: 'Alt+2' }, { name: 'goToSpace3', shortcut: '' }];
 
 test('reference rows exactly cover registered Arcify commands and use native disclosure and form-safe button', () => {
     const { document } = parseHTML(html);
@@ -40,7 +41,8 @@ test('formatter reports actual keys, empty key, missing and unusable rows separa
     const report = [...fresh, { name: 'copyCurrentUrl', shortcut: null }, { name: 'not-arcify', shortcut: 'Alt+Q' }];
     assert.deepEqual([...formatShortcutAssignments(report)], [
         ['_execute_action', 'Alt+S'], ['quickPinToggle', 'Alt+Shift+D'], ['NextTabInSpace', 'Unassigned'],
-        ['PrevTabInSpace', 'Ctrl+Shift+J'], ['copyCurrentUrl', 'Not reported']
+        ['PrevTabInSpace', 'Ctrl+Shift+J'], ['goToSpace1', 'Not reported'], ['goToSpace2', 'Alt+2'],
+        ['goToSpace3', 'Unassigned'], ['goToSpace4', 'Not reported'], ['goToSpace5', 'Not reported'], ['copyCurrentUrl', 'Not reported']
     ]);
     report.push({ name: 'quickPinToggle', shortcut: 'Alt+D' });
     assert.equal(formatShortcutAssignments(report).get('quickPinToggle'), 'Not reported');
@@ -57,7 +59,8 @@ test('opening reads assignments on demand, renders text safely, and refreshes fr
     await settle();
     assert.equal(calls, 1);
     assert.deepEqual(f.read(), { _execute_action: 'Alt+S', quickPinToggle: 'Alt+Shift+D',
-        NextTabInSpace: 'Unassigned', PrevTabInSpace: 'Ctrl+Shift+J', copyCurrentUrl: 'Not reported' });
+        NextTabInSpace: 'Unassigned', PrevTabInSpace: 'Ctrl+Shift+J', goToSpace1: 'Not reported', goToSpace2: 'Alt+2',
+        goToSpace3: 'Unassigned', goToSpace4: 'Not reported', goToSpace5: 'Not reported', copyCurrentUrl: 'Not reported' });
     const markup = '<b>not markup</b>';
     result = [{ name: '_execute_action', shortcut: markup }];
     f.emit(f.button, 'click');

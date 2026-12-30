@@ -6,7 +6,7 @@ import { chooseThemeMarkerRequest } from '../../scripts/paired-chrome-space-them
 import { createSpaceSwitcher } from '../../space-switcher.js';
 import { moveSpace, projectSpaceOrder } from '../../space-order.js';
 
-function setup(getActiveSpaceId = () => 'GenAI') {
+function setup(getActiveSpaceId = () => 'GenAI', getShortcutAssignments = null) {
     const { window, document } = parseHTML('<html><body><div id="switcher"></div><button id="outside"></button></body></html>');
     window.innerWidth = 400; window.innerHeight = 800;
     const container = document.getElementById('switcher');
@@ -17,9 +17,11 @@ function setup(getActiveSpaceId = () => 'GenAI') {
     let spaces = ['Personal', 'GenAI', 'Finance'].map(id => ({ id, name: id }));
     const moves = [], activations = [], states = [], reports = [];
     const control = createSpaceSwitcher({ container, getSpaces: () => spaces, getActiveSpaceId,
-        activate: id => activations.push(id), onDragState: value => states.push(value), report: text => reports.push(text),
+        getShortcutAssignments, shortcutHintDelay: 0, activate: id => activations.push(id), onDragState: value => states.push(value), report: text => reports.push(text),
         move: async operation => { moves.push(operation); spaces = moveSpace(spaces, operation); control.render(); } });
     control.render();
+    const hint = document.querySelector('.space-shortcut-hint');
+    if (hint) hint.getBoundingClientRect = () => ({left: 4, top: 370, width: 220, height: 130, right: 224, bottom: 500});
     container.getBoundingClientRect = () => ({ left: 0, right: container.clientWidth, width: container.clientWidth, top: 492, bottom: 536, height: 44 });
     function buttons() { return [...container.querySelectorAll('button')]; }
     function event(target, type, extra = {}) {
@@ -28,7 +30,7 @@ function setup(getActiveSpaceId = () => 'GenAI') {
         Object.assign(e, { clientX: 50, clientY: 516, dataTransfer: { data: {}, setData(type, value) { this.data[type] = value; } }, ...extra });
         target.dispatchEvent(e); return e;
     }
-    return { window, document, container, control, event, buttons, moves, activations, states, reports, frames,
+    return { window, document, container, control, event, buttons, moves, activations, states, reports, frames, hint,
         line: document.querySelector('.space-drop-anchor'),
         tick(time) { const [id, callback] = frames.entries().next().value; frames.delete(id); callback(time); },
         ids: () => buttons().map(button => button.dataset.spaceId), setSpaces: next => { spaces = next; } };
@@ -141,6 +143,66 @@ test('keyboard reorders one neighbor without changing selection or wrapping and 
     assert.equal(f.moves.length, 1); assert.deepEqual(f.activations, []);
     f.event(f.buttons()[0], 'keydown', { key: 'ArrowRight', altKey: true, shiftKey: true }); await settle();
     assert.deepEqual(f.ids(), ['Personal', 'GenAI', 'Finance']);
+});
+
+
+test('plain Space navigation moves only focus, clamps at ends, and leaves activation and order alone', () => {
+    const f = setup();
+    let active = null;
+    Object.defineProperty(f.document, 'activeElement', { get: () => active });
+    for (const button of f.buttons()) button.focus = () => { active = button; };
+    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+    for (const key of keys) assert(f.buttons()[0].getAttribute('aria-keyshortcuts').split(' ').includes(key));
+    f.buttons()[0].focus();
+    const press = (key, expected) => {
+        assert.equal(f.event(active, 'keydown', { key }).defaultPrevented, true);
+        assert.equal(active.dataset.spaceId, expected);
+    };
+    press('ArrowLeft', 'Personal');
+    press('ArrowRight', 'GenAI');
+    press('ArrowRight', 'Finance');
+    press('ArrowRight', 'Finance');
+    press('Home', 'Personal');
+    press('End', 'Finance');
+    press('ArrowLeft', 'GenAI');
+    assert.deepEqual(f.ids(), ['Personal', 'GenAI', 'Finance']);
+    assert.equal(f.container.querySelector('[aria-current=true]').dataset.spaceId, 'GenAI');
+    assert.deepEqual(f.moves, []);
+    assert.deepEqual(f.activations, []);
+    // Native button activation is still independent of focus navigation.
+    f.event(active, 'click', { button: 0, detail: 0 });
+    assert.deepEqual(f.activations, ['GenAI']);
+});
+
+test('plain navigation stays local, ignores modifiers/composition, and cannot move focus during a drag', () => {
+    const f = setup(), source = f.buttons()[0], next = f.buttons()[1];
+    let focused = source;
+    next.focus = () => { focused = next; };
+    for (const extra of [{ altKey: true }, { shiftKey: true }, { ctrlKey: true }, { metaKey: true }, { isComposing: true }]) {
+        assert.equal(f.event(source, 'keydown', { key: 'ArrowRight', ...extra }).defaultPrevented, false);
+        assert.equal(focused.dataset.spaceId, source.dataset.spaceId);
+    }
+    assert.equal(f.event(f.document.getElementById('outside'), 'keydown', { key: 'ArrowRight' }).defaultPrevented, false);
+    assert.equal(f.event(source, 'keydown', { key: 'Enter' }).defaultPrevented, false);
+    f.event(source, 'dragstart');
+    assert.equal(f.event(source, 'keydown', { key: 'ArrowRight' }).defaultPrevented, true);
+    assert.equal(focused.dataset.spaceId, source.dataset.spaceId);
+    f.event(f.document, 'keydown', { key: 'Escape' });
+    assert.equal(f.event(source, 'keydown', { key: 'ArrowRight' }).defaultPrevented, true);
+    assert.equal(focused.dataset.spaceId, next.dataset.spaceId);
+    assert.deepEqual(f.moves, []);
+    assert.deepEqual(f.activations, []);
+});
+
+test('plain keyboard navigation follows rendered chips and skips unavailable ones', () => {
+    const f = setup(), [first, middle, last] = f.buttons();
+    let focused = first;
+    middle.disabled = true;
+    last.focus = () => { focused = last; };
+    f.event(first, 'keydown', { key: 'ArrowRight' });
+    assert.equal(focused.dataset.spaceId, last.dataset.spaceId);
+    assert.deepEqual(f.moves, []);
+    assert.deepEqual(f.activations, []);
 });
 
 
@@ -385,4 +447,95 @@ test('theme repaint during drag retains source node, marker and reorder state',a
  const source=f.buttons()[2];f.event(source,'dragstart');f.event(f.buttons()[0],'dragover',{clientX:1});
  setThemeMode(f.document,'dark');setSpaceColorOverrides(f.document,{grey:'#123456'});assert.equal(f.buttons()[2],source);assert(source.classList.contains('dragging-switcher'));assert.equal(f.line.hidden,false);
  assert.equal(source.style.getPropertyValue('--space-chip-tint'),'#123456');f.event(f.document,'keydown',{key:'Escape'});assert.equal(f.moves.length,0);
+});
+
+
+
+const dwell = async()=>{await settle();await new Promise(resolve=>setTimeout(resolve,5));await settle();};
+
+test('first-hover own tooltip visibly updates the same owner after a delayed browser assignment, without pointer movement', async()=>{
+    let release, reads=0;
+    const f=setup(undefined,()=>{reads++;return new Promise(r=>release=r);});
+    const a=f.buttons()[0];
+    assert.equal(a.hasAttribute('title'),false);
+    assert.match(a.getAttribute('aria-description'),/Drag to reorder/);
+    f.event(a,'pointerover',{relatedTarget:null});await dwell();
+    assert.equal(f.hint.hidden,false);assert.match(f.hint.textContent,/Personal/);assert(!f.hint.textContent.includes('Shortcut:'));
+    assert.equal(a.getAttribute('aria-describedby'),f.hint.id);assert.equal(f.hint.getAttribute('role'),'tooltip');
+    release([{name:'goToSpace1',shortcut:'Ctrl+Shift+3'}]);await settle();
+    assert.equal(f.hint.hidden,false);assert.match(f.hint.textContent,/Shortcut: Ctrl\+Shift\+3/);assert.equal(reads,1);
+    assert.equal(a.getAttribute('aria-describedby'),f.hint.id);assert.deepEqual(f.activations,[]);assert.deepEqual(f.moves,[]);
+    f.event(a,'pointerout',{relatedTarget:f.hint});assert.equal(f.hint.hidden,false);
+    f.event(f.hint,'pointerout',{relatedTarget:f.document.body});assert.equal(f.hint.hidden,true);assert.equal(a.getAttribute('aria-describedby'),null);
+});
+
+test('footer hover reads actual direct command assignment and updates after remap and reorder', async()=>{
+    let commands=[{name:'goToSpace1',shortcut:'Ctrl+1'},{name:'goToSpace2',shortcut:'Ctrl+2'}], reads=0;
+    const f=setup(undefined,async()=>{reads++;return commands;});
+    let [a,b,c]=f.buttons();
+    f.event(a,'pointerover',{relatedTarget:null});await dwell();
+    assert.match(f.hint.textContent,/Personal\nShortcut: Ctrl\+1/);
+    f.event(a.querySelector('.space-switcher-name'),'pointerover',{relatedTarget:a});await settle();assert.equal(reads,1);
+    f.event(a,'pointerout',{relatedTarget:b});assert(f.hint.hidden);
+    f.event(b,'pointerover',{relatedTarget:a});await dwell();assert.match(f.hint.textContent,/Shortcut: Ctrl\+2/);
+    commands=[{name:'goToSpace1',shortcut:'Ctrl+Shift+3'},{name:'goToSpace2',shortcut:''}];
+    f.event(b,'pointerout',{relatedTarget:c});f.event(c,'pointerover',{relatedTarget:b});await dwell();assert(!f.hint.textContent.includes('Shortcut:'));
+    f.setSpaces([{id:'GenAI',name:'Same'},{id:'Personal',name:'Same'},{id:'Finance',name:'Finance'}]);f.control.render();[a,b,c]=f.buttons();
+    f.event(a,'pointerover',{relatedTarget:null});await dwell();assert.match(f.hint.textContent,/Same\nShortcut: Ctrl\+Shift\+3/);
+    f.event(a,'pointerout',{relatedTarget:b});f.event(b,'pointerover',{relatedTarget:a});await dwell();assert(!f.hint.textContent.includes('Shortcut:'));
+    assert.deepEqual(f.activations,[]);assert.deepEqual(f.moves,[]);
+});
+
+test('stale, duplicate, unreported and failed assignment reads never display a stale hint',async()=>{
+    let pending=[];
+    const f=setup(undefined,()=>new Promise((resolve,reject)=>pending.push({resolve,reject})));
+    const [a,b]=f.buttons();
+    f.event(a,'pointerover',{relatedTarget:null});
+    f.event(a,'pointerout',{relatedTarget:b});f.event(b,'pointerover',{relatedTarget:a});
+    pending[0].resolve([{name:'goToSpace1',shortcut:'Ctrl+1'}]);await dwell();assert(!f.hint.textContent.includes('Shortcut:'));
+    f.control.render();pending[1].resolve([{name:'goToSpace2',shortcut:'Ctrl+2'}]);await dwell();
+    assert(f.hint.hidden);assert.equal(b.getAttribute('aria-describedby'),null);
+    for(const entries of [[{name:'goToSpace1',shortcut:'Ctrl+1'},{name:'goToSpace1',shortcut:'Ctrl+2'}],[],null,[{name:'goToSpace1',shortcut:'Ctrl+1\nspoof'}]]){
+        const button=f.buttons()[0];f.event(button,'pointerover',{relatedTarget:null});pending.at(-1).resolve(entries);await dwell();
+        assert(!f.hint.hidden);assert(!f.hint.textContent.includes('Shortcut:'));f.event(button,'pointerout',{relatedTarget:null});
+    }
+    const button=f.buttons()[0];f.event(button,'pointerover',{relatedTarget:null});pending.at(-1).reject(new Error('Unavailable'));await dwell();
+    assert(!f.hint.textContent.includes('Shortcut:'));assert.deepEqual(f.activations,[]);assert.deepEqual(f.moves,[]);
+});
+
+test('drag, escape, pointerdown and order drift cancel pending tooltip reads without actions',async()=>{
+    let resolve;
+    const f=setup(undefined,()=>new Promise(r=>resolve=r));
+    const [a]=f.buttons();f.event(a,'pointerover',{relatedTarget:null});
+    f.setSpaces([{id:'GenAI',name:'GenAI'},{id:'Personal',name:'Personal'},{id:'Finance',name:'Finance'}]);
+    resolve([{name:'goToSpace1',shortcut:'Ctrl+1'}]);await dwell();assert(f.hint.hidden);
+    f.control.render();let next=f.buttons()[0];f.event(next,'pointerover',{relatedTarget:null});
+    f.event(next,'dragstart');resolve([{name:'goToSpace1',shortcut:'Ctrl+1'}]);await dwell();assert(f.hint.hidden);
+    f.event(next,'dragend');next=f.buttons()[0];
+    for(const [element,event,extra] of [[f.document,'keydown',{key:'Escape'}],[f.document,'pointerdown',{}],[f.document,'scroll',{}]]){
+        f.event(next,'pointerover',{relatedTarget:null});await dwell();assert.equal(f.hint.hidden,false);
+        f.event(element,event,extra);resolve([{name:'goToSpace1',shortcut:'Ctrl+1'}]);await dwell();assert(f.hint.hidden);assert.equal(next.getAttribute('aria-describedby'),null);
+    }
+    assert.deepEqual(f.activations,[]);assert.deepEqual(f.moves,[]);
+});
+
+test('keyboard focus shows the same tooltip and Escape dismisses without changing selection',async()=>{
+    const f=setup(undefined,async()=>[{name:'goToSpace1',shortcut:'Ctrl+1'}]),a=f.buttons()[0];
+    f.event(a,'focusin',{relatedTarget:f.document.getElementById('outside')});await dwell();
+    assert(!f.hint.hidden);assert.match(f.hint.textContent,/Shortcut: Ctrl\+1/);assert.equal(a.getAttribute('aria-describedby'),f.hint.id);
+    f.event(f.document,'keydown',{key:'Escape'});assert(f.hint.hidden);assert.equal(a.getAttribute('aria-describedby'),null);
+    assert.deepEqual(f.activations,[]);assert.deepEqual(f.moves,[]);
+});
+
+
+test('a sixth slot never queries a guessed command and tiny viewport cannot cover its chip',async()=>{
+    let reads=0;
+    const f=setup(undefined,async()=>{reads++;return [{name:'goToSpace6',shortcut:'Ctrl+6'}];});
+    f.setSpaces(Array.from({length:6},(_,i)=>({id:'s'+i,name:'Space '+i})));f.control.render();
+    const last=f.buttons()[5];f.event(last,'pointerover',{relatedTarget:null});await dwell();
+    assert.equal(reads,0);assert(f.hint.hidden);assert(!last.hasAttribute('title'));
+    const first=f.buttons()[0];f.hint.getBoundingClientRect=()=>({width:220,height:1000});
+    f.event(first,'pointerover',{relatedTarget:null});await dwell();
+    assert(f.hint.hidden);assert.equal(first.getAttribute('aria-describedby'),null);
+    assert.deepEqual(f.activations,[]);assert.deepEqual(f.moves,[]);
 });

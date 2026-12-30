@@ -86,7 +86,9 @@ export async function runTabMenuActionCore(store, request, { beforeWrite = null,
         }
         const expected = bookmark ? { title: bookmark.title, url: bookmark.url, parentId: bookmark.parentId }
             : { url: tab.url || tab.pendingUrl || '', alias: aliases[tabId]?.name || '' };
-        if (['rename', 'editUrl'].includes(action) && JSON.stringify(request.expected) !== JSON.stringify(expected)) throw stale();
+        if (['rename', 'editUrl'].includes(action) && (Object.keys(request.expected).length !== Object.keys(expected).length ||
+            Object.keys(expected).some(key => !Object.hasOwn(request.expected, key) ||
+                request.expected[key] !== expected[key]))) throw stale();
         getSpace();
         return { space, bookmark, tab, expected, title: bookmark?.title || aliases[tabId]?.name || tab?.title || '', url: bookmark?.url || tab?.url || tab?.pendingUrl || '', muted: Boolean(tab?.mutedInfo?.muted) };
     }

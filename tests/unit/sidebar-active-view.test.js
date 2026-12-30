@@ -743,3 +743,51 @@ test('an overlapping rejected submission does not resume tab events before an ea
         await publishSpaces();
     }
 });
+
+test('ordinary live pin keeps its minus and exact highlight despite a cached hidden row and delayed activation', async () => {
+    await resetActivationOwners();
+    const space = addStoredSpace('pinned-highlight');
+    const url = 'https://fixture.invalid/shared';
+    space.spaceBookmarks = [9521]; space.temporaryTabs = [9522];
+    for (const id of [9521, 9522]) tabs.push({ id, windowId: 10, active: false, pinned: false, incognito: false, title: 'Tab ' + id, url });
+    folders.push({ id: 'live-9521', parentId: space.bookmarkFolderId, title: 'Saved', url });
+    local.pinnedTabStatesById = { ...local.pinnedTabStatesById, 9521: { bookmarkId: 'live-9521', pinnedUrl: url } };
+    await publishSpaces(); await selectSession(space.id); await selectTab(9521); await settled(space.id);
+    const row = document.querySelector('.space.active [data-tab-type=pinned] .tab[data-tab-id="9521"]');
+    assert.equal(row.querySelector('.tab-close').textContent, '−');
+    assert(row.classList.contains('active'), 'paint the destination when switching Spaces');
+    const cached = row.cloneNode(true);
+    document.querySelector('.space[data-space-id=alpha] [data-tab-type=pinned]').append(cached);
+    const highlighted = () => [...document.querySelectorAll('.tab.active')].map(el => [el.closest('.space').dataset.spaceId, el.dataset.tabId]);
+    const started = deferred(), release = deferred();
+    try {
+        beforeRead = async () => { beforeRead = null; started.resolve(); await release.promise; };
+        await selectTab(9522); await started.promise;
+        await selectTab(9521); await wait(0);
+        assert.deepEqual(highlighted(), [[space.id, '9521']]);
+        release.resolve(); await wait(0);
+        assert.deepEqual(highlighted(), [[space.id, '9521']], 'late same-URL activation never wins');
+        await selectTab(9522); await wait(0);
+        assert.deepEqual(highlighted(), [[space.id, '9522']]);
+
+        // A refresh can read an old highlight before a newer event finishes.
+        const query = chrome.tabs.query, queried = deferred(), resume = deferred();
+        chrome.tabs.query = async options => {
+            const result = await query(options);
+            if (options.active && options.currentWindow) {
+                chrome.tabs.query = query; queried.resolve(); await resume.promise;
+            }
+            return result;
+        };
+        try {
+            await onChanged.emit({ invertTabOrder: { newValue: true } }, 'sync');
+            await queried.promise;
+            await selectTab(9521); await wait(0);
+            resume.resolve(); await wait(0);
+            assert.deepEqual(highlighted(), [[space.id, '9521']], 'a late refresh cannot restore the older highlight');
+        } finally { chrome.tabs.query = query; resume.resolve(); }
+    } finally {
+        release.resolve(); beforeRead = null; cached.remove();
+        await selectTab(1); await settled('alpha');
+    }
+});
