@@ -704,7 +704,8 @@ export async function showArchivedTabsPopup(activeSpaceId, getSpaces = () => [])
                 copyButton.type = 'button';
                 copyButton.className = 'tab-archive-copy';
                 copyButton.textContent = 'Copy';
-                copyButton.setAttribute('aria-label', 'Copy archived link');
+                copyButton.setAttribute('aria-label', `Copy archived link for ${title}. ${spaceLabel}`);
+                if (title !== archivedTab.url) copyButton.setAttribute('aria-description', archivedTab.url);
                 copyButton.title = 'Copy archived link without reopening';
                 const expected = structuredClone(archivedTab);
                 const rowCurrent = () => current() && popup.classList.contains('visible') && spaceElement.classList.contains('active')

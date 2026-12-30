@@ -180,7 +180,7 @@ test('copy button is separate from restore, hidden/unsupported rows cannot copy,
     const mockTrustedClick=node=>{const e=new f.window.Event('click',{bubbles:true,cancelable:true});Object.defineProperty(e,'isTrusted',{value:true});node.dispatchEvent(e);};
     try{
         await showArchivedTabsPopup('s');const [one,two,other,unsupported]=f.list().children;
-        assert.equal(unsupported.querySelector('.tab-archive-copy'),null);assert.equal(two.querySelector('.tab-archive-copy').getAttribute('aria-label'),'Copy archived link');
+        assert.equal(unsupported.querySelector('.tab-archive-copy'),null);assert.equal(two.querySelector('.tab-archive-copy').getAttribute('aria-label'),'Copy archived link for Alpha twin. Original Space: unknown');
         f.click(two.querySelector('.tab-archive-copy'));await tick();assert.deepEqual(copies,[]);assert.deepEqual(f.requests,[]);
         search(f,'twin');mockTrustedClick(one.querySelector('.tab-archive-copy'));await tick();assert.deepEqual(copies,[]);assert.deepEqual(f.requests,[]);
         mockTrustedClick(two.querySelector('.tab-archive-copy'));await tick();assert.deepEqual(copies,[entry('two').url]);assert.deepEqual(f.requests,[]);assert.equal(f.views(),1);
@@ -210,6 +210,40 @@ test('distinct valid Spaces with the same displayed name use their current switc
     assert.equal(f.list().children[0].dataset.archiveEntryId, 'one');
 });
 
+
+test('Archive copy buttons identify the exact saved address and original Space on keyboard focus', async () => {
+    const f = fixture();
+    const spaces = [
+        { id: 's', bookmarkFolderId: 'folder', name: 'Work' },
+        { id: 'another-space', bookmarkFolderId: 'another-folder', name: 'Work' }
+    ];
+    const address = 'https://same.test/?view=one#draft';
+    const otherAddress = 'https://same.test/?view=two#draft';
+    f.hooks.entries = [
+        { entry: { ...entry('one'), url: address }, bookmarkFolderId: 'folder' },
+        { entry: { ...entry('two', 'another-space'), url: address }, bookmarkFolderId: 'another-folder' },
+        { entry: { ...entry('three'), url: otherAddress }, bookmarkFolderId: 'folder' },
+        { entry: { ...entry('legacy', 'gone'), name: '', url: 'https://legacy.test/' }, bookmarkFolderId: null }
+    ];
+    const original = structuredClone(f.hooks.entries);
+    const snapshot = () => [...f.list().querySelectorAll('.tab-archive-copy')].map(button => [
+        button.getAttribute('aria-label'), button.getAttribute('aria-description')
+    ]);
+    await showArchivedTabsPopup('s', () => spaces);
+    assert.deepEqual(snapshot(), [
+        ['Copy archived link for <b>Archived</b>. Original Space #1: Work', address],
+        ['Copy archived link for <b>Archived</b>. Original Space #2: Work', address],
+        ['Copy archived link for <b>Archived</b>. Original Space #1: Work', otherAddress],
+        ['Copy archived link for https://legacy.test/. Original Space: unknown', null]
+    ]);
+    assert.equal(f.list().querySelector('b'), null);
+    spaces.reverse();
+    await showArchivedTabsPopup('s', () => spaces);
+    assert.match(snapshot()[0][0], /#2: Work$/);
+    assert.match(snapshot()[1][0], /#1: Work$/);
+    assert.deepEqual(f.hooks.entries, original);
+    assert.deepEqual(f.requests, []);
+});
 
 // Original Space label is presentation only, not part of saved title/URL filtering.
 test('known original Space names never alter title/address search or exact restore identity',async()=>{

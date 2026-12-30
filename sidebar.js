@@ -26,9 +26,9 @@ import { createBookmarkSelection } from './bookmark-selection.js';
 import { createTodayTabSelection } from './today-tab-selection.js';
 import { createTodayFolderAction } from './today-folder-ui.js';
 import { createTodaySpaceMoveAction } from './today-space-move-ui.js';
-import { createSavedSpaceMoveAction, captureSavedSelectionMove, captureSavedFolderMove, openSavedFolderContextMenu } from './saved-space-move-ui.js';
-import { createSavedFolderCopyAction, observeSavedFolderCopy, isSavedFolderCopyForeground, createSavedCopyLock } from './saved-folder-copy.js';
-import { createSavedFolderPreviewAction, observeSavedFolderPreview } from './saved-folder-preview.js';
+import { createSavedSpaceMoveAction, captureSavedSelectionMove, captureSavedFolderMove, freezeSavedMoveTree, openSavedFolderContextMenu } from './saved-space-move-ui.js';
+import { createSavedFolderCopyAction, observeSavedFolderCopy, isSavedFolderCopyForeground, verifySavedFolderOwner, createSavedCopyLock } from './saved-folder-copy.js';
+import { createSavedFolderPreviewAction, observeSavedFolderPreview, collectSavedFolderPreview, planSavedFolderReveal } from './saved-folder-preview.js';
 import { createSavedSpaceCopyAction } from './saved-space-copy.js';
 import { createTodaySplitUI } from './today-split-ui.js';
 import { assertNotNativeSplit, hasNativeSplit } from './native-split-safety.js';
@@ -71,6 +71,8 @@ import { selectWindowSpaceTabs, reconcileWindowPinOrder, mergeVisibleOrder, merg
 import { ownerOf } from './space-store.js';
 import { canCreateFolder, createFolder } from './folder-policy.js';
 import { loadFolderStates, saveFolderCollapsed } from './folder-state.js';
+import { mountFolderSearch } from './sidebar-folder-search.js';
+import { setFolderPreview, updateFolderPreviewName, paintFolderPreview } from './sidebar-folder-preview.js';
 import { observeDisplayChanges, readRowDisplayMetadata } from './sidebar-display-read.js';
 import { FOLDER_CLOSED_ICON, FOLDER_CLOSED_DOTS_ICON, FOLDER_OPEN_ICON } from './icons.js';
 import { LocalStorage } from './localstorage.js';
@@ -1480,6 +1482,7 @@ function setFolderCollapsed(folderElement, collapsed, persist = true) {
     const folderToggle = folderElement.querySelector('.folder-toggle');
     folderToggle.classList.toggle('collapsed', collapsed);
     folderToggle.setAttribute('aria-expanded', String(!collapsed));
+    paintFolderPreview(folderElement);
     syncCollapsedFolderTabs(folderElement);
     if (linkedSplitDisplay?.container.contains(folderElement)) paintLinkedSplitForPane(linkedSplitDisplay.paneId);
     bookmarkSelection.reconcile();
@@ -2414,6 +2417,7 @@ async function createNewFolder(spaceElement, parentFolderElement = null) {
     const folderToggle = folderElement.querySelector('.folder-toggle');
     const folderContent = folderElement.querySelector('.folder-content');
 
+    setFolderPreview(folderElement, { title: 'Untitled', editing: true });
     // Save the initial expanded state once the bookmark ID is assigned.
     setFolderCollapsed(folderElement, false, false);
 
@@ -2458,6 +2462,7 @@ async function createNewFolder(spaceElement, parentFolderElement = null) {
         folderNameInput.style.display = 'inline-block';
         folderNameInput.readOnly = false;
         folderNameInput.disabled = false;
+        updateFolderPreviewName(folderElement, savedFolderName, true);
         if (!folderEditSession) folderEditSession = editorSessions.begin('folder', createdFolderId);
         folderNameInput.select();
         folderNameInput.focus();
@@ -2477,12 +2482,14 @@ async function createNewFolder(spaceElement, parentFolderElement = null) {
                 folderNameInput.style.display = 'none';
                 folderTitle.textContent = savedFolderName;
                 folderTitle.style.display = 'inline';
+                updateFolderPreviewName(folderElement, savedFolderName, false);
             });
         } catch (error) {
             folderNameInput.value = savedFolderName;
             folderTitle.textContent = savedFolderName;
             folderNameInput.style.display = 'none';
             folderTitle.style.display = 'inline';
+            updateFolderPreviewName(folderElement, savedFolderName, false);
             alert(error.message);
         } finally {
             if (folderEditSession === session) folderEditSession = null;
@@ -2557,6 +2564,39 @@ chrome.storage?.onChanged?.addListener((changes, area) => {
     }
 });
 const savedSectionChanges = observeSavedSectionChanges();
+const folderSearch = import.meta.env?.VITE_ARCIFY_FOLDER_SEARCH_DEV === '1' ? mountFolderSearch({
+    document,
+    guard: element => sidebarReady && !isDraggingTab && !isDraggingSpace && !pendingMutationCount &&
+        !pendingSaveCount && !pendingBookmarkOpens && !pendingActiveSpaceId && !editorSessions.isActive() && element.closest('.space.active')?.dataset.spaceId === activeSpaceId
+        ? savedSectionChanges.current() : null,
+    authorizeReveal: async (folder, item, row, pending) => {
+        if (chrome.extension?.inIncognitoContext !== false || !isSavedFolderCopyForeground(document)) return null;
+        const observation = observeSavedFolderPreview({ bookmarks: chrome.bookmarks, storage: chrome.storage, document });
+        const active = () => pending() && observation.valid() && isSavedFolderCopyForeground(document);
+        let prepared = false;
+        try {
+            const snapshot = await captureSavedFolderMove(folder, { ...savedMoveCapture, active });
+            if (!snapshot || !active()) return null;
+            const root = snapshot.entries[0];
+            if (JSON.stringify(root.tree) !== JSON.stringify(freezeSavedMoveTree(item))) return null;
+            const [stored, activeByWindow] = await Promise.all([
+                chrome.storage.local.get('spaces'), chrome.storage.session.get('activeSpaces'),
+                verifySavedFolderOwner(snapshot, root, { ...savedMoveCapture, readRoots: () => chrome.bookmarks.search({title:'Arcify'}) })
+            ]);
+            const matches = (stored.spaces || []).filter(space => space.id === snapshot.spaceId || space.bookmarkFolderId === snapshot.bookmarkFolderId);
+            if (!active() || matches.length !== 1 || matches[0].id !== snapshot.spaceId || matches[0].bookmarkFolderId !== snapshot.bookmarkFolderId
+                || activeByWindow.activeSpaces?.[snapshot.windowId] !== snapshot.spaceId) return null;
+            const entry = collectSavedFolderPreview(root.tree,snapshot.inverted).entries.find(entry => entry.id === row.id);
+            if (!entry) return null;
+            const plan = planSavedFolderReveal(document,snapshot,entry,folder.querySelector(':scope > .folder-header'));
+            if (!plan || !active()) return null;
+            prepared = true;
+            return {...plan, validate: () => active() && snapshot.validate(), release: () => observation.stop()};
+        } finally { if (!prepared) observation.stop(); }
+    },
+    expand: element => setFolderCollapsed(element, false, false),
+    report: showFavoritesStatus
+}) : null;
 const committedSavedSections = new CommittedSavedSections();
 let committedDisplayIsCurrent = null;
 async function loadTabs(space, pinnedContainer, tempContainer, canCommit = () => !editorSessions.isActive()) {
@@ -2678,11 +2718,15 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
                         const folderToggle = folderElement.querySelector('.folder-toggle');
                         const placeHolderElement = folderElement.querySelector('.tab-placeholder');
                         let folderEditSession = null;
+                        setFolderPreview(folderElement, { title: item.title, contents: item.children,
+                            inverted: invertTabOrder, showNativeTooltip: !folderSearch });
+                        folderSearch?.register(folderElement,item);
                         // Set up folder toggle functionality
                         // Add context menu for folder
                         setupFolderContextMenu(folderElement, space, item);
 
-                        folderHeader.addEventListener('click', () => {
+                        folderHeader.addEventListener('click', event => {
+                            if (!folderElement.classList.contains('collapsed')) folderSearch?.onManualCollapse(folderElement, event);
                             // Clear the tracked shown tabs when user manually toggles the folder (Arc behavior).
                             collapsedFolderShownTabs.delete(folderElement);
                             setFolderCollapsed(folderElement, !folderElement.classList.contains('collapsed'));
@@ -2697,6 +2741,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
                             folderNameInput.style.display = 'inline-block';
                             folderNameInput.readOnly = false;
                             folderNameInput.disabled = false;
+                            updateFolderPreviewName(folderElement, item.title, true);
                             if (!folderEditSession) folderEditSession = editorSessions.begin('folder', item.id);
                             folderNameInput.select();
                             folderNameInput.focus();
@@ -2718,6 +2763,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
                                     folderNameInput.style.display = 'none';
                                     folderTitle.textContent = item.title;
                                     folderTitle.style.display = 'inline';
+                                    updateFolderPreviewName(folderElement, item.title, false);
                                 });
                             } catch (error) {
                                 Logger.error("Error updating folder name:", error);
@@ -2926,6 +2972,7 @@ async function renderSpaceTabs(space, pinnedContainer, tempContainer, canCommit)
     const spaceElement = pinnedContainer.closest('.space');
     if (spaceElement) spaceElement.dataset.bookmarkTreeUnavailable = treeAvailable ? 'false' : 'true';
     bookmarkSelection.reconcile();
+    folderSearch?.refresh();
     restoreViewport();
     activeTabReveal.flush();
     return true;
