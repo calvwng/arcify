@@ -1,0 +1,60 @@
+name: Installed Guide lifecycle diagnostic
+on:
+  pull_request:
+    types: [synchronize]
+    branches: [main]
+    paths:
+      - '.github/workflows/installed-guide-lifecycle.yml'
+      - 'tests/diagnostics/installed-guide/**'
+permissions:
+  contents: read
+jobs:
+  guide:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.number == 220 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'qa/spotlight-guide-policy-dec10'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [same-version, upgrade]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          path: arcify
+      - uses: actions/checkout@v4
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: 2a4ac4bc9f23d0630b3ad164cb4f8f8329355fe4
+          persist-credentials: false
+          path: arcify-spotlight
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            arcify/package-lock.json
+            arcify/scripts/paired-chrome-runtime/package-lock.json
+            arcify-spotlight/package-lock.json
+      - name: Install exact locked dependencies and build both release distributions
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+          npm test --prefix arcify/scripts/paired-chrome-runtime
+          npm run build --prefix arcify
+          npm run build --prefix arcify-spotlight
+      - name: Observe one normal installation in a fresh profile
+        working-directory: arcify
+        run: xvfb-run --auto-servernum node tests/diagnostics/installed-guide/hosted.mjs "${{ matrix.arm }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installed-guide-${{ matrix.arm }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: arcify/test-results/installed-guide-${{ matrix.arm }}/
+          if-no-files-found: warn
+          retention-days: 14
