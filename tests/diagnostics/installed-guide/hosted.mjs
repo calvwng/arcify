@@ -11,8 +11,9 @@ import {CHROME_EXECUTABLE,inspectInstalledChromeRuntime,inspectChromeProcessRunt
 import {readDeveloperModeDomState,developerModeStateReady,enableDeveloperModeViaUi,findInstalledExtension} from '../../../scripts/paired-chrome-extensions.mjs';
 import {beginGuideTargets,bindGuide} from './guide-targets.mjs';
 import {grade} from './grade-guide.mjs';
+import {registeredForState, waitForGuideDocument} from './readiness.mjs';
 
-const peer='2a4ac4bc9f23d0630b3ad164cb4f8f8329355fe4',parent='ea1bfc5ba78b2faee11da79d3c8293031ed480a6';
+const peer='2a4ac4bc9f23d0630b3ad164cb4f8f8329355fe4',parent='a9ae2ab6788f3787101317eb6c91c75276440e26';
 const arm=process.argv[2];
 assert(['same-version','upgrade'].includes(arm));
 const arc=resolve('dist'),source=resolve('../arcify-spotlight/dist');
@@ -45,13 +46,15 @@ async function wait(read,description) {
 const rawRegistry=async()=>(await cdp.send('Extensions.getExtensions')).extensions;
 const manifestCheck=(entries,id,name,version,dir)=>assert.equal(findInstalledExtension(entries,{id,name,version,path:dir}).enabled,true);
 const guideUrl=()=> 'chrome-extension://'+spotId+'/installation-onboarding.html';
-async function state(version,old=null) {
+async function state(version,prior=null,observations=null) {
     return wait(async()=>{
-        const found=(await rawRegistry()).find(x=>x.id===spotId);
-        if(!found || found.version!==version)return null;
-        manifestCheck([found],spotId,spotName,version,path);
+        const sample=registeredForState(await rawRegistry(),{id:spotId,name:spotName,version,path},prior);
+        if(observations && observations.at(-1)?.state!==sample.state)
+            observations.push({at:t(),state:sample.state});
+        const found=sample.ready;
+        if(!found)return null;
         const targets=(await cdp.send('Target.getTargets')).targetInfos.filter(x=>x.type==='service_worker' && x.url==='chrome-extension://'+spotId+'/background.js');
-        if(targets.length!==1 || targets[0].targetId===old)return null;
+        if(targets.length!==1 || targets[0].targetId===prior?.workerGeneration)return null;
         return {id:spotId,version,path:found.path,verifiedFiles:99,workerGeneration:targets[0].targetId};
     },'exact registered version, directory and worker generation');
 }
@@ -121,12 +124,13 @@ async function phase(name,action,prior=null) {
         r.actionAt=await api.evaluate(()=>performance.timeOrigin+performance.now());
         await action(r);
         r.id=spotId;
-        r.install.after=await state('1.0.1',['reload','update'].includes(name)?prior.workerGeneration:null);
+        r.registry=[];
+        r.install.after=await state('1.0.1',['reload','update'].includes(name)?prior:null,r.registry);
         if(name==='reload')r.guideDocument=null;
         else {
             const target=await browser.waitForTarget(x=>x.type()==='page' && x.url()===guideUrl(),{timeout:16000});
             const page=await target.page();
-            await page.waitForFunction(()=>document.readyState==='complete');
+            r.guideReady=await waitForGuideDocument(page,guideUrl());
             r.guideDocument=await bindGuide(page);assert.equal(r.guideDocument.version,'1.0.1');
         }
         r.settledAt=await api.evaluate(()=>performance.timeOrigin+performance.now());await sleep(5100);
