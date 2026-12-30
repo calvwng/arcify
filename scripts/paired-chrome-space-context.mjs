@@ -61,7 +61,8 @@ export async function rightClickFreshSpaceTrigger(page, selector, record = async
 }
 
 export const SPACE_COLOR_IDS = ['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan'];
-export const SPACE_MENU_ITEMS = ['Change Space Icon', 'Rename', 'Theme Color', 'New Folder', 'Delete'];
+export const SPACE_MENU_ITEMS = ['Change Space Icon', 'Rename', 'Theme Color', 'New Folder', 'Copy saved Space as Markdown', 'Delete'];
+const SPACE_MENU_ACTION_IDS = [null, null, null, null, 'copySavedSpaceMarkdown', null];
 export const SPACE_PICKER_IDS = ['none', 'home', 'work', 'star', 'heart', 'book', 'code', 'idea', 'rocket', 'globe', 'leaf', 'music', 'art', 'camera', 'coffee', 'travel', 'fitness', 'science', 'game', 'shopping', 'sun'];
 const flatten = nodes => nodes.flatMap(node => [node, ...flatten(node.children || [])]);
 const bounds = state => {
@@ -77,6 +78,7 @@ export function assertSpaceContextMenu(state, name) {
     assert.equal(state.role, 'menu'); assert.equal(state.name, `Space options: ${name}`);
     assert.equal(state.visible, true); assert.equal(state.focusInside, true); bounds(state);
     assert.deepEqual(state.items.map(item => item.label), SPACE_MENU_ITEMS);
+    assert.deepEqual(state.items.map(item => item.action), SPACE_MENU_ACTION_IDS);
     for (const item of state.items) { assert.equal(item.role, 'menuitem'); assert.equal(item.tag, 'BUTTON'); assert.equal(item.disabled, false); }
     return state;
 }
@@ -215,7 +217,7 @@ export function readSpaceContextSurface() {
     return { role: node.getAttribute('role'), name: node.getAttribute('aria-label'), modal: node.getAttribute('aria-modal'),
         title: node.querySelector('h2')?.textContent, visible, focusInside: node.contains(document.activeElement),
         rect: { x, y, width, height }, viewport: { width: innerWidth, height: innerHeight },
-        items: [...node.querySelectorAll('[role="menuitem"]')].map(item => ({ label: item.textContent, role: item.getAttribute('role'), tag: item.tagName, disabled: item.disabled })),
+        items: [...node.querySelectorAll('[role="menuitem"]')].map(item => ({ label: item.textContent, action: item.dataset.action ?? null, role: item.getAttribute('role'), tag: item.tagName, disabled: item.disabled })),
         choices: [...node.querySelectorAll('[data-choice]')].map(item => ({ id: item.dataset.choice, label: item.textContent, pressed: item.getAttribute('aria-pressed'), tag: item.tagName, disabled: item.disabled })),
         input: node.querySelector('input') ? { label: node.querySelector('label')?.firstChild?.textContent, value: node.querySelector('input').value, required: node.querySelector('input').required, maxLength: node.querySelector('input').maxLength, disabled: node.querySelector('input').disabled } : null,
         submit: node.querySelector('button[type="submit"]')?.textContent,

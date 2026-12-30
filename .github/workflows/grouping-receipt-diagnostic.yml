@@ -1,0 +1,156 @@
+name: Passive grouping receipt diagnostic
+
+# Deliberately manual-only: normal PR acceptance never selects this build.
+on:
+  workflow_dispatch:
+    inputs:
+      expected_workflow_head:
+        description: 'Full reviewed main commit SHA containing this manual workflow'
+        required: true
+        type: string
+      expected_arcify_head:
+        description: 'Full independently reviewed diagnostic source commit SHA in this fork'
+        required: true
+        type: string
+      expected_diagnostic_build_sha256:
+        description: 'Separately verified isolated diagnostic package receipt SHA256'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  grouping-receipt-diagnostic:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'calvwng/arcify' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CI: 'true'
+      ARCIFY_WORKFLOW_HEAD: ${{ inputs.expected_workflow_head }}
+      ARCIFY_TEST_HEAD: ${{ inputs.expected_arcify_head }}
+      ARCIFY_GROUPING_RECEIPT_BUILD_SHA256: ${{ inputs.expected_diagnostic_build_sha256 }}
+      # One immutable reviewed diagnostic source and package. A future candidate
+      # needs its own explicit review and allowlist update.
+      REVIEWED_DIAGNOSTIC_HEAD: f3575d45633d95880810263c9d6f098e6c9e4a52
+      REVIEWED_DIAGNOSTIC_BUILD_SHA256: 5183cb58d6535694a301be83fe084312759f9c0d275d38fd9ebc7015ef92994b
+      ARCIFY_SPOTLIGHT_HEAD: c3e4e4d374136e608d447716c0321b32b2aa8cfb
+      ARCIFY_PAIRED_RUN_MODE: full
+    steps:
+      - name: Require exact reviewed workflow and source inputs before checkout
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = calvwng/arcify
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$ARCIFY_WORKFLOW_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$ARCIFY_TEST_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$ARCIFY_GROUPING_RECEIPT_BUILD_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$ARCIFY_TEST_HEAD" = "$REVIEWED_DIAGNOSTIC_HEAD"
+          test "$ARCIFY_GROUPING_RECEIPT_BUILD_SHA256" = "$REVIEWED_DIAGNOSTIC_BUILD_SHA256"
+          test "$GITHUB_SHA" = "$ARCIFY_WORKFLOW_HEAD"
+          test "$GITHUB_WORKFLOW_SHA" = "$ARCIFY_WORKFLOW_HEAD"
+          test "$GITHUB_WORKFLOW_REF" = "calvwng/arcify/.github/workflows/grouping-receipt-diagnostic.yml@refs/heads/main"
+      - name: Check out exact independently reviewed Arcify diagnostic source
+        uses: actions/checkout@v4
+        with:
+          repository: calvwng/arcify
+          ref: f3575d45633d95880810263c9d6f098e6c9e4a52
+          persist-credentials: false
+          path: arcify
+      - name: Check out reviewed Spotlight companion
+        uses: actions/checkout@v4
+        with:
+          repository: calvwng/arcify-spotlight
+          ref: c3e4e4d374136e608d447716c0321b32b2aa8cfb
+          persist-credentials: false
+          path: arcify-spotlight
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            arcify/package-lock.json
+            arcify/scripts/paired-chrome-runtime/package-lock.json
+            arcify-spotlight/package-lock.json
+      - name: Require exact reviewed source and separately verified package digest
+        run: |
+          set -euo pipefail
+          evidence="$GITHUB_WORKSPACE/arcify/test-results/paired-chrome-grouping-receipt-diagnostic"
+          mkdir -p "$evidence"
+          {
+            printf 'workflow-ref=%s\nworkflow-sha=%s\nexpected-workflow=%s\nrun-id=%s\nrun-attempt=%s\n' "$GITHUB_WORKFLOW_REF" "$GITHUB_WORKFLOW_SHA" "$ARCIFY_WORKFLOW_HEAD" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'event-name=%s\nevent-ref=%s\nevent-sha=%s\n' "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA"
+            printf 'expected-arcify=%s\nactual-arcify=%s\n' "$ARCIFY_TEST_HEAD" "$(git -C arcify rev-parse HEAD)"
+            printf 'expected-spotlight=%s\nactual-spotlight=%s\n' "$ARCIFY_SPOTLIGHT_HEAD" "$(git -C arcify-spotlight rev-parse HEAD)"
+            printf 'expected-diagnostic-package=%s\n' "$ARCIFY_GROUPING_RECEIPT_BUILD_SHA256"
+          } | tee "$evidence/source-provenance.txt"
+          test "$(git -C arcify rev-parse HEAD)" = "$ARCIFY_TEST_HEAD"
+          test "$(git -C arcify-spotlight rev-parse HEAD)" = "$ARCIFY_SPOTLIGHT_HEAD"
+          test -f arcify/scripts/paired-chrome-grouping-receipt.mjs
+          for repo in arcify arcify-spotlight; do
+            test -z "$(git -C "$repo" status --porcelain)"
+            git -C "$repo" ls-tree -r --full-tree HEAD > "$evidence/$repo-source-tree.txt"
+          done
+          (cd arcify && git ls-files -z | LC_ALL=C sort -z | xargs -0 sha256sum) > "$evidence/arcify-source-sha256.txt"
+          node arcify/scripts/paired-chrome-little-arc-provenance.mjs record arcify-spotlight "$evidence"
+      - name: Install locked dependencies
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+        run: |
+          npm ci --prefix arcify
+          npm ci --prefix arcify/scripts/paired-chrome-runtime
+          npm ci --prefix arcify-spotlight
+      - name: Verify isolated driver and sandbox defaults (no browser launch)
+        run: npm test --prefix arcify/scripts/paired-chrome-runtime
+      - name: Build ordinary and isolated diagnostic packages, verify distinct paths
+        run: |
+          set -euo pipefail
+          evidence="$GITHUB_WORKSPACE/arcify/test-results/paired-chrome-grouping-receipt-diagnostic"
+          npm run build --prefix arcify 2>&1 | tee "$evidence/arcify-default-build.log"
+          (cd arcify && find dist -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$evidence/arcify-default-before.txt"
+          ARCIFY_GROUPING_RECEIPT_DIAGNOSTIC=true npm run build --prefix arcify 2>&1 | tee "$evidence/arcify-diagnostic-build.log"
+          (cd arcify && find dist -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$evidence/arcify-default-after.txt"
+          cmp "$evidence/arcify-default-before.txt" "$evidence/arcify-default-after.txt"
+          test -f arcify/dist/manifest.json
+          test -f arcify/dist-grouping-receipt-diagnostic/manifest.json
+          if grep -R -F --include='*.js' '__arcifyGroupingDecisionReceiptV1' arcify/dist; then
+            echo 'Diagnostic marker must not exist in the ordinary package.' >&2
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
+          npm run build --prefix arcify-spotlight 2>&1 | tee "$evidence/arcify-spotlight-build.log"
+          test -f arcify-spotlight/dist/manifest.json
+          (cd arcify && sha256sum --check "$evidence/arcify-source-sha256.txt") > "$evidence/arcify-source-verification.txt"
+          test -z "$(git -C arcify status --porcelain)"
+          node arcify/scripts/paired-chrome-little-arc-provenance.mjs verify arcify-spotlight "$evidence" > "$evidence/spotlight-source-verification.txt"
+          (cd arcify-spotlight && find dist -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$evidence/spotlight-build-sha256.txt"
+          # Retain the actual separately built package receipt before comparing to
+          # the explicitly provided digest. Never use the measured value as a
+          # fallback if the caller's reviewed digest is missing or does not match.
+          node --input-type=module <<'NODE' | tee "$evidence/diagnostic-package-receipt.json"
+          import assert from 'node:assert/strict';
+          import { groupingDiagnosticBuildReceipt } from './arcify/scripts/paired-chrome-grouping-receipt.mjs';
+          const receipt = await groupingDiagnosticBuildReceipt('./arcify/dist-grouping-receipt-diagnostic');
+          console.log(JSON.stringify(receipt, null, 2));
+          assert.equal(receipt.sha256, process.env.ARCIFY_GROUPING_RECEIPT_BUILD_SHA256);
+          NODE
+      - name: Exercise the original full plan with isolated opt-in build
+        working-directory: arcify
+        env:
+          ARCIFY_GROUPING_RECEIPT_DIAGNOSTIC: 'true'
+        # Same installed Chrome, namespace sandbox and disposable full-plan profile
+        # as the ordinary job. Browser launch denial remains a failed run.
+        run: |
+          set -o pipefail
+          xvfb-run --auto-servernum npm run test:paired-chrome -- ../arcify-spotlight 2>&1 | tee test-results/paired-chrome-grouping-receipt-diagnostic/runner.log
+      - name: Upload diagnostic success or failure evidence (not an install package)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paired-chrome-grouping-receipt-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: arcify/test-results/paired-chrome-grouping-receipt-diagnostic/
+          if-no-files-found: warn
+          retention-days: 14

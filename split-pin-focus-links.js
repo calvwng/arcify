@@ -1,19 +1,11 @@
 import { watchFocusConfirmation } from './split-focus-confirmation.js';
+import { sameFocusValue } from './split-focus-value.js';
 // Advisory session links only. Never read by strong witness, hide, close, release,
 // grouping or recovery code. storage.session survives worker suspension, not cold restart.
 export const SPLIT_PIN_FOCUS_LINKS_KEY = 'splitPinFocusLinksV1';
 const managers = new WeakMap();
 const clone = value => structuredClone(value);
-// Chrome storage may reorder dictionary keys on round trip. Key insertion order
-// is not identity; own-key presence, primitive values and array order still are.
-export function sameFocusValue(a, b) {
-    if (a === b) return true;
-    if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
-    if (Array.isArray(a) !== Array.isArray(b)) return false;
-    const ak = Object.keys(a), bk = Object.keys(b);
-    if (ak.length !== bk.length || Array.isArray(a) && a.length !== b.length) return false;
-    return ak.every(k => Object.prototype.hasOwnProperty.call(b, k) && sameFocusValue(a[k], b[k]));
-}
+export { sameFocusValue } from './split-focus-value.js';
 const same = sameFocusValue;
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -67,7 +59,9 @@ function valid(v, key) {
         Number.isSafeInteger(v.windowId) && v.windowId > 0 && typeof v.spaceId === 'string' && typeof v.bookmarkId === 'string' &&
         key === keyOf(v) && object(v.target) && v.target.space?.id === v.spaceId && v.target.bookmark?.id === v.bookmarkId &&
         Array.isArray(v.entries) && v.entries.length === 2 && new Set(v.entries.map(e => e?.tabId)).size === 2 &&
-        v.entries.every(e => object(e) && Number.isSafeInteger(e.tabId) && e.tabId > 0 && Number.isSafeInteger(e.splitViewId) && e.splitViewId >= 0);
+        v.entries.every(e => object(e) && Number.isSafeInteger(e.tabId) && e.tabId > 0 && Number.isSafeInteger(e.splitViewId) && e.splitViewId >= 0 &&
+            Number.isSafeInteger(e.index) && e.index >= 0 && Number.isSafeInteger(e.groupId) && e.groupId >= -1 && e.pinned === false) &&
+        v.entries[0].index + 1 === v.entries[1].index;
 }
 function issue(m, proof) {
     const token = crypto.randomUUID();
@@ -93,11 +87,12 @@ async function guard(store, request, proof, deps, expected, postFocus = false, s
     const target = await deps.resolve();
     if (!same(focusTarget(target), proof.target)) throw changed();
     if (stillCurrent && !stillCurrent()) throw changed();
-    const pair = await deps.exactPair({ ...request, entries: proof.entries });
+    const pair = await deps.exactPair({ ...request, entries: proof.entries, alignLinkedPair: proof.alignLinkedPair });
     // A restored pane may report its exact committed URL as pending after activation.
-    if (pair.some(t => (t.pendingUrl !== undefined && (!postFocus || t.pendingUrl !== t.url)) || !/^https?:/.test(t.url) || store.transientWindows?.isTransientTab?.(t.id))) throw changed();
+    if (pair.some(t => t.windowId !== request.windowId || (t.pendingUrl !== undefined && (!postFocus || t.pendingUrl !== t.url)) || !/^https?:/.test(t.url) || store.transientWindows?.isTransientTab?.(t.id))) throw changed();
     const loading = pair.some(t => t.status === 'loading');
-    if (!postFocus && (loading || request.action === 'focusExisting' && !settled(pair))) throw changed();
+    const shifted = proof.alignLinkedPair && pair[0].index !== proof.entries[0].index;
+    if (!postFocus && (loading || (shifted || request.action === 'focusExisting') && !settled(pair))) throw changed();
     if (stillCurrent && !stillCurrent()) throw changed();
     const links = await read(), key = keyOf(request);
     if (expected ? !same(links[key], expected) : own(links,key) !== proof.priorPresent || !same(links[key],proof.prior)) throw changed();
@@ -121,6 +116,11 @@ async function guard(store, request, proof, deps, expected, postFocus = false, s
     if (stillCurrent && !stillCurrent()) throw changed();
     return postFocus ? { pair, loading } : pair;
 }
+// Do not mark a live pin when any advisory link could also claim it.
+export function conflictsWithFocusLink(links, tabIds, key) {
+    return Object.entries(links).some(([otherKey, other]) => otherKey === key || !valid(other,otherKey) ||
+        other.entries.some(entry => tabIds.includes(entry.tabId)));
+}
 // Display only. The list's native and receipt observation is never an action
 // witness. If another record might claim either pane, omit the indicator.
 export function linkedSplitIndicatorFromSnapshot({request, target, links, witnesses, exactPair, isTransient}) {
@@ -130,7 +130,7 @@ export function linkedSplitIndicatorFromSnapshot({request, target, links, witnes
     try {
         if (!same(focusTarget(target),record.target)) return null;
         const pair = exactPair(record.entries), ids = new Set(pair.map(tab => tab.id));
-        if (!pair.every(tab => tab.windowId === request.windowId && tab.status === 'complete' && tab.pendingUrl === undefined &&
+        if (!settled(pair) || !pair.every(tab => tab.windowId === request.windowId &&
             /^https?:/.test(tab.url) && !isTransient(tab.id))) return null;
         if (Object.entries(links).some(([otherKey, other]) =>
             otherKey !== key && (!valid(other,otherKey) || other.entries.some(entry => ids.has(entry.tabId))))) return null;
@@ -144,8 +144,21 @@ export function linkedSplitIndicatorFromSnapshot({request, target, links, witnes
         return { bookmarkId:request.bookmarkId, paneIds:[...ids] };
     } catch { return null; }
 }
+export function splitPaneInRecovery(store, tab) {
+    return store.pendingCreations?.has(tab.id) || store.layoutObservedCreations?.has(tab.id) ||
+        store.provisional?.has(tab.id) || store.recoveryCandidates?.has(tab.id) ||
+        store.layoutProvisional?.has(tab.id) || store.favoriteStore?.recovery?.protects?.(tab);
+}
 // URL resemblance triggers *review*, never authority to adopt, hide or mutate a pair.
 async function plausiblePairs(store, request, target) {
+    const { splitPinInstancesV1: receipts = {} } = await chrome.storage.session.get('splitPinInstancesV1');
+    if (!object(receipts)) throw changed();
+    const receipt = receipts[keyOf(request)];
+    if (receipt !== undefined && (!object(receipt) || receipt.windowId !== request.windowId ||
+        typeof receipt.spaceId !== 'string' || !receipt.spaceId || receipt.spaceId.length > 256 ||
+        !Number.isSafeInteger(receipt.splitViewId) || receipt.splitViewId < 0 ||
+        receipt.bookmarkId !== request.bookmarkId || !Array.isArray(receipt.tabIds) || receipt.tabIds.length !== 2 ||
+        new Set(receipt.tabIds).size !== 2 || !receipt.tabIds.every(id => Number.isSafeInteger(id) && id > 0))) throw changed();
     const groups = new Map(), tabs = await chrome.tabs.query({windowId:request.windowId});
     if (!Array.isArray(tabs) || !tabs.length) throw changed();
     const ids = new Set();
@@ -161,44 +174,65 @@ async function plausiblePairs(store, request, target) {
     const urls = target.recipe.pages.map(page => page.url);
     const couldBe = (tab, url) => tab.url === url || tab.pendingUrl === url ||
         !tab.url || tab.url === 'about:blank' && (tab.status !== 'complete' || tab.discarded === true);
-    return [...groups.values()].filter(group => {
-        // Don't surface another Space's private context in this pin's dialog.
-        // A not-yet-owned restored tab is uncertainty, not proof of absence.
-        if (group.some(t => t.pinned || store.isGlobalTab?.(t.id) || store.transientWindows?.isTransientTab?.(t.id) ||
-            store.spaces.some(s => (s.spaceBookmarks || []).includes(t.id) || s.id !== request.spaceId && (s.temporaryTabs || []).includes(t.id)))) return false;
+    // A failed native witness can still name surviving session panes after
+    // navigation or a split change. Keep this evidence private to the worker.
+    // It can require review, never identify a focus candidate or grant ownership.
+    const local = new Set(store.spaces.find(s => s.id === request.spaceId)?.temporaryTabs || []);
+    const surviving = receipt ? tabs.filter(t => receipt.tabIds.includes(t.id) &&
+        (receipt.spaceId === request.spaceId || local.has(t.id))) : [];
+    const excluded = t => t.pinned || store.isGlobalTab?.(t.id) || store.isTransientTab?.(t) ||
+        store.transientWindows?.isTransientTab?.(t.id) || store.spaces.some(s =>
+            (s.spaceBookmarks || []).includes(t.id) || s.id !== request.spaceId && (s.temporaryTabs || []).includes(t.id));
+    const uncertain = t => !local.has(t.id) || excluded(t) || splitPaneInRecovery(store, t);
+    const matches = [...groups.values()].filter(group => {
+        // Ignore foreign pairs. When a local Today pane has a partner with
+        // conflicting ownership, require review without revealing either pane.
+        if (!group.some(t => local.has(t.id)) && group.some(excluded)) return false;
+        // One known page plus an unsettled partner can still be restoring.
+        // Unsettled pages and uncertain owners never supply focus choices.
+        if (group.length === 2 && group.some((tab, i) => {
+            const other = group[1 - i];
+            return urls.some(url => tab.url === url || tab.pendingUrl === url) &&
+                (other.status !== 'complete' || other.discarded === true || other.pendingUrl !== undefined || uncertain(other));
+        })) return true;
         return group.length === 2
             ? [urls, [urls[1], urls[0]]].some(pair => group.every((t,i) => couldBe(t,pair[i])))
             : group.some(t => urls.some(url => couldBe(t,url)));
     }).map(group => group.sort((a,b) => a.index-b.index)).sort((a,b) => a[0].id-b[0].id);
+    const uncertainIds = [...new Set([...matches.flat(), ...surviving].filter(uncertain).map(t => t.id))];
+    return { groups: matches, surviving, receipt, uncertainIds };
 }
-const pairSnapshot = groups => groups.map(group => group.map(t => ({
-    ...entry(t), status:t.status, pendingUrl:t.pendingUrl, discarded:t.discarded === true
-})));
+const paneSnapshot = t => ({ ...entry(t), status:t.status, pendingUrl:t.pendingUrl, discarded:t.discarded === true });
+const pairSnapshot = ({ groups, surviving, receipt, uncertainIds }) => ({
+    groups: groups.map(group => group.map(paneSnapshot)),
+    surviving: surviving.map(paneSnapshot), receipt, uncertainIds
+});
 const scopeOf = r => Object.fromEntries(['windowId','spaceId','bookmarkFolderId','bookmarkId'].map(k => [k,r[k]]));
 const settled = group => group.length === 2 && group.every(t => t.status === 'complete' && t.discarded !== true && t.pendingUrl === undefined);
 
 export async function prepareSplitPinOpen(store, request, deps, target) {
-    const baseline = focusTarget(target), groups = await plausiblePairs(store,request,target);
-    if (!groups.length) return { beforeFirstCreate:async() => {
+    const baseline = focusTarget(target), observed = await plausiblePairs(store,request,target);
+    const { groups, surviving } = observed;
+    const snapshot = pairSnapshot(observed);
+    if (!groups.length && !surviving.length) return { beforeFirstCreate:async() => {
         if (!same(focusTarget(await deps.resolve()),baseline) || own(await read(),keyOf(request)) ||
-            await deps.live() || (await plausiblePairs(store,request,target)).length) throw changed();
+            await deps.live() || !same(snapshot,pairSnapshot(await plausiblePairs(store,request,target)))) throw changed();
     } };
     const m = manager(store), review = crypto.randomUUID();
     const revision = resetChoices(m, new Set(groups.flatMap(group => group.map(tab => tab.id))));
     const base = { request:scopeOf(request), target:baseline, priorPresent:false, review };
     const candidates = [];
     for (const group of groups.slice(0,99)) {
-        if (!settled(group)) continue;
+        if (!settled(group) || group.some(tab => observed.uncertainIds.includes(tab.id))) continue;
         const proof = {...base, kind:'focusExisting', entries:group.map(entry)};
         try { await guard(store,request,proof,deps); } catch { continue; }
         fence(m,revision);
         candidates.push({candidateToken:issue(m,proof),entries:group.map(t=>({...entry(t),title:t.title}))});
     }
     if (!same(focusTarget(await deps.resolve()),base.target) || own(await read(),keyOf(request)) || await deps.live()) throw changed();
-    const snapshot = pairSnapshot(groups);
     if (!same(snapshot,pairSnapshot(await plausiblePairs(store,request,target)))) throw changed();
     fence(m,revision);
-    return { openReview:true, candidates, unavailable:groups.length!==candidates.length,
+    return { openReview:true, candidates, unavailable:surviving.length > 0 || groups.length!==candidates.length,
         openNewToken:issue(m,{...base,kind:'openNew',snapshot}) };
 }
 function consumeReview(m, proof) {
@@ -259,12 +293,15 @@ export async function runSplitFocusAction(store, request, deps, currentIntent) {
     try {
         const links = await read(); fence(m,revision);
         if (own(links,key) !== proof.priorPresent || !same(links[key],proof.prior)) throw changed();
+        deps.checkSpace?.();
         await chrome.storage.session.set({[SPLIT_PIN_FOCUS_LINKS_KEY]:{...links,[key]:pending}});
         await guard(store,request,proof,deps,pending); fence(m,revision);
         const current = await read(); fence(m,revision);
         if (!same(current[key],pending)) throw changed();
+        deps.checkSpace?.();
         await chrome.storage.session.set({[SPLIT_PIN_FOCUS_LINKS_KEY]:{...current,[key]:linked}});
         await guard(store,request,proof,deps,linked); fence(m,revision);
+        deps.checkSpace?.();
         if (kind !== 'focusExisting') return { linked:true,focusOnly:true };
     } catch (error) {
         try {
@@ -286,10 +323,13 @@ export async function focusLinkedPair(store,request,deps,record,currentIntent=()
     if (!valid(record,key) || record.phase !== 'linked') throw new Error('This link needs review. Reattach or explicitly remove it before opening fresh. No fresh pair was opened.');
     const m = manager(store), revision = m.focusRevision, loadingRevision = m.loadingRevision;
     const check = () => { if (m.focusRevision !== revision) throw changed(); };
-    const proof = {target:record.target,entries:record.entries};
-    const pair = await guard(store,request,proof,deps,record); check();
+    // Reobserve an existing exact link after surrounding tabs settle. Freeze
+    // current absolute positions for every later check, including confirmation.
+    const pair = await guard(store,request,{target:record.target,entries:record.entries,alignLinkedPair:true},deps,record); check();
+    const proof = {target:record.target,entries:pair.map(entry)};
     await guard(store,request,proof,deps,record); check();
     if (m.loadingRevision !== loadingRevision) throw changed();
+    deps.checkSpace?.();
     const watcher = request.deferFocusConfirmation === true && currentIntent() ? watchFocusConfirmation(store,request,pair[0].id) : null;
     let updated;
     try {

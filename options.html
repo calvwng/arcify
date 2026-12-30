@@ -55,6 +55,16 @@
                     <dd><span data-arcify-command="NextTabInSpace">Not read</span></dd>
                     <dt>Previous tab in Space</dt>
                     <dd><span data-arcify-command="PrevTabInSpace">Not read</span></dd>
+                    <dt>Go to Space 1</dt>
+                    <dd><span data-arcify-command="goToSpace1">Not read</span></dd>
+                    <dt>Go to Space 2</dt>
+                    <dd><span data-arcify-command="goToSpace2">Not read</span></dd>
+                    <dt>Go to Space 3</dt>
+                    <dd><span data-arcify-command="goToSpace3">Not read</span></dd>
+                    <dt>Go to Space 4</dt>
+                    <dd><span data-arcify-command="goToSpace4">Not read</span></dd>
+                    <dt>Go to Space 5</dt>
+                    <dd><span data-arcify-command="goToSpace5">Not read</span></dd>
                     <dt>Copy current tab URL</dt>
                     <dd><span data-arcify-command="copyCurrentUrl">Not read</span></dd>
                 </dl>
@@ -186,7 +196,7 @@
                     <p id="syncTabGroupsDescription" class="options-description">Mirror space membership, names, colors, and tab order to Chrome groups. Spaces stay saved independently. Turning this off leaves existing groups unchanged.</p>
                 </div>
                 <div class="toggle-switch-container">
-                    <input type="checkbox" id="syncTabGroups" class="ios-toggle" role="switch" aria-describedby="syncTabGroupsDescription">
+                    <input type="checkbox" id="syncTabGroups" class="ios-toggle" role="switch" aria-describedby="syncTabGroupsDescription" disabled>
                     <label for="syncTabGroups" class="toggle-label" aria-hidden="true"></label>
                 </div>
             </div>
@@ -357,6 +367,12 @@
                 </div>
             </div>
         </section>
+        <details class="settings-section">
+            <summary>Little Arc</summary>
+            <p>Manage Shift-click and source-page dimming in Spotlight. For window size previews and the direct Open in Space preference, open a Little Arc window and choose More → Little Arc settings.</p>
+            <button id="openLittleArcSettings" type="button">Open Little Arc settings</button>
+            <p id="littleArcSettingsStatus" role="status"></p>
+        </details>
         <section class="settings-section" aria-labelledby="spotlightBridgeHeading">
             <h2 id="spotlightBridgeHeading">Spotlight companion</h2>
             <p>Save each extension’s ID in the other extension. You can start on either side; the first save may show “Awaiting approval” until you save the other side too.</p>

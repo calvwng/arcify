@@ -3,14 +3,21 @@ import { launchBrowserWithExtension } from './helpers/extension-helper.js';
 // Exercise the production bundle and real Chrome events, not a mocked API.
 describe('Upstream integration regressions', () => {
     let browser, extensionId, page;
-    beforeEach(async () => {
-        ({ browser, extensionId } = await launchBrowserWithExtension());
+    async function openOptions(options) {
+        const launch = await launchBrowserWithExtension(options);
+        ({ browser, extensionId } = launch);
         page = await browser.newPage();
         await page.goto(`chrome-extension://${extensionId}/options.html`);
+        return launch;
+    }
+    afterEach(async () => {
+        const current = browser;
+        browser = undefined;
+        await current?.close();
     });
-    afterEach(async () => { await browser?.close(); });
 
     test('rapid open-close-open renders one archive row and one set of controls', async () => {
+        await openOptions();
         await page.goto(`chrome-extension://${extensionId}/sidebar.html`);
         await page.bringToFront();
         const button = await page.waitForSelector('.space .sidebar-button', { visible: true });
@@ -43,6 +50,7 @@ describe('Upstream integration regressions', () => {
     });
 
     test('two synced groups settle without repeated native tab moves', async () => {
+        await openOptions();
         const ids = await page.evaluate(async () => {
             const request = async (action, extra = {}) => (await chrome.runtime.sendMessage({ type: 'spaceStore', action, ...extra })).spaces;
             const before = await request('get');
@@ -74,6 +82,7 @@ describe('Upstream integration regressions', () => {
     });
 
     test('cold store initialization restores duplicate URL ownership and metadata by window context', async () => {
+        const { coldStart } = await openOptions({ forColdStart: true });
         const setup = await page.evaluate(async () => {
             const request = async (action, extra = {}) => (await chrome.runtime.sendMessage({ type: 'spaceStore', action, ...extra })).spaces;
             const before = await request('get');
@@ -102,11 +111,18 @@ describe('Upstream integration regressions', () => {
             await chrome.storage.local.set({ spaceTabSnapshot: spaceTabSnapshot.reverse().map((t, i) => ({ ...t, tabId: -100 - i })) });
             await chrome.storage.session.clear();
         });
-        const cdp = await page.createCDPSession();
-        await cdp.send('ServiceWorker.enable');
-        await cdp.send('ServiceWorker.stopAllWorkers');
-        await cdp.detach();
-        const restored = await page.evaluate(async ({ a, b }) => {
+        // A pending checkpoint could overwrite the seed after its local row
+        // became visible. Check it read-only after stop, before the only wake.
+        const checkColdState = () => page.evaluate(async () => {
+            const [session, { spaceTabSnapshot }] = await Promise.all([
+                chrome.storage.session.get('spaceSession'), chrome.storage.local.get('spaceTabSnapshot')
+            ]);
+            if (Object.hasOwn(session, 'spaceSession') || !spaceTabSnapshot?.length
+                || !spaceTabSnapshot.every((t, i) => t.tabId === -100 - i)) {
+                throw Error('Cold restore seed changed before wake.');
+            }
+        });
+        const wake = () => page.evaluate(async ({ a, b }) => {
             const response = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' });
             if (!response.success) throw new Error(response.error);
             const metadata = await chrome.storage.local.get(['tabNameOverridesById', 'pinnedTabStatesById']);
@@ -115,6 +131,7 @@ describe('Upstream integration regressions', () => {
                 nameA: metadata.tabNameOverridesById[a], nameB: metadata.tabNameOverridesById[b],
                 bookmarkB: metadata.pinnedTabStatesById[b]?.bookmarkId };
         }, setup);
+        const restored = await coldStart(wake, checkColdState);
         expect(restored).toEqual({ ownerA: setup.spaceA, ownerB: setup.spaceB,
             nameA: 'A duplicate', nameB: 'B duplicate', bookmarkB: 'restore-favorite' });
     });

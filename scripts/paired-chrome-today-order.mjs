@@ -349,7 +349,7 @@ export async function exerciseTodayCreationOrder({ apiPage, nativeSidebar, pageF
         else await poll(read, value => value.snapshot.activeSpaceId === folder.spaceId && value.rendered.spaceId === folder.spaceId, 'native and authenticated fixture Space selected');
     };
     const option = async (key, value) => {
-        await ui(apiPage, `Set ${key} through real options`, async () => { await apiPage.waitForSelector(`#${key}`); if (await apiPage.$eval(`#${key}`, node => node.checked) !== value) await apiPage.click(`label.toggle-label[for="${key}"]`); });
+        await ui(apiPage, `Set ${key} through real options`, async () => { await apiPage.waitForSelector(key === 'syncTabGroups' ? '#syncTabGroups:not([disabled])' : `#${key}`); if (await apiPage.$eval(`#${key}`, node => node.checked) !== value) await apiPage.click(`label.toggle-label[for="${key}"]`); });
         await poll(() => apiPage.evaluate(key => chrome.storage.sync.get(key), key), state => (key === 'syncTabGroups' ? Boolean(state[key]) : state[key] !== false) === value, `${key} persisted`);
         if (native) { await apiPage.evaluate(async ({ id, windowId }) => { await chrome.tabs.update(id, { active: true }); await chrome.windows.update(windowId, { focused: true }); }, { id: sourceId || initial.tabs.find(tab => tab.windowId === windowId && tab.active).id, windowId }); await select(); }
     };

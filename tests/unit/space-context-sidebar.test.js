@@ -233,7 +233,7 @@ test('real sidebar custom emoji and icon-only setting preserve both projections 
         await onChanged.emit({ sidebarAppearance: { newValue: { hideSpaceNames } } }, 'local');
         assert.equal(document.documentElement.dataset.hideSpaceNames, String(hideSpaceNames));
         assert.equal(spaceChip('alpha'), chip); assert.equal(document.activeElement, name);
-        assert.match(chip.title, /^Alpha\n/); assert.equal(chip.getAttribute('aria-label'), 'Switch to space Alpha');
+        assert.equal(chip.title, ''); assert.match(chip.getAttribute('aria-description'), /^Alpha\n/); assert.equal(chip.getAttribute('aria-label'), 'Switch to space Alpha');
         assert.equal(chip.querySelector('.space-switcher-name').textContent, 'Alpha');
         assert.equal(name.value, 'Inline edit');
     }
