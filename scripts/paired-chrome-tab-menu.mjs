@@ -1,3 +1,4 @@
+import { armClosedRow } from './closed-row-witness.mjs';
 import { observeMenuOpenInput, finishMenuOpenInputObservation } from './paired-chrome-menu-input.mjs';
 /** CI-only real paired Chrome exercise. Importing this module never launches Chrome. */
 import assert from 'node:assert/strict';
@@ -427,8 +428,26 @@ export async function exerciseTabMenuActions({ apiPage, nativeSidebar, newTabPag
         ]) {
             const before = await read();
             const proof = await ui(sidebar.page, `Open ${action} with keyboard and inspect native accessibility`, async () => {
-                await sidebar.page.focus(editorOrigin);
-                assert(await sidebar.page.$eval(editorOrigin, node => document.activeElement === node));
+                const witness = await sidebar.page.evaluateHandle(armClosedRow, editorOrigin);
+                let observed;
+                try {
+                    await sidebar.page.focus(editorOrigin);
+                    observed = await sidebar.page.$eval(editorOrigin, (node, w) => {
+                        const exact = document.activeElement === node;
+                        return { exact, failure: w.stop(!exact, node) };
+                    }, witness);
+                    assert(observed.exact);
+                } catch (error) {
+                    try {
+                        const detail = observed?.failure ?? await witness.evaluate(w => w.stop(true, null));
+                        await checkpoint('closed-pin-focus-failure', { action, detail });
+                    } catch (observationError) {
+                        console.warn('Closed-pin focus witness unavailable', observationError.message);
+                    }
+                    throw error;
+                } finally {
+                    await witness.dispose().catch(() => {});
+                }
                 await sidebar.page.keyboard.down('Shift');
                 try { await sidebar.page.keyboard.press('F10'); } finally { await sidebar.page.keyboard.up('Shift'); }
                 await sidebar.page.waitForSelector('#tab-context-menu', { visible: true });
