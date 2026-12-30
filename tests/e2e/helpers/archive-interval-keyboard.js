@@ -68,10 +68,10 @@ export function assertArchiveIntervalKeyboardReceipt(before, draft, committed, e
 }
 
 /** Exactly one keyboard entry; no synthetic DOM assignment, fallback or retry. */
-export async function enterArchiveInterval(page, selector, expected, report = console.info) {
+export async function enterArchiveInterval(page, selector, expected, report = console.info, acquire = () => page.click(selector)) {
     let before, draft, committed, active = false, primary;
     try {
-        await page.click(selector); // genuine pointer focus, not script focus
+        await acquire(); // Default is the genuine pointer click used by existing callers.
         before = await page.evaluate(beginArchiveIntervalObservation, selector); active = true;
         await page.keyboard.down('Control');
         try { await page.keyboard.press('KeyA'); } finally { await page.keyboard.up('Control'); }

@@ -1,0 +1,40 @@
+name: Archive interval focus diagnostic
+
+on:
+  pull_request:
+    types: [synchronize]
+    branches: [main]
+    paths:
+      - '.github/workflows/archive-interval-focus-diagnostic.yml'
+      - 'tests/e2e/diagnostics/archive-interval-*'
+      - 'tests/e2e/helpers/archive-interval-keyboard.js'
+
+permissions:
+  contents: read
+
+jobs:
+  compare-focus:
+    if: github.repository == 'calvwng/arcify' && github.event.pull_request.number == 211 && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+      - run: npm ci
+      - run: npx puppeteer browsers install chrome
+      - run: npm run build
+      - name: Check the 64 reviewed release files
+        working-directory: dist
+        run: |
+          test "$(find . -type f | wc -l)" -eq 64
+          sha256sum --check ../tests/e2e/diagnostics/archive-interval-dist.sha256
+      - name: Compare pointer and Tab entry in two fresh profiles
+        run: node tests/e2e/diagnostics/archive-interval-focus.mjs
+        env:
+          CI: true
