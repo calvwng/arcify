@@ -316,7 +316,7 @@ export async function exerciseNativeTodaySplit({browser,apiPage,newTabPage,pageF
     const owned=[],pages=new Map(),evidence={capability,nonce,realMouseDrag:true,realKeyboardContext:true,nativeSplit:true,nativePanel:false,checkpoints:[]};
     let sidebar,primaryError;
     const checkpoint=async(phase,data)=>{evidence.checkpoints.push({phase,...data});await record(structuredClone(evidence));};
-    const option=async(key,value)=>{await ui(apiPage,`Set ${key} with visible options`,async()=>{if(await apiPage.$eval(`#${key}`,node=>node.checked)!==value)await apiPage.click(`label.toggle-label[for="${key}"]`);});await poll(()=>apiPage.evaluate(key=>chrome.storage.sync.get(key),key),data=>(key==='syncTabGroups'?Boolean(data[key]):data[key]!==false)===value,`${key} saved`);};
+    const option=async(key,value)=>{await ui(apiPage,`Set ${key} with visible options`,async()=>{if(key==='syncTabGroups')await apiPage.waitForSelector('#syncTabGroups:not([disabled])');if(await apiPage.$eval(`#${key}`,node=>node.checked)!==value)await apiPage.click(`label.toggle-label[for="${key}"]`);});await poll(()=>apiPage.evaluate(key=>chrome.storage.sync.get(key),key),data=>(key==='syncTabGroups'?Boolean(data[key]):data[key]!==false)===value,`${key} saved`);};
     const read=async()=>{
         const state=await apiPage.evaluate(async()=>{const data=await chrome.storage.local.get(['spaces','pinnedTabStatesById','persistentFavorites']);const session=await chrome.storage.session.get(['spaceGroupProjection','spaceGroupSplitDeferrals']);return {
             groups:await chrome.tabGroups.query({}),projection:session.spaceGroupProjection||{},deferrals:session.spaceGroupSplitDeferrals||[],

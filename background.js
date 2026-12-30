@@ -1,8 +1,10 @@
+import { switchToSpaceSlot } from './space-shortcuts.js';
 import { registerSplitPinMessages } from './split-pins.js';
 import { registerGeneralUndoMessages } from './general-undo.js';
 import { registerSavedSplitMessages } from './saved-splits.js';
 import { registerSelectedTabClose } from './selected-tab-close.js';
 import { registerPeek } from './peek.js';
+import { registerGroupObservation } from './group-projection-observation.js';
 import { registerRecoveryObservation } from './recovery-observation.js';
 import { registerSelectedRecoveryDiagnostics } from './selected-recovery-diagnostics.js';
 import { selectedRecoveryDiagnosticsEnabled } from './recovery-diagnostics-config.js';
@@ -40,10 +42,11 @@ import { enqueueBookmarkOperation } from './bookmark-writer.js';
 import { registerTodayFolderMessages } from './today-folder-store.js';
 import { registerTodayMoveMessages } from './today-move-store.js';
 import { registerSavedMoveMessages } from './saved-move-store.js';
+import { registerSidebarPinOpen } from './sidebar-pin-open.js';
 import { registerTabMenuMessages } from './tab-menu-actions.js';
 import { registerMoveTabWindowMessages } from './move-tab-new-window.js';
 import { registerTodaySplitMessages } from './today-split-action.js';
-import { createNativeSplitWriteGuard } from './native-split-safety.js';
+import { createNativeSplitWriteGuard, hasNativeSplit } from './native-split-safety.js';
 import { createLittleArcWindowGeometry } from './little-arc-window-geometry.js';
 import {registerDimmingPreferences} from './little-arc-dimming-preferences.js';
 import { createTransientWindowStore } from './transient-window-store.js';
@@ -78,6 +81,7 @@ registerGeneralUndoMessages(spaceStore);
 registerTodayRecoveryMessages(spaceStore);
 registerSavedMoveMessages(spaceStore);
 registerTabMenuMessages(spaceStore);
+registerSidebarPinOpen(spaceStore);
 registerSelectedTabClose(spaceStore);
 registerTodaySplitMessages(spaceStore);
 registerSavedSplitMessages(spaceStore);
@@ -89,6 +93,7 @@ registerFavoriteMessages(favoriteStore);
 registerMoveTabWindowMessages(spaceStore, favoriteStore);
 const spotlightInvalidation = registerSpotlightBridge(spaceStore);
 registerRecoveryObservation(spaceStore, chrome, summarizeRecoveryObservation);
+registerGroupObservation(spaceStore, chrome);
 if (selectedRecoveryDiagnosticsEnabled) registerSelectedRecoveryDiagnostics(spaceStore, chrome);
 registerBookmarkListeners(() => spotlightInvalidation.invalidateAll());
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -130,7 +135,9 @@ import { copyCurrentTabUrlWithFallback } from './url-copy.js';
 import { projectLiveTabTitles } from './tab-title-projection.js';
 
 const AUTO_ARCHIVE_ALARM_NAME = 'autoArchiveTabsAlarm';
-const TAB_ACTIVITY_STORAGE_KEY = 'tabLastActivity'; // Key to store timestamps
+// Chrome tab IDs are unique only within a browser session. A durable numeric-ID
+// map must never authorize an automatic close after a restart.
+const TAB_ACTIVITY_STORAGE_KEY = 'tabLastActivitySessionV1';
 const ONBOARDING_VERSION_KEY = 'onboardingVersion';
 
 // Helper to handle async message responses with consistent error handling
@@ -174,7 +181,13 @@ chrome.runtime.onMessage.addListener(function (request, sender, sendResponse) {
     }
 });
 
-chrome.commands.onCommand.addListener(async function (command) {
+chrome.commands.onCommand.addListener(async function (command, tab) {
+    const directSpace = /^goToSpace([1-5])$/.exec(command);
+    if (directSpace) {
+        try { await switchToSpaceSlot(spaceStore, Number(directSpace[1]), tab); }
+        catch (error) { Logger.warn('Space shortcut could not finish:', error.message); }
+        return;
+    }
     if (command === "quickPinToggle") {
         // Send a message to the sidebar
         chrome.runtime.sendMessage({ command: "quickPinToggle" });
@@ -199,55 +212,99 @@ chrome.commands.onCommand.addListener(async function (command) {
     }
 });
 
-// --- Helper: Update Last Activity Timestamp ---
-async function updateTabLastActivity(tabId) {
-    if (!tabId) return;
-    try {
-        const tab = await chrome.tabs.get(tabId);
-        if (tab.incognito) return;
-        const result = await chrome.storage.local.get(TAB_ACTIVITY_STORAGE_KEY);
-        const activityData = result[TAB_ACTIVITY_STORAGE_KEY] || {};
-        activityData[tabId] = Date.now();
-        // Optional: Prune old entries if the storage grows too large
-        await chrome.storage.local.set({ [TAB_ACTIVITY_STORAGE_KEY]: activityData });
-    } catch (error) {
-        Logger.error("Error updating tab activity:", error);
-    }
+// One worker owns this session-scoped whole-map key. Serialize read/modify/write so a
+// baseline or a different tab's activation cannot overwrite a more recent visit.
+let activityWrites = Promise.resolve();
+const idleGuards = new Set();
+const validActivity = value => Number.isFinite(value) && value > 0;
+function isPastIdleInterval(tab, recorded, minutes, now) {
+    // Native lastAccessed, when available, can only protect a tab, not make an
+    // unobserved one eligible. Keep the existing strict threshold.
+    const native = validActivity(tab.lastAccessed) ? tab.lastAccessed : 0;
+    return validActivity(recorded) && Number.isFinite(minutes) && minutes > 0
+        && now - Math.max(recorded, native) > minutes * 60_000;
 }
 
-// --- Helper: Remove Activity Timestamp ---
-async function removeTabLastActivity(tabId) {
-    if (!tabId) return;
-    try {
-        const result = await chrome.storage.local.get(TAB_ACTIVITY_STORAGE_KEY);
-        const activityData = result[TAB_ACTIVITY_STORAGE_KEY] || {};
-        delete activityData[tabId];
-        await chrome.storage.local.set({ [TAB_ACTIVITY_STORAGE_KEY]: activityData });
-    } catch (error) {
-        Logger.error("Error removing tab activity:", error);
-    }
+function changeTabActivity(change, canRead) {
+    activityWrites = activityWrites.then(async () => {
+        if (canRead && !await canRead()) return;
+        const activity = (await chrome.storage.session.get(TAB_ACTIVITY_STORAGE_KEY))[TAB_ACTIVITY_STORAGE_KEY] || {};
+        if (await change(activity)) await chrome.storage.session.set({ [TAB_ACTIVITY_STORAGE_KEY]: activity });
+    }).catch(error => Logger.error('Error updating tab activity:', error));
+    return activityWrites;
 }
 
+function updateTabLastActivity(tabId) {
+    if (!tabId) return;
+    // Synchronous: a quick visit followed by a switch away still cancels a
+    // pending automatic close, even before its storage write finishes.
+    for (const guard of idleGuards) if (guard.tabId === tabId) guard.changed = true;
+    return changeTabActivity(activity => {
+        activity[tabId] = Date.now();
+        return true;
+    }, async () => {
+        let tab;
+        try { tab = await chrome.tabs.get(tabId); } catch { return false; }
+        return tab && !tab.incognito;
+    });
+}
+
+function removeTabLastActivity(tabId) {
+    if (!tabId) return;
+    return changeTabActivity(activity => {
+        if (!Object.hasOwn(activity, tabId)) return false;
+        delete activity[tabId];
+        return true;
+    });
+}
+
+function seedUnseenActivity(ids) {
+    if (!ids.size) return;
+    return changeTabActivity(async activity => {
+        // Recheck membership without an extra storage write for each restored
+        // tab. A concurrent activation wins; never reset an established clock.
+        const tabs = await chrome.tabs.query({ pinned: false });
+        const now = Date.now();
+        let changed = false;
+        for (const tab of tabs) {
+            if (ids.has(tab.id) && !tab.incognito && !isStartupLauncherTab(tab)
+                && !spaceStore.isTransientTab(tab) && !validActivity(activity[tab.id])) {
+                activity[tab.id] = now;
+                changed = true;
+            }
+        }
+        return changed;
+    });
+}
 
 // --- Alarm Creation ---
-async function setupAutoArchiveAlarm() {
-    try {
-        const settings = await Utils.getSettings();
-        if (settings.autoArchiveEnabled && settings.autoArchiveIdleMinutes > 0) {
-            // Create the alarm to fire periodically
-            // Note: Chrome alarms are not exact, they fire *at least* this often.
-            // Minimum period is 1 minute.
-            const period = Math.max(1, settings.autoArchiveIdleMinutes / 2); // Check more frequently than the idle time
-            await chrome.alarms.create(AUTO_ARCHIVE_ALARM_NAME, {
-                periodInMinutes: period
-            });
-        } else {
-            // If disabled, clear any existing alarm
-            await chrome.alarms.clear(AUTO_ARCHIVE_ALARM_NAME);
+// Reconcile only the single named scheduler. A settings event arriving while a
+// prior read or native alarm operation is pending must leave the newest observed
+// configuration in effect, not race a captured older create/clear.
+let alarmRequestRevision = 0;
+let alarmReconcileTail = Promise.resolve();
+function setupAutoArchiveAlarm() {
+    const revision = ++alarmRequestRevision;
+    const reconcile = async () => {
+        try {
+            if (revision !== alarmRequestRevision) return;
+            const settings = await Utils.getSettings();
+            if (revision !== alarmRequestRevision) return;
+            if (settings.autoArchiveEnabled && settings.autoArchiveIdleMinutes > 0) {
+                const period = Math.max(1, settings.autoArchiveIdleMinutes / 2);
+                await chrome.alarms.create(AUTO_ARCHIVE_ALARM_NAME, { periodInMinutes: period });
+            } else {
+                await chrome.alarms.clear(AUTO_ARCHIVE_ALARM_NAME);
+            }
+        } catch (error) {
+            Logger.error("Error setting up auto-archive alarm:", error);
         }
-    } catch (error) {
-        Logger.error("Error setting up auto-archive alarm:", error);
-    }
+    };
+    // Do not delay or replay editor writes, or change the archive-close fence.
+    // Only the worker's own create/clear operations serialize; a later request
+    // rereads current settings after the earlier native operation settles.
+    alarmReconcileTail = alarmReconcileTail.then(reconcile, reconcile);
+    return alarmReconcileTail;
 }
 
 // --- Alarm Listener ---
@@ -264,11 +321,10 @@ async function runAutoArchiveCheck() {
         return;
     }
 
-    const idleThresholdMillis = settings.autoArchiveIdleMinutes * 60 * 1000;
     const now = Date.now();
 
     try {
-        const activityResult = await chrome.storage.local.get(TAB_ACTIVITY_STORAGE_KEY);
+        const activityResult = await chrome.storage.session.get(TAB_ACTIVITY_STORAGE_KEY);
         const tabActivity = activityResult[TAB_ACTIVITY_STORAGE_KEY] || {};
 
         // --- Build the protected favorite set from the durable Arcify bookmark tree ---
@@ -302,6 +358,7 @@ async function runAutoArchiveCheck() {
         // Get all non-pinned tabs across all windows
         const tabs = await chrome.tabs.query({ pinned: false });
         const tabsToArchive = [];
+        const unseen = new Set();
 
         for (const tab of tabs) {
             if (tab.incognito || isStartupLauncherTab(tab) || spaceStore.isTransientTab(tab)) continue;
@@ -321,19 +378,14 @@ async function runAutoArchiveCheck() {
 
             const lastActivity = tabActivity[tab.id];
 
-            // If we have no record, or it's older than the threshold, mark for archiving
-            // We assume tabs without a record haven't been active since tracking started or last check
-            if (!lastActivity || (now - lastActivity > idleThresholdMillis)) {
-                // Check if tab still exists before archiving
-                try {
-                    await chrome.tabs.get(tab.id); // Throws error if tab closed
-                    tabsToArchive.push(tab);
-                } catch (e) {
-                    await removeTabLastActivity(tab.id); // Clean up record for closed tab
-                }
-            }
+            if (!validActivity(lastActivity)) unseen.add(tab.id);
+            // A native split is browser-owned. Sending a known split to the
+            // writer rejects the entire sweep, starving unrelated Today tabs.
+            // Leave an unsettled native destination alone for the same reason.
+            else if (!hasNativeSplit(tab) && (!tab.pendingUrl || tab.pendingUrl === tab.url)
+                && isPastIdleInterval(tab, lastActivity, settings.autoArchiveIdleMinutes, now)) tabsToArchive.push(tab);
         }
-
+        await seedUnseenActivity(unseen);
 
         for (const tab of tabsToArchive) {
             await spaceStore.run(async () => {
@@ -341,13 +393,24 @@ async function runAutoArchiveCheck() {
                 try { current = await chrome.tabs.get(tab.id); } catch { return; }
                 const spaceId = ownerOf(spaceStore.spaces, current.id)?.id;
                 const currentProtectedIds = new Set(spaceStore.spaces.flatMap(space => space.spaceBookmarks));
-                if (!spaceId || current.windowId !== tab.windowId || current.incognito || current.active || current.audible
+                if (!spaceId || current.windowId !== tab.windowId || current.incognito || current.active || current.audible || hasNativeSplit(current)
+                    || current.pendingUrl && current.pendingUrl !== current.url
                     || isStartupLauncherTab(current) || spaceStore.isGlobalTab(current) || spaceStore.isTransientTab(current)
                     || isProtectedFavorite(current, currentProtectedIds, await Utils.getPinnedTabStates(), protectedUrlKeys, favoriteStore)) return;
                 const space = spaceStore.spaces.find(space => space.id === spaceId);
-                await spaceStore.archiveStore.archiveUnlocked({ tabId: current.id, windowId: current.windowId,
-                    spaceId, bookmarkFolderId: space.bookmarkFolderId, url: current.url }, { automatic: true, protectedUrlKeys });
-                await removeTabLastActivity(current.id);
+                const guard = { tabId: current.id, changed: false };
+                idleGuards.add(guard);
+                try {
+                    await activityWrites;
+                    const [latest, stored] = await Promise.all([Utils.getSettings(), chrome.storage.session.get(TAB_ACTIVITY_STORAGE_KEY)]);
+                    const recorded = stored[TAB_ACTIVITY_STORAGE_KEY]?.[current.id];
+                    const isStillIdle = live => !guard.changed && latest.autoArchiveEnabled
+                        && isPastIdleInterval(live, recorded, latest.autoArchiveIdleMinutes, Date.now());
+                    if (!isStillIdle(current)) return;
+                    await spaceStore.archiveStore.archiveUnlocked({ tabId: current.id, windowId: current.windowId,
+                        spaceId, bookmarkFolderId: space.bookmarkFolderId, url: current.url }, { automatic: true, protectedUrlKeys, isStillIdle });
+                    // Successful native closure already triggers tabs.onRemoved.
+                } finally { idleGuards.delete(guard); }
             });
         }
 
@@ -361,8 +424,7 @@ async function runAutoArchiveCheck() {
 // Run setup when the extension is installed or updated
 chrome.runtime.onInstalled.addListener(() => {
     setupAutoArchiveAlarm();
-    // Initialize activity for all existing tabs? Maybe too much overhead.
-    // Better to let the alarm handle it over time.
+    // An enabled alarm establishes missing baselines on its first observation.
 });
 
 // Run setup when Chrome starts
@@ -379,9 +441,11 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
         setupAutoArchiveAlarm(); // Re-create or clear the alarm based on new settings
     }
 
-    // Clean up activity data if a tab is removed
-    if (areaName === 'local' && TAB_ACTIVITY_STORAGE_KEY in changes) {
-        // This might be less reliable than using tab removal events
+    // Revoke only affected work before its next archive write/native close.
+    const activity = areaName === 'session' && changes[TAB_ACTIVITY_STORAGE_KEY];
+    for (const guard of idleGuards) {
+        if ((settingsChanged && (areaName === 'sync' || areaName === 'local'))
+            || (activity && activity.oldValue?.[guard.tabId] !== activity.newValue?.[guard.tabId])) guard.changed = true;
     }
 });
 
@@ -443,12 +507,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     } else if (message.action === 'getRecentTabs') {
         return handleAsyncMessage(async () => {
             const tabs = await spaceStore.run(async () => projectLiveTabTitles((await chrome.tabs.query({})).filter(tab => !tab.incognito), spaceStore.spaces));
-            const storage = await chrome.storage.local.get([TAB_ACTIVITY_STORAGE_KEY]);
+            const storage = await chrome.storage.session.get([TAB_ACTIVITY_STORAGE_KEY]);
             const activityData = storage[TAB_ACTIVITY_STORAGE_KEY] || {};
 
             const tabsWithActivity = tabs
                 .filter(tab => tab.url && tab.title && !isStartupLauncherTab(tab))
-                .map(tab => ({ ...tab, lastActivity: activityData[tab.id] || 0 }))
+                .map(tab => ({ ...tab, lastActivity: Math.max(validActivity(activityData[tab.id]) ? activityData[tab.id] : 0, validActivity(tab.lastAccessed) ? tab.lastAccessed : 0) }))
                 .sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0))
                 .slice(0, message.limit || 5);
 

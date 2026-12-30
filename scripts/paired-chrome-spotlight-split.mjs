@@ -118,7 +118,7 @@ export async function exerciseSpotlightSplit({ browser, observePage, apiPage, sp
     const local = async message => { const result = await apiPage.evaluate(message => chrome.runtime.sendMessage({ type: 'spaceStore', ...message }), message); assert.equal(result.success, true, JSON.stringify(result)); };
     const settle = () => local({ action: 'get' });
     const setting = async value => {
-        await ui(apiPage, 'Set group sync for isolated Spotlight Split acceptance', async () => { if (await apiPage.$eval('#syncTabGroups', node => node.checked) !== value) await apiPage.click('label.toggle-label[for="syncTabGroups"]'); });
+        await ui(apiPage, 'Set group sync for isolated Spotlight Split acceptance', async () => { await apiPage.waitForSelector('#syncTabGroups:not([disabled])'); if (await apiPage.$eval('#syncTabGroups', node => node.checked) !== value) await apiPage.click('label.toggle-label[for="syncTabGroups"]'); });
         await poll(() => apiPage.evaluate(() => chrome.storage.sync.get('syncTabGroups')), state => Boolean(state.syncTabGroups) === value, 'group sync fixture setting'); await settle();
     };
     const read = async () => {

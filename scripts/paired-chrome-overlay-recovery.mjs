@@ -408,6 +408,25 @@ export function assertColdRecoveryWake({ old, replacement, lifecycle, inputBound
     return replacement;
 }
 
+// Puppeteer's target cache can still contain the just-terminated wrapper even
+// after Chrome's raw target inventory proves it gone. Do not evaluate or attach
+// the old wrapper when waiting for the command-created worker.
+export async function selectColdRecoveryWorker({ browser, terminatedTarget, old, observeReplacementWorker }) {
+    assert(terminatedTarget && terminatedTarget.type() === 'service_worker' && terminatedTarget.url() === old.url,
+        'Cold proof must carry the exact terminated Puppeteer target');
+    const target = await browser.waitForTarget(candidate => candidate !== terminatedTarget
+        && candidate.type() === 'service_worker' && candidate.url() === old.url);
+    // Reuse the required network observer's CDP session: bind the selected
+    // wrapper to a fresh raw target ID before evaluating its extension bindings.
+    const network = await observeReplacementWorker(target);
+    const { targetInfo } = await network.send('Target.getTargetInfo');
+    assert.equal(targetInfo.type, 'service_worker');
+    assert.equal(targetInfo.url, old.url);
+    assert(typeof targetInfo.targetId === 'string' && targetInfo.targetId && targetInfo.targetId !== old.targetId,
+        'The selected Puppeteer wrapper must identify a different raw worker');
+    return { target, targetInfo };
+}
+
 /** Focus, source snapshots and the read-only native probe are prepared BEFORE stop.
  * Between the stop and the one native send there is only a raw target-absence read.
  */
@@ -436,18 +455,21 @@ export async function exerciseColdOverlayCommand({ browser, page, sourceTab, arc
             assertRecoveryWindowsUnchanged(evidence.windowsBefore, evidence.windowsBefore, sourceTab.windowId);
             await record({ phase: 'cold-overlay-before-stop', ...evidence });
         });
-        evidence.stopped = await stopSpotlightWorker();
+        const stopped = await stopSpotlightWorker();
+        // Keep the live Puppeteer wrapper in memory, never in the evidence JSON.
+        evidence.stopped = { observations: stopped.observations };
         const old = assertRecoveryWorkerStopped(evidence.stopped, spotlightId);
         evidence.targetsBeforeInput = (await cdp.send('Target.getTargets')).targetInfos;
         assert(!evidence.targetsBeforeInput.some(target => target.type === 'service_worker' && target.url === old.url), 'No worker may exist at the final native-send boundary');
         evidence.inputBoundary = Date.now();
         // No ui/focus, page/peer evaluation, status request, probe or await here.
         evidence.native = await sendOneNativeSpotlightCommand(probe);
-        const target = await browser.waitForTarget(target => target.type() === 'service_worker' && target.url() === old.url);
-        await observeReplacementWorker(target);
-        const worker = await target.worker(); evidence.identity = assertRecoveryManifest(await waitForExtensionWorkerIdentity(worker, spotlightId));
+        const selected = await selectColdRecoveryWorker({ browser, terminatedTarget: stopped.terminatedTarget, old, observeReplacementWorker });
+        evidence.selectedTarget = selected.targetInfo;
+        const worker = await selected.target.worker(); evidence.identity = assertRecoveryManifest(await waitForExtensionWorkerIdentity(worker, spotlightId));
         const raw = (await cdp.send('Target.getTargets')).targetInfos.filter(target => target.type === 'service_worker' && target.url === old.url);
         assert.equal(raw.length, 1);
+        assert.equal(raw[0].targetId, selected.targetInfo.targetId, 'The evaluated worker and raw replacement must be the same target');
         evidence.replacement = assertColdRecoveryWake({ old, replacement: raw[0], lifecycle: evidence.lifecycle, inputBoundary: evidence.inputBoundary, native: evidence.native });
         evidence.after = await poll(read, state => state.host.open === true, 'cold-worker command opens the existing receiver');
         assertRecoverySourceUnchanged(original, evidence.after); assertRecoveredOverlay(evidence.after.host, spotlightId);

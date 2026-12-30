@@ -28,7 +28,7 @@ for (const [name, change] of Object.entries({ missingId: f => delete f.control.i
 }
 
 const visible = () => ({ exists: true, wrapperVisible: true, wrapperHidden: false, wrapperHeight: 75, contentY: 250,
-    dismissVisible: true, dismissTag: 'BUTTON', dismissDisabled: false, dismissName: 'Dismiss Favorites message',
+    dismissVisible: true, dismissTag: 'BUTTON', dismissDisabled: false, dismissName: 'Dismiss sidebar message', dismissTitle: 'Dismiss sidebar message',
     text: '7 completed, 0 failed, 0 not attempted, 1 skipped.', role: 'status', live: 'polite', atomic: 'true',
     operation: 8, busy: 'false', selected: ['a', 'b', 'c'], focusOnFirstFavorite: false });
 const dismissed = () => ({ ...visible(), wrapperVisible: false, wrapperHidden: true, wrapperHeight: 0, contentY: 159,
@@ -39,7 +39,8 @@ test('dismissal requires a visible accessible final result and reclaimed actual 
 });
 for (const [label, mutate] of Object.entries({ missing: s => s.exists = false, hidden: s => s.wrapperVisible = false,
     noButton: s => s.dismissTag = 'DIV', hiddenDismiss: s => s.dismissVisible = false, disabled: s => s.dismissDisabled = true,
-    unnamed: s => s.dismissName = '', noResult: s => s.text = '', noRole: s => s.role = null,
+    unnamed: s => s.dismissName = '', favoritesOnlyName: s => s.dismissName = 'Dismiss Favorites message',
+    staleTooltip: s => s.dismissTitle = 'Dismiss Favorites message', noResult: s => s.text = '', noRole: s => s.role = null,
     silent: s => s.live = null, nonAtomic: s => s.atomic = 'false', pending: s => s.busy = 'true', zeroHeight: s => s.wrapperHeight = 0
 })) test(`result visibility rejects ${label}`, () => { const state = visible(); mutate(state); assert.throws(() => assertFavoritesResultVisible(state)); });
 for (const [label, mutate] of Object.entries({ visible: s => s.wrapperVisible = true, notHidden: s => s.wrapperHidden = false,

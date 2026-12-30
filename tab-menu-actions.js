@@ -5,10 +5,11 @@ import { readTodayOrderInverted } from './today-order.js';
 import { isStartupLauncherTab } from './startup-launcher-tab.js';
 import { Utils } from './utils.js';
 import { assertNotNativeSplit } from './native-split-safety.js';
+import { readSavedPinUrl } from './saved-pin-copy.js';
 import { removeSavedSpacePin } from './space-pin-actions.js';
-import { canOpenSavedAddress } from './pinned-return-url.js';
+import { canUseSavedPinAddress } from './pinned-return-url.js';
 
-const ACTIONS = new Set(['describe', 'rename', 'editUrl', 'copyLink', 'mute', 'duplicate', 'removePin', 'openSavedAddress']);
+const ACTIONS = new Set(['describe', 'rename', 'editUrl', 'copyLink', 'copySavedUrl', 'mute', 'duplicate', 'removePin', 'openSavedAddress']);
 const id = value => typeof value === 'string' && value.length > 0 && value.length <= 256;
 const integer = value => Number.isSafeInteger(value) && value > 0;
 const stale = () => new Error('This tab or pin changed. Reopen its menu and try again.');
@@ -24,6 +25,13 @@ export function normalizeTabMenuUrl(value) {
 // All menu writes share the authoritative SpaceStore queue. No URL matching,
 // selected-tab lookup, or active-tab fallback can stand in for the clicked ID.
 export function runTabMenuAction(store, request) {
+    if (request?.action === 'copySavedUrl') {
+        // SpaceStore.run performs restore/Favorite housekeeping. Waiting on its
+        // existing queue preserves ownership ordering without starting any work.
+        const pending = store.chain.then(() => runTabMenuActionCore(store, request));
+        store.chain = pending.catch(() => {});
+        return pending;
+    }
     return store.run(() => runTabMenuActionCore(store, request));
 }
 
@@ -42,6 +50,7 @@ export async function runTabMenuActionCore(store, request, { beforeWrite = null,
         request.type !== undefined && request.type !== 'tabMenuAction' || request.tabId !== undefined && !integer(request.tabId) || request.bookmarkId !== undefined && !id(request.bookmarkId) ||
         request.parentId !== undefined && !id(request.parentId) || !request.tabId && !request.bookmarkId) throw new Error('Invalid tab action.');
     const { action, windowId, spaceId, bookmarkId, tabId } = request;
+    if (action === 'copySavedUrl') return readSavedPinUrl(store, request);
     checkTransient();
     if (['rename', 'editUrl'].includes(action) && (!request.expected || typeof request.expected !== 'object' || Array.isArray(request.expected))) throw stale();
     if (action === 'rename' && (typeof request.value !== 'string' || request.value.trim().length > 256 || /[\u0000-\u001f\u007f]/.test(request.value))) throw new Error('Use a name of up to 256 characters without control characters.');
@@ -78,7 +87,9 @@ export async function runTabMenuActionCore(store, request, { beforeWrite = null,
         }
         const expected = bookmark ? { title: bookmark.title, url: bookmark.url, parentId: bookmark.parentId }
             : { url: tab.url || tab.pendingUrl || '', alias: aliases[tabId]?.name || '' };
-        if (['rename', 'editUrl'].includes(action) && JSON.stringify(request.expected) !== JSON.stringify(expected)) throw stale();
+        if (['rename', 'editUrl'].includes(action) && (Object.keys(request.expected).length !== Object.keys(expected).length ||
+            Object.keys(expected).some(key => !Object.hasOwn(request.expected, key) ||
+                request.expected[key] !== expected[key]))) throw stale();
         getSpace();
         return { space, bookmark, tab, binding, expected, title: bookmark?.title || aliases[tabId]?.name || tab?.title || '', url: bookmark?.url || tab?.url || tab?.pendingUrl || '', muted: Boolean(tab?.mutedInfo?.muted) };
     }
@@ -143,7 +154,7 @@ export async function runTabMenuActionCore(store, request, { beforeWrite = null,
             if (!tab || !bookmark || tab.discarded === true || tab.status !== 'complete' || tab.pendingUrl !== undefined ||
                 !expected || typeof expected !== 'object' || Array.isArray(expected) ||
                 Object.keys(expected).length !== 2 || expected.currentUrl !== tab.url || expected.savedUrl !== bookmark.url ||
-                binding?.pinnedUrl !== bookmark.url || !canOpenSavedAddress(tab.url, bookmark.url)) throw stale();
+                binding?.pinnedUrl !== bookmark.url || !canUseSavedPinAddress(tab.url, bookmark.url)) throw stale();
             assertNotNativeSplit(tab);
         };
         check(target);
@@ -238,6 +249,11 @@ export function registerTabMenuMessages(store) {
         if (sender?.id !== chrome.runtime.id || sender.url && !sender.url.startsWith(ownUrl) ||
             sender.origin && sender.origin !== ownUrl.replace(/\/$/, '') || sender.tab && sender.tab.windowId !== message.windowId) {
             respond({ success: false, error: 'Invalid tab menu sender.' }); return;
+        }
+        if (message.action === 'copySavedUrl' && (sender.url !== chrome.runtime.getURL('sidebar.html') ||
+            sender.frameId !== undefined && sender.frameId !== 0 || sender.documentLifecycle !== undefined && sender.documentLifecycle !== 'active' ||
+            sender.tab?.incognito === true)) {
+            respond({ success:false, error:'Invalid tab menu sender.' }); return false;
         }
         runTabMenuAction(store, message).then(result => respond({ success: true, ...result }), error => respond({ success: false, error: error.message }));
         return true;

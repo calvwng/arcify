@@ -1,6 +1,9 @@
 /** Fixture-only readiness for a Space chip rebuilt by a pending sidebar render. */
 import assert from 'node:assert/strict';
 
+const SCROLL_DETACHED_ERROR = 'Node is detached from document';
+const PRE_INPUT_SCROLL = /^Error: Node is detached from document\n    at CdpElementHandle\.assertConnectedElement \(([^)\n]*\/puppeteer-core\/lib\/puppeteer)\/api\/ElementHandle\.js:\d+:\d+\)\n    at async CdpElementHandle\.scrollIntoView \(\1\/cdp\/ElementHandle\.js:\d+:\d+\)\n    at async CdpElementHandle\.<anonymous> \(\1\/api\/ElementHandle\.js:\d+:\d+\)(?:\n|$)/;
+
 const CLICKABLE_ERROR = 'Node is either not clickable or not an Element';
 const PRE_INPUT_POINT = /^Error: Node is either not clickable or not an Element\n    at CdpElementHandle\.clickablePoint \(([^)\n]*\/puppeteer-core\/lib\/puppeteer\/api\/ElementHandle\.js):\d+:\d+\)\n    at async CdpElementHandle\.<anonymous> \(\1:\d+:\d+\)(?:\n|$)/;
 
@@ -28,10 +31,15 @@ const visible = chip => chip?.connected && !chip.disabled && chip.display !== 'n
 const currentReady = (state, spaceId) => state.visibility === 'visible' && state.focused === true && state.currentCount === 1
     && exact(state.current, spaceId) && visible(state.current);
 
+const detachedWithReadyReplacement = (state, spaceId) => exact(state.source, spaceId) && state.source.connected === false
+    && state.sourceIsCurrent === false && currentReady(state, spaceId);
+
 /**
- * Only a locked-driver clickablePoint failure plus positive retained/current DOM
- * proof permits one fresh lookup. All measurement precedes the sole mouse call;
- * dispatch, observation and cleanup errors can never replay a possible mutation.
+ * One shared fresh-lookup budget requires positive retained/current DOM proof
+ * before measurement, or after an exact locked-driver pre-input scrollIntoView
+ * or clickablePoint failure.
+ * All measurement precedes the sole mouse call; dispatch, observation and
+ * cleanup errors can never replay a possible mutation.
  */
 export async function clickExactSpaceChip(page, spaceId, record = async () => {}) {
     assert.equal(typeof spaceId, 'string'); assert(spaceId.length > 0);
@@ -48,9 +56,41 @@ export async function clickExactSpaceChip(page, spaceId, record = async () => {}
             element = await page.waitForSelector(selector);
             assert(element, 'Exact Space chip must exist before input');
             const before = await observe('before-measurement');
-            assert(currentReady(before, spaceId) && before.sourceIsCurrent && exact(before.source, spaceId),
+            if (attempt === 0 && detachedWithReadyReplacement(before, spaceId)) {
+                // The retained handle was already detached before any scroll or
+                // geometry/action call. Only the exact current ready replacement
+                // permits using the existing one-lookup budget.
+                evidence.observations.at(-1).preInputVerified = true;
+                evidence.observations.at(-1).reacquisition = 'detached-before-measurement';
+                await element.dispose(); element = null;
+                continue;
+            }
+            assert(currentReady(before, spaceId) && before.sourceIsCurrent === true && exact(before.source, spaceId) && visible(before.source),
                 'Exact Space chip must be uniquely connected and visible before input');
-            await element.scrollIntoView();
+            try { await element.scrollIntoView(); }
+            catch (error) {
+                const stack = typeof error.stack === 'string' ? error.stack : '';
+                const preInput = error.message === SCROLL_DETACHED_ERROR && PRE_INPUT_SCROLL.test(stack)
+                    && !/Input\.dispatch|Mouse\.click|mouse\.click|CdpMouse/.test(stack);
+                if (!preInput) throw error;
+                // This specific stack failed the driver's connected-element
+                // assertion before the native point/mouse action. Still need
+                // affirmative evidence from the retained and exact new chip.
+                let after;
+                try { after = await observe('scroll-failed'); }
+                catch (observationError) {
+                    evidence.observations.push({ phase: 'scroll-failed-observation-unavailable',
+                        preInputVerified: true, error: { message: error.message, stack },
+                        observationError: observationError.message });
+                    throw error;
+                }
+                evidence.observations.at(-1).error = { message: error.message, stack };
+                evidence.observations.at(-1).preInputVerified = true;
+                if (!detachedWithReadyReplacement(after, spaceId) || attempt !== 0) throw error;
+                evidence.observations.at(-1).reacquisition = 'detached-after-pre-input-scroll-failure';
+                await element.dispose(); element = null;
+                continue;
+            }
             let point;
             try { point = await element.clickablePoint(); }
             catch (error) {
@@ -61,9 +101,8 @@ export async function clickExactSpaceChip(page, spaceId, record = async () => {}
                 const after = await observe('clickable-point-failed');
                 evidence.observations.at(-1).error = { message: error.message, stack };
                 evidence.observations.at(-1).preInputVerified = true;
-                const replaced = exact(after.source, spaceId) && after.source.connected === false
-                    && after.sourceIsCurrent === false && currentReady(after, spaceId);
-                if (!replaced || attempt !== 0) throw error;
+                if (!detachedWithReadyReplacement(after, spaceId) || attempt !== 0) throw error;
+                evidence.observations.at(-1).reacquisition = 'detached-after-pre-input-point-failure';
                 await element.dispose(); element = null;
                 continue;
             }

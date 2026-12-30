@@ -661,3 +661,133 @@ test('runtime pin opening waits for a never-rendered hidden Space and rejects su
         assert.equal(calls[0].spaceId, 'hidden-pin'); assert.equal(calls[0].bookmark.bookmarkId, 'pin-hidden-pin'); assert(calls[0].connected);
     } finally { BookmarkUtils.openBookmarkAsTab = open; beforeTree = null; }
 });
+
+test('unresolved saved twins remain under Pinned, separate from both exact closed bookmark rows and Today operations',async()=>{
+    await selectSession('alpha');await settled('alpha');
+    const id='saved-twin-membership', s=addStoredSpace(id);
+    s.spaceBookmarks=[9691,9692];s.temporaryTabs=[9693];
+    const url='https://same.invalid/read';
+    for(const [tabId,title] of [[9691,'One native document'],[9692,'Two native document'],[9693,'Ordinary Today']])
+        tabs.push({id:tabId,windowId:10,active:false,pinned:false,incognito:false,title,url});
+    folders.push({id:'saved-twin-a',parentId:s.bookmarkFolderId,title:'First bookmark',url},
+        {id:'saved-twin-b',parentId:s.bookmarkFolderId,title:'Second bookmark',url});
+    await publishSpaces();await selectSession(id);await settled(id);await wait(220);
+    const home=document.querySelector(`.space[data-space-id="${id}"]`);
+    const pinned=home.querySelector('[data-tab-type=pinned]'),today=home.querySelector('[data-tab-type=temporary]');
+    const rows=[...pinned.querySelectorAll('button.unresolved-saved-pin')];
+    assert.equal(rows.length,2);assert(rows.some(r=>r.textContent.includes('One native document')));
+    assert(rows.every(r=>!r.matches('.tab')&&!r.hasAttribute('data-tab-id')&&!r.hasAttribute('data-bookmark-id')));
+    assert.equal(pinned.querySelectorAll('.tab.bookmark-only').length,2);
+    assert.equal(today.querySelectorAll('.unresolved-saved-pin').length,0);
+    assert.deepEqual([...today.querySelectorAll('.tab[data-tab-id]')].map(n=>n.dataset.tabId),['9693']);
+    await onChanged.emit({ tabNameOverridesById: {newValue:{}} },'local');await wait(220);
+    assert.equal(pinned.querySelectorAll('button.unresolved-saved-pin').length,2);
+    await selectSession('alpha');await settled('alpha');
+});
+
+test('a rejected duplicate Space name does not stop the next created Today tab from appearing', async () => {
+    await resetActivationOwners();
+    const input = document.getElementById('newSpaceName');
+    const toggle = document.getElementById('addSpaceBtn');
+    if (!document.getElementById('addSpaceInputContainer').classList.contains('visible')) toggle.click();
+    input.value = storedSpaces.find(s => s.id === 'alpha').name.toUpperCase();
+    input.dispatchEvent(new window.Event('input'));
+    document.getElementById('createSpaceBtn').click();
+    assert.match(document.querySelector('#addSpaceInputContainer .error-popup')?.textContent ?? '', /already exists/);
+    toggle.click();
+    const tab = { id: 92614, windowId: 10, active: false, pinned: false, title: 'After duplicate', url: 'https://fixture.invalid/after-duplicate' };
+    const alpha = storedSpaces.find(s => s.id === 'alpha');
+    tabs.push(tab); alpha.temporaryTabs.push(tab.id);
+    try {
+        await chrome.tabs.onCreated.emit(tab); // Native event alone; no published layout or reload.
+        for (let i = 0; i < 20 && !document.querySelector('.space.active [data-tab-id="92614"]'); i++) await wait(20);
+        assert(document.querySelector('.space.active [data-tab-id="92614"]'), 'New Today tab should render after rejecting a duplicate Space.');
+    } finally {
+        tabs.splice(tabs.indexOf(tab), 1); alpha.temporaryTabs = alpha.temporaryTabs.filter(id => id !== tab.id); await publishSpaces();
+    }
+});
+
+test('an overlapping rejected submission does not resume tab events before an earlier Space creation fails', async () => {
+    const { LocalStorage } = await import('../../localstorage.js');
+    await resetActivationOwners();
+    const original = LocalStorage.getOrCreateSpaceFolder, started = deferred(), release = deferred();
+    const toggle = document.getElementById('addSpaceBtn'), panel = document.getElementById('addSpaceInputContainer');
+    const form = name => {
+        if (!panel.classList.contains('visible')) toggle.click();
+        const input = document.getElementById('newSpaceName');
+        input.value = name; input.dispatchEvent(new window.Event('input'));
+        document.getElementById('createSpaceBtn').click();
+    };
+    LocalStorage.getOrCreateSpaceFolder = async () => {
+        started.resolve(); await release.promise; throw Error('synthetic folder creation did not commit');
+    };
+    const tab = { id: 92615, windowId: 10, active: false, pinned: false, title: 'After failed create', url: 'https://fixture.invalid/after-failure' };
+    const alpha = storedSpaces.find(s => s.id === 'alpha');
+    try {
+        form('Pending synthetic Space'); await started.promise;
+        form(alpha.name.toUpperCase()); toggle.click();
+        tabs.push(tab); alpha.temporaryTabs.push(tab.id);
+        let reads = 0; beforeRead = () => { reads++; };
+        await chrome.tabs.onCreated.emit(tab);
+        assert.equal(reads, 0, 'A rejected nested edit must not release the other in-flight operation.');
+        release.resolve(); await wait(0);
+        await chrome.tabs.onCreated.emit(tab);
+        assert(reads > 0, 'Native tab handling must resume after the last creation rejects.');
+        assert(document.querySelector('.space.active [data-tab-id="92615"]'));
+        await selectTab(2); await settled('beta'); // Activation handling resumes as well.
+    } finally {
+        release.resolve(); beforeRead = null; LocalStorage.getOrCreateSpaceFolder = original;
+        if (tabs.includes(tab)) tabs.splice(tabs.indexOf(tab), 1);
+        alpha.temporaryTabs = alpha.temporaryTabs.filter(id => id !== tab.id);
+        if (panel.classList.contains('visible')) toggle.click();
+        await publishSpaces();
+    }
+});
+
+test('ordinary live pin keeps its minus and exact highlight despite a cached hidden row and delayed activation', async () => {
+    await resetActivationOwners();
+    const space = addStoredSpace('pinned-highlight');
+    const url = 'https://fixture.invalid/shared';
+    space.spaceBookmarks = [9521]; space.temporaryTabs = [9522];
+    for (const id of [9521, 9522]) tabs.push({ id, windowId: 10, active: false, pinned: false, incognito: false, title: 'Tab ' + id, url });
+    folders.push({ id: 'live-9521', parentId: space.bookmarkFolderId, title: 'Saved', url });
+    local.pinnedTabStatesById = { ...local.pinnedTabStatesById, 9521: { bookmarkId: 'live-9521', pinnedUrl: url } };
+    await publishSpaces(); await selectSession(space.id); await selectTab(9521); await settled(space.id);
+    const row = document.querySelector('.space.active [data-tab-type=pinned] .tab[data-tab-id="9521"]');
+    assert.equal(row.querySelector('.tab-close').textContent, '−');
+    assert(row.classList.contains('active'), 'paint the destination when switching Spaces');
+    const cached = row.cloneNode(true);
+    document.querySelector('.space[data-space-id=alpha] [data-tab-type=pinned]').append(cached);
+    const highlighted = () => [...document.querySelectorAll('.tab.active')].map(el => [el.closest('.space').dataset.spaceId, el.dataset.tabId]);
+    const started = deferred(), release = deferred();
+    try {
+        beforeRead = async () => { beforeRead = null; started.resolve(); await release.promise; };
+        await selectTab(9522); await started.promise;
+        await selectTab(9521); await wait(0);
+        assert.deepEqual(highlighted(), [[space.id, '9521']]);
+        release.resolve(); await wait(0);
+        assert.deepEqual(highlighted(), [[space.id, '9521']], 'late same-URL activation never wins');
+        await selectTab(9522); await wait(0);
+        assert.deepEqual(highlighted(), [[space.id, '9522']]);
+
+        // A refresh can read an old highlight before a newer event finishes.
+        const query = chrome.tabs.query, queried = deferred(), resume = deferred();
+        chrome.tabs.query = async options => {
+            const result = await query(options);
+            if (options.active && options.currentWindow) {
+                chrome.tabs.query = query; queried.resolve(); await resume.promise;
+            }
+            return result;
+        };
+        try {
+            await onChanged.emit({ invertTabOrder: { newValue: true } }, 'sync');
+            await queried.promise;
+            await selectTab(9521); await wait(0);
+            resume.resolve(); await wait(0);
+            assert.deepEqual(highlighted(), [[space.id, '9521']], 'a late refresh cannot restore the older highlight');
+        } finally { chrome.tabs.query = query; resume.resolve(); }
+    } finally {
+        release.resolve(); beforeRead = null; cached.remove();
+        await selectTab(1); await settled('alpha');
+    }
+});

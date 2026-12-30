@@ -262,3 +262,64 @@ test('disposal during tab validation cancels pending activation', async () => {
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(f.mutations, []);
 });
+
+test('private close controls identify current rendered tab titles without URLs or foreign labels', async () => {
+    const f = fixture();
+    f.setTabs([
+        { id:1, windowId:7, incognito:true, index:0, title:'Synthetic one', url:'https://ignored.invalid/' },
+        { id:2, windowId:7, incognito:true, index:1, title:'' },
+        { id:3, windowId:8, incognito:true, index:2, title:'Foreign private' },
+        { id:4, windowId:7, incognito:false, index:3, title:'Foreign normal' }
+    ]);
+    const ui = await mountPrivateSidebar({ ...f, windowId:7 });
+    try {
+        const labels = () => [...f.document.querySelectorAll('[data-action="close"]')].map(button => button.getAttribute('aria-label'));
+        assert.deepEqual(labels(), ['Close tab: Synthetic one', 'Close tab: Untitled tab']);
+        f.setTabs([{ id:1, windowId:7, incognito:true, index:0, title:'Synthetic renamed' }]);
+        f.chrome.tabs.onUpdated.fire(1, { title:'Synthetic renamed' }, { windowId:7 });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(labels(), ['Close tab: Synthetic renamed']);
+        assert.deepEqual(f.mutations, []);
+        assert.deepEqual(f.forbiddenAccess, []);
+    } finally { ui.dispose(); }
+});
+
+test('a successful native refresh clears only stale list failure status', async () => {
+    const f = fixture();
+    const query = f.chrome.tabs.query;
+    f.chrome.tabs.query = async () => { throw Error('synthetic list error'); };
+    const ui = await mountPrivateSidebar({ ...f, windowId:7 });
+    try {
+        const status = f.document.querySelector('[role="status"]');
+        assert.match(status.textContent, /Private tabs unavailable/);
+        f.chrome.tabs.query = query;
+        f.chrome.tabs.onActivated.fire({ windowId:7, tabId:1 });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(status.textContent, '');
+        assert.equal(f.document.querySelector('[data-action="activate"]').dataset.tabId, '1');
+        f.chrome.tabs.remove = async () => { throw Error('synthetic action error'); };
+        f.document.querySelector('[data-action="close"]').click();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.match(status.textContent, /changed/);
+        await ui.refresh();
+        assert.match(status.textContent, /changed/);
+        assert.deepEqual(f.mutations, []);
+        assert.deepEqual(f.forbiddenAccess, []);
+    } finally { ui.dispose(); }
+});
+
+test('a pending failed action does not replace the owner-closed message', async () => {
+    const f = fixture(); let fail;
+    f.chrome.tabs.remove = () => new Promise((resolve, reject) => { fail = reject; });
+    const ui = await mountPrivateSidebar({ ...f, windowId:7 });
+    f.document.querySelector('[data-action="close"]').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(typeof fail, 'function');
+    f.chrome.windows.onRemoved.fire(7);
+    fail(Error('synthetic native rejection'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.document.querySelector('[role="status"]').textContent, 'Private window closed.');
+    assert.equal(f.document.querySelectorAll('[data-action]').length, 0);
+    assert.deepEqual(f.forbiddenAccess, []);
+    ui.dispose();
+});

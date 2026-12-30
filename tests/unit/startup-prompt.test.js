@@ -58,6 +58,41 @@ for (const kind of ['focus', 'activation', 'navigation']) {
         await app.controller.start(); assert.equal(app.state.creates.length, 0);
     });
 }
+for (const stage of ['initial read', 'waiting for first eligible window']) {
+    for (const kind of ['detach', 'remove', 'replace', 'window-close', 'unrelated lifecycle']) {
+        test(`pre-capture startup ${stage}: ${kind}`, async () => {
+            const app = fixture();
+            let reads = 0;
+            app.browser.windows.getAll = async () => {
+                const snapshot = structuredClone(app.state.window);
+                const index = ++reads;
+                if (stage === 'waiting for first eligible window' && index === 1) return [];
+                if (index === (stage === 'initial read' ? 1 : 2)) {
+                    if (kind === 'detach') app.browser.tabs.onDetached.emit(10, { oldWindowId: 1, oldPosition: 0 });
+                    if (kind === 'remove') app.browser.tabs.onRemoved.emit(10, { windowId: 1 });
+                    if (kind === 'replace') app.browser.tabs.onReplaced.emit(11, 10);
+                    if (kind === 'window-close') app.browser.windows.onRemoved.emit(1);
+                    if (kind === 'unrelated lifecycle') {
+                        app.browser.tabs.onDetached.emit(30, { oldWindowId: 7, oldPosition: 0 });
+                        app.browser.tabs.onRemoved.emit(31, { windowId: 7 });
+                        app.browser.tabs.onReplaced.emit(33, 32);
+                        app.browser.windows.onRemoved.emit(7);
+                    }
+                }
+                // A tab can be detached and returned between reads. Stale API
+                // snapshots are also not allowed to erase an observed departure.
+                return [snapshot];
+            };
+            await app.controller.start();
+            const shouldOpen = kind === 'unrelated lifecycle';
+            assert.equal(app.state.creates.length, shouldOpen ? 1 : 0);
+            assert.equal(app.state.session[STARTUP_PROMPT_SESSION].status, shouldOpen ? 'open' : 'claimed');
+            assert.equal(app.state.session.arcifyStartupPromptDiagnostic.reason,
+                shouldOpen ? 'created' : 'initial-candidate-not-stable');
+        });
+    }
+}
+
 for (const action of ['focus', 'selection', 'url', 'close', 'detach', 'replace', 'window-close', 'disable']) {
     test(`startup suppresses prompt after ${action}`, async () => {
         const app = fixture(); app.state.onWait = () => {

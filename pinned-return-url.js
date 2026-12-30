@@ -1,6 +1,6 @@
 // As with the existing Back to Pinned URL affordance, benign query/fragment
-// updates do not make the tab "away". Separate-tab opening is limited to HTTP(S).
-export function canOpenSavedAddress(currentUrl, savedUrl) {
+// updates do not make the tab "away". The separate saved-address command is limited to noncredentialed HTTP(S).
+export function canUseSavedPinAddress(currentUrl, savedUrl) {
     const key = value => {
         if (typeof value !== 'string' || value.length > 16384 || /[\u0000-\u0020\u007f]/.test(value)) return null;
         try {

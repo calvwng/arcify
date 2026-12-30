@@ -108,6 +108,7 @@ function recoveryHarness({ failure, extraHelpers = 0, pendingHelper = false } = 
             assert.equal(options.arcifyOptions, arcifyOptions); assert.equal(options.spotlightId, spotlightId); assert.equal(options.verifySidebar, sidebar);
             assert.equal(await options.reloadSpotlight(), reloadEvidence);
             const stopped = await options.stopSpotlightWorker();
+            assert.equal(stopped.terminatedTarget, workerTarget);
             assert.deepEqual(stopped.observations.map(item => item.phase), ['before-close', 'network-observer-released', 'old-target-gone']);
             assert.equal(stopped.observations[1].networkSessionId, 'exact-network'); assert.deepEqual(stopped.observations[2].matchingTargets, []);
             assert.deepEqual(log.slice(log.indexOf('release-network')), ['release-network', 'worker-close', 'raw-targets']);
@@ -179,7 +180,7 @@ test('new workflow watches sources/tests and pins every mandatory job without we
         'scripts/paired-chrome-native-close.*', 'tests/unit/paired-chrome-native-close.test.js', 'tests/unit/paired_chrome_native_close_test.py',
         'spotlight-space-actions.js', 'tests/unit/spotlight-space-actions.test.js', 'tests/unit/spotlight-bridge.test.js']) assert(workflow.includes(`- '${path}'`), path);
     const pin = runner.match(/const PINNED_SPOTLIGHT = '([0-9a-f]{40})'/)[1];
-    assert.equal(pin, 'c3e4e4d374136e608d447716c0321b32b2aa8cfb');
+    assert.equal(pin, 'c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f');
     assert.equal((workflow.match(new RegExp(`ref: ${pin}`, 'g')) || []).length, 11);
     assert.match(runner, /assert.deepEqual\(await windowBState\(\), fixture.windowBBaseline/);
     assert.match(runner, /assertNoTargetCrashes\(report.targetLifecycle\)/); assert.match(runner, /assertNoPageErrors\(report.diagnostics\)/);

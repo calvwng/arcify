@@ -3,14 +3,54 @@ import { launchBrowserWithExtension } from './helpers/extension-helper.js';
 // Exercise the production bundle and real Chrome events, not a mocked API.
 describe('Upstream integration regressions', () => {
     let browser, extensionId, page;
-    beforeEach(async () => {
-        ({ browser, extensionId } = await launchBrowserWithExtension());
+    async function openOptions(options) {
+        const launch = await launchBrowserWithExtension(options);
+        ({ browser, extensionId } = launch);
         page = await browser.newPage();
         await page.goto(`chrome-extension://${extensionId}/options.html`);
+        return launch;
+    }
+    afterEach(async () => {
+        const current = browser;
+        browser = undefined;
+        await current?.close();
     });
-    afterEach(async () => { await browser?.close(); });
+
+    test('rapid open-close-open renders one archive row and one set of controls', async () => {
+        await openOptions();
+        await page.goto(`chrome-extension://${extensionId}/sidebar.html`);
+        await page.bringToFront();
+        const button = await page.waitForSelector('.space .sidebar-button', { visible: true });
+        const fixture = await button.evaluate(async button => {
+            const space = button.closest('.space');
+            const { windowId } = await chrome.tabs.getCurrent();
+            const added = await chrome.runtime.sendMessage({ type: 'archiveStore', action: 'add', windowId,
+                entry: { name: 'Popup race sample', url: 'https://example.test/popup-race', spaceId: space.dataset.spaceId } });
+            if (!added?.success || !added.result?.added) throw Error('Expected an exact synthetic archive entry.');
+            return { windowId, entryId: added.result.entry.entryId };
+        });
+        // Same task deliberately overlaps the two real asynchronous reads;
+        // no browser API, returned archive data or sidebar handler is mocked.
+        const states = await button.evaluate(button => {
+            const popup = button.closest('.space').querySelector('.archived-tabs-popup');
+            return Array.from({ length: 3 }, () => { button.click(); return popup.classList.contains('visible'); });
+        });
+        expect(states).toEqual([true, false, true]);
+        await page.waitForFunction(entryId => Array.from(document.querySelectorAll('.archived-tabs-popup.visible .archived-item'))
+            .some(row => row.dataset.archiveEntryId === entryId), { polling: 50 }, fixture.entryId);
+        const observed = await page.evaluate(async ({ windowId }) => {
+            const fresh = await chrome.runtime.sendMessage({ type: 'archiveStore', action: 'view', windowId });
+            if (!fresh?.success) throw Error('Could not confirm the original archive entry.');
+            const popup = document.querySelector('.archived-tabs-popup.visible');
+            return { rows: [...popup.querySelectorAll('.archived-item')].map(row => row.dataset.archiveEntryId),
+                stored: fresh.result.entries.map(row => row.entry.entryId),
+                toggles: popup.querySelectorAll('[role="switch"]').length, intervals: popup.querySelectorAll('.archiving-time-input').length };
+        }, fixture);
+        expect(observed).toEqual({ rows: [fixture.entryId], stored: [fixture.entryId], toggles: 1, intervals: 1 });
+    });
 
     test('two synced groups settle without repeated native tab moves', async () => {
+        await openOptions();
         const ids = await page.evaluate(async () => {
             const request = async (action, extra = {}) => (await chrome.runtime.sendMessage({ type: 'spaceStore', action, ...extra })).spaces;
             const before = await request('get');
@@ -42,6 +82,7 @@ describe('Upstream integration regressions', () => {
     });
 
     test('cold store initialization restores duplicate URL ownership and metadata by window context', async () => {
+        const { coldStart } = await openOptions({ forColdStart: true });
         const setup = await page.evaluate(async () => {
             const request = async (action, extra = {}) => (await chrome.runtime.sendMessage({ type: 'spaceStore', action, ...extra })).spaces;
             const before = await request('get');
@@ -70,11 +111,18 @@ describe('Upstream integration regressions', () => {
             await chrome.storage.local.set({ spaceTabSnapshot: spaceTabSnapshot.reverse().map((t, i) => ({ ...t, tabId: -100 - i })) });
             await chrome.storage.session.clear();
         });
-        const cdp = await page.createCDPSession();
-        await cdp.send('ServiceWorker.enable');
-        await cdp.send('ServiceWorker.stopAllWorkers');
-        await cdp.detach();
-        const restored = await page.evaluate(async ({ a, b }) => {
+        // A pending checkpoint could overwrite the seed after its local row
+        // became visible. Check it read-only after stop, before the only wake.
+        const checkColdState = () => page.evaluate(async () => {
+            const [session, { spaceTabSnapshot }] = await Promise.all([
+                chrome.storage.session.get('spaceSession'), chrome.storage.local.get('spaceTabSnapshot')
+            ]);
+            if (Object.hasOwn(session, 'spaceSession') || !spaceTabSnapshot?.length
+                || !spaceTabSnapshot.every((t, i) => t.tabId === -100 - i)) {
+                throw Error('Cold restore seed changed before wake.');
+            }
+        });
+        const wake = () => page.evaluate(async ({ a, b }) => {
             const response = await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' });
             if (!response.success) throw new Error(response.error);
             const metadata = await chrome.storage.local.get(['tabNameOverridesById', 'pinnedTabStatesById']);
@@ -83,6 +131,7 @@ describe('Upstream integration regressions', () => {
                 nameA: metadata.tabNameOverridesById[a], nameB: metadata.tabNameOverridesById[b],
                 bookmarkB: metadata.pinnedTabStatesById[b]?.bookmarkId };
         }, setup);
+        const restored = await coldStart(wake, checkColdState);
         expect(restored).toEqual({ ownerA: setup.spaceA, ownerB: setup.spaceB,
             nameA: 'A duplicate', nameB: 'B duplicate', bookmarkB: 'restore-favorite' });
     });

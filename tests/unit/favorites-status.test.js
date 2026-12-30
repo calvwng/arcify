@@ -20,13 +20,26 @@ test('result dismiss is a native named keyboard button alongside the live status
     const f = fixture();
     assert.equal(f.notice.hidden,true); assert.equal(f.dismiss.hidden,true);
     assert.equal(f.dismiss.tagName,'BUTTON'); assert.equal(f.dismiss.getAttribute('type'),'button');
-    assert.equal(f.dismiss.getAttribute('aria-label'),'Dismiss Favorites message');
+    assert.equal(f.dismiss.getAttribute('aria-label'),'Dismiss sidebar message');
+    assert.equal(f.dismiss.getAttribute('title'),'Dismiss sidebar message');
     assert.equal(f.dismiss.getAttribute('draggable'),'false');
     assert.equal(f.message.getAttribute('role'),'status'); assert.equal(f.message.getAttribute('aria-live'),'polite');
     f.status.show('7 completed, 1 skipped.');
     assert.equal(f.notice.hidden,false); assert.equal(f.dismiss.hidden,false);
     assert.equal(f.message.textContent,'7 completed, 1 skipped.');
     assert.equal(f.message.contains(f.dismiss),false,'button text is not part of announced result');
+});
+test('one neutral dismiss action follows the current result across sidebar features', () => {
+    const f = fixture();
+    for (const result of ['Saved Split View opened.', 'Space order updated.', 'Favorite saved.']) {
+        f.status.show(result);
+        assert.equal(f.message.textContent,result);
+        assert.equal(f.dismiss.hidden,false);
+        assert.equal(f.dismiss.getAttribute('aria-label'),'Dismiss sidebar message');
+        assert.equal(f.dismiss.getAttribute('title'),'Dismiss sidebar message');
+        f.click();
+        assert.equal(f.notice.hidden,true);
+    }
 });
 test('dismiss removes message and layout, restores focused-button focus, and new same-text result resurfaces', () => {
     const f = fixture();f.status.show('Warning');f.focusDismiss();f.click();

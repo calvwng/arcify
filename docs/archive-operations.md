@@ -6,7 +6,7 @@ The foundation described here serves the existing Arcify archive controls. The o
 
 `archivedTabs` remains an array readable by previous versions. Migration only adds random `entryId` values (or repairs invalid/duplicate IDs). Every existing row, timestamp, Space ID, unknown field, and array position survives; equal URLs are never merged by migration. Every copy of a duplicate ID is replaced so old references cannot choose an arbitrary survivor. Legacy Space-ID migration runs through the same writer and retains entry IDs.
 
-New additions preserve existing behavior: exact-URL deduplication across all Spaces, newest-first order, and a maximum of 100 entries. The popup remains global across Spaces. A restore creates an ordinary Today tab in the entry's original Space; the archive cannot reconstruct saved pin identity.
+New additions deduplicate only an exact URL in the same stable Space ID. Two Spaces can retain independent entries for the same URL and reopen either one by its own entry ID. This does not reconstruct rows skipped by older versions or rewrite existing duplicates. The 100-entry cap is still shared across Spaces, newest first (new insertion first on equal timestamps). If future-dated history fills all 100 slots, a new row that would fall outside the cap is not reported as archived and its native tab stays open. The popup remains global across Spaces. A restore creates an ordinary Today tab in the entry's original Space; the archive cannot reconstruct saved pin identity.
 
 ## Authoritative writer and entry points
 
@@ -20,6 +20,10 @@ Existing sidebar Utils functions use the authenticated `archiveStore` internal m
 - `context`: originating window, selected Space/folder, active source tab ID and URL
 
 `view(windowId)` returns that source context and the global list of `{entry, bookmarkFolderId}` descriptors. An unchanged legacy object without `entryId` resolves only if its entire remaining record has exactly one match. URL-only removal is no longer accepted. Full-array replacement requires the complete expected prior snapshot, preventing a stale sidebar from erasing concurrent additions.
+
+The Archive popup has a local title/address search. Whitespace-separated search terms are matched case-insensitively against the currently rendered saved title or URL, preserving native archive order and separate same-URL entries. This only hides nonmatching rows; typing or Enter never reopens a tab, changes the archive, or makes another worker request. Reopening the popup clears the query. The result count is separate from reopen warnings; only an explicit visible row/restore action uses the existing exact entry receipt and original Space checks. Search terms are not persisted, logged or sent to another service.
+
+The sidebar shows the current name indicated by sidebar metadata for each entry's original Space, including when that Space is not active. When distinct Spaces have the same display name, each gets its current one-based position in the sidebar switcher. Reopening the popup refreshes names and positions after a rename or reorder. “Original Space: unknown” means the sidebar metadata cannot uniquely match both the recorded Space and its captured folder; it does not redirect a restore to the active Space. The keyboard-accessible restore button name the entry and known destination. These labels are display-only: reopening still uses the exact original entry and store checks. Search remains a saved-title/address filter, not a Space-name search.
 
 A stale ordinary sidebar row has no archived timestamp or entry identity. Its old first-URL fallback now asks the user to choose the exact entry in the existing archive popup. It never guesses among archived rows or rebuilds a pin.
 
@@ -55,7 +59,7 @@ The popup awaits `consumed: true` before removing the exact rendered row. Ambigu
 
 ## Verification
 
-`tests/unit/archive-store.test.js` exercises migration/older readers, global deduplication/cap, concurrent writers, exact same-URL identities, stale source/window/folder/Space, unsupported URLs, claim/create/receipt/assignment/consume/focus boundaries, lost responses, worker/full-browser restart, transient native-event fencing, receipt bounds and authenticated routing.
+`tests/unit/archive-store.test.js` exercises migration/older readers, per-Space exact-URL deduplication and the shared history cap, concurrent writers, exact same-URL identities, stale source/window/folder/Space, unsupported URLs, claim/create/receipt/assignment/consume/focus boundaries, lost responses, worker/full-browser restart, transient native-event fencing, receipt bounds and authenticated routing.
 
 `tests/unit/archive-popup.test.js` checks global rendering, same-URL rows, pending and repeated clicks, refusal/unknown outcomes, partial success, subsequent-row context refresh and detached responses. Existing SpaceStore, auto-archive/background and onboarding fixtures use the authoritative route. No local browser or publication is part of this foundation slice.
 
@@ -80,3 +84,26 @@ A continuous per-invocation event fence starts at native opening and lasts throu
 `tests/unit/spotlight-archive-actions.test.js` and `tests/unit/archive-intent-ui.test.js` exercise the actual worker and renderer modules together through DOM and paired mock Ports using the captured null-documentId sender shape. They cover eligibility refusals, exact session/window ownership, ambiguity, stale reads and away/back changes, native close/Port loss/reconnect, interrupted ACK, popup ownership and no mutation/focus effects. These tests are not native browser evidence: the hosted paired fixture must still prove the real Chrome native panel, source invariants and visibly open shared popup independently. Its mandatory Open Archive acceptance case remains required.
 
 Archive display timeout, rejected gesture, document loss, stale selection and uncertain native results are never replayed. Only confirmed archive consumption removes the selected entry. Full browser-restart native-ID reuse and saved pins/Favorites retain the original foundation protections.
+
+## Copy an archived link without reopening
+
+An archived HTTP(S) row has a separate **Copy** button (keyboard: focus **Copy
+archived link**, then Enter or Space). It copies the exact stored address,
+including query and fragment, to your local clipboard. It neither opens nor
+consumes the record, adds a bookmark, restores the old Space, or creates an
+archive claim. This is useful when saving a few important links without reopening
+pages. Credentialed URLs, internal browser pages and other unsupported addresses
+have no Copy button. Review copied content locally before sharing it.
+
+The current active Archive view and normal, focused window are checked at the
+explicit gesture. Raw local archive storage is read without ID migration or a
+write. Exactly one matching entry ID and an unchanged full record are required;
+a same-URL or same-title sibling never stands in. An archived row remains
+copyable even if its original Space no longer exists, since copying is not a
+restore. Observed archive changes, focus loss, detached/hidden rows and newer
+user input cancel a delayed pre-clipboard copy. One clipboard write is attempted;
+clipboard rejection is reported as unconfirmed and never replayed. If a different
+Copy gesture arrives while the first write is pending, it is explicitly refused;
+the older completion cannot imply the newer link was copied. No new
+permission, network request, worker mutation or restore authority is added. A
+change after the clipboard call begins cannot cancel that native call.

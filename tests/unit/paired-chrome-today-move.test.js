@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { sealDurableLayout } from '../../durable-today-layout.js';
+import { encodeFavoriteContinuityState } from '../../favorite-continuity.js';
+import { readTodayOrderProjectionInputs } from '../../scripts/paired-chrome-today-order.mjs';
 import { parseHTML } from 'linkedom';
 import { readSourceText } from '../source-text.js';
-import { assertTodayMoved, assertTodayMoveUnchanged, assertTodayMoveRejected, assertTodayMoveTrace, assertTodayMoveReload, assertTodayMoveHelperClosed, waitForTodayMoveHelperCleanup, todayMoveReloadVerdict, readTodayMoveSpaceTarget, waitForTodayMoveSpaceSelection,
-    installTodayMoveTrace, installTodayMoveNativeTrace, assertTodayMoveNativeQuiet, readTodayMovePage, serveTodayMoveFixture, todayMoveDestination } from '../../scripts/paired-chrome-today-move.mjs';
+import { waitForConfirmedTodayMove, assertTodayMoved, assertTodayMoveUnchanged, assertTodayMoveRejected, assertTodayMoveTrace, assertTodayMoveReload, assertTodayMoveHelperClosed, waitForTodayMoveHelperCleanup, todayMoveReloadVerdict, readTodayMoveSpaceTarget, waitForTodayMoveSpaceSelection,
+    installTodayMoveTrace, installTodayMoveNativeTrace, assertTodayMoveNativeQuiet, readTodayMovePage, serveTodayMoveFixture, todayMoveDestination,
+    todayMoveSourceSelector, readTodayMoveSourceGeometry, waitForTodayMoveSourceReady, clickExactTodayMoveSourceRow, assertFirstTodaySourceClickTrace } from '../../scripts/paired-chrome-today-move.mjs';
 
 function sample({ groupSync = false, inverted = false } = {}) {
     const tabs = [11, 12, 13, 21, 22, 90].map((id, index) => ({ id, windowId: id === 90 ? 8 : 7, index, url: `http://127.0.0.1/${id === 12 ? 11 : id}`,
@@ -28,6 +33,131 @@ function sample({ groupSync = false, inverted = false } = {}) {
     after.snapshot = project(after);
     return { before, after, request: { tabIds, sourceId: 'source', destinationId: 'destination', windowId: 7, inverted, groupSync } };
 }
+
+const fixtureBase = `http://127.0.0.1:12345/today-move/${'a'.repeat(32)}`;
+function diagnosticSample() {
+    const s = sample({ groupSync: true });
+    for (const state of [s.before, s.after]) for (const tab of [...state.tabs, ...state.snapshot.tabs]) {
+        if (s.request.tabIds.includes(tab.id)) tab.url = `${fixtureBase}/twin`;
+    }
+    return s;
+}
+function unsetProjection(state) {
+    state.projection = {}; state.groups = [];
+    for (const t of state.tabs) t.groupId = -1;
+    return state;
+}
+async function observeTimeout(s, { reads = [s.after], base = fixtureBase, readInputs = () => undefined,
+    deadlineMs, message, beforeThrow, onRetain } = {}) {
+    let polls = 0, nativeReads = 0, storedReads = 0;
+    const retained = [], original = Error(message || 'Timed out waiting for exact identity/order move and settled native projection; last observation: SECRET');
+    const args = { before: s.before, request: s.request, base, deadlineMs,
+        read: () => reads[nativeReads++], readInputs: () => { storedReads++; return readInputs(); },
+        retain: summary => { retained.push(summary); onRetain?.(); },
+        poll: async (read, accepts) => {
+            polls++;
+            for (const _ of reads) { const state = await read(); if (accepts(state)) return state; }
+            beforeThrow?.(); throw original;
+        } };
+    let value, failure;
+    try { value = await waitForConfirmedTodayMove(args); } catch (error) { failure = error; }
+    return { polls, nativeReads, storedReads, retained, original, value, failure };
+}
+
+async function sealedSample(s) {
+    const epoch = { kind: 'session', epoch: 'SECRET epoch' };
+    const cohort = (id, tabId, url, root) => ({ id, signature: [{ index: 0, url, pinned: false }],
+        placements: [{ index: 0, spaceId: root === 'root' ? 'source' : 'destination', bookmarkFolderId: root, order: 0 }],
+        binding: { epoch, windowId: 7, tabIds: [tabId] }, overrides: [] });
+    const url = s.after.tabs[0].url, first = cohort('SECRET original', 11, url, 'root');
+    const next = { ...cohort('SECRET newer', 11, url, 'dest-root'), contextSubset: true, explicitOnly: true, choiceRevision: 2 };
+    const retired = { ...cohort('SECRET closed', 11, url, 'dest-root'), contextSubset: true, explicitOnly: true, choiceRevision: 3 };
+    first.blockedBy = [next.id, retired.id];
+    const differentURL = { ...cohort('SECRET stale URL', 11, 'https://private.invalid/never-copy', 'dest-root'), contextSubset: true };
+    const otherWindow = cohort('SECRET other window', 11, url, 'root'); otherWindow.binding.windowId = 9;
+    const unbound = cohort('SECRET no binding', 11, url, 'root'); unbound.binding = null;
+    const fingerprint = createHash('sha256').update(encodeFavoriteContinuityState(retired)).digest('hex');
+    return sealDurableLayout(4, [first, next, retired, differentURL, otherWindow, unbound], null, [{ cohortId: retired.id, cohortFingerprint: fingerprint,
+        reason: 'observed-individual-close', revision: 4, closed: [{ index: 0, tabId: 11, witness: { version: 1, epoch, incarnation: 'SECRET inc',
+            transaction: 'SECRET txn', windowId: 7, spaceId: 'destination', bookmarkFolderId: 'dest-root' } }] }]);
+}
+const entry = value => ({ source: 'persisted-inputs-only', schemaVersion: 1, atomic: false, complete: true, unknownFields: 0, truncated: 0,
+    data: { local: { spaceDurableTodayLayout: { present: true, value } } } });
+
+test('confirmed group-only timeout retains counts once, on the original failed gate, not IDs/URLs/epochs or a worker verdict', async () => {
+    const s = diagnosticSample(); unsetProjection(s.after);
+    const ledger = await sealedSample(s), pristine = structuredClone({ s, ledger }); let stopped = false;
+    const result = await observeTimeout(s, { reads: [s.after, s.after], beforeThrow: () => { stopped = true; },
+        readInputs: () => { assert(stopped); return entry(ledger); } });
+    assert.equal(result.failure, result.original); assert.equal(result.polls, 1); assert.equal(result.nativeReads, 2); assert.equal(result.storedReads, 1);
+    assert.deepEqual(result.retained, [{ schemaVersion: 1, scope: 'confirmed-move-projection-timeout', atomic: false,
+        runtimeProjectionDecision: 'not-observed', identityAndOwnershipMatched: true, requested: 2, requestedGrouped: 0, mappedDestination: false,
+        requestedInMappedDestination: 0, mappedOrderMatched: null, activeDestinationCollapsed: null, storedLayout: { status: 'validated', version: 4,
+            targetHistory: { ordinary: 1, contextSubset: 1, explicitChoice: 1, retired: 1 }, edgesFromTarget: { toUnretired: 1, toRetired: 1 },
+            matchedSlots: { source: 1, destination: 1, other: 0, unplaced: 0 } } }]);
+    assert.doesNotMatch(JSON.stringify(result.retained), /SECRET|127\.0\.0\.1|private\.invalid|dest-root/);
+    assert.deepEqual({ s, ledger }, pristine);
+});
+
+test('no extra storage or native read when projection settles; one successful gate even after an unsettled sample', async () => {
+    const s = diagnosticSample(), wrong = unsetProjection(structuredClone(s.after));
+    const result = await observeTimeout(s, { reads: [wrong, s.after] });
+    assert.equal(result.value, s.after); assert.equal(result.failure, undefined); assert.equal(result.polls, 1); assert.equal(result.nativeReads, 2);
+    assert.equal(result.storedReads, 0); assert.deepEqual(result.retained, []);
+});
+
+for (const [name, edit, options] of [
+    ['sync off', s => { s.request.groupSync = false; s.after.tabs[0].index = 99; }],
+    ['non-projection timeout', () => {}, { message: 'Timed out waiting for different gate; last observation: SECRET' }],
+    ['unrelated tab', s => { s.before.tabs[0].url = s.after.tabs[0].url = 'https://private.invalid'; }],
+    ['out-of-profile base', () => {}, { base: 'http://elsewhere.invalid/today-move/' + 'a'.repeat(32) }],
+    ['wrong nonce', () => {}, { base: fixtureBase.replace(/a{32}$/, 'b'.repeat(32)) }],
+    ['wrong snapshot window', s => { s.after.snapshot.windowId = 9; }],
+    ['private window', s => { for (const v of [s.before, s.after]) v.windows[0].incognito = true; }],
+    ['local ownership mismatch', s => { s.after.spaces[1].temporaryTabs.pop(); }],
+    ['stale Spotlight owner', s => { s.after.snapshot.tabs[0].spaceId = 'source'; }],
+    ['different document', s => { s.after.pageStates[11].documentId = 'changed'; }],
+    ['no completed native observation', () => {}, { reads: [] }]
+]) test(`Move timeout never reads a ledger for ${name}`, async () => {
+    const s = diagnosticSample(); unsetProjection(s.after); edit(s);
+    const result = await observeTimeout(s, options);
+    assert.equal(result.failure, result.original); assert.equal(result.storedReads, 0); assert.deepEqual(result.retained, []);
+});
+
+test('counts distinguish an existing-but-misordered group from an active collapsed group', async () => {
+    const sorted = diagnosticSample(); sorted.after.groups[0].collapsed = true;
+    const collapsed = (await observeTimeout(sorted)).retained[0];
+    assert.equal(collapsed.requestedInMappedDestination, 2); assert.equal(collapsed.mappedOrderMatched, true); assert.equal(collapsed.activeDestinationCollapsed, true);
+    const unordered = diagnosticSample(); unordered.after.tabs[0].index = -3;
+    const wrongOrder = (await observeTimeout(unordered)).retained[0];
+    assert.equal(wrongOrder.requestedInMappedDestination, 2); assert.equal(wrongOrder.mappedOrderMatched, false); assert.equal(wrongOrder.activeDestinationCollapsed, false);
+});
+
+test('missing, invalid, truncated, failed and slow inputs never become zero history or mask the original failure', async () => {
+    const s = diagnosticSample(); unsetProjection(s.after);
+    const ledger = await sealedSample(s), absent = entry(null); absent.data.local.spaceDurableTodayLayout = { present: false };
+    const truncated = entry(ledger); truncated.complete = false; truncated.truncated = 1;
+    for (const [status, readInputs] of [['absent', () => absent], ['invalid-layout', () => entry({ ...ledger, fingerprint: 'SECRET tampered' })],
+        ['incomplete-input', () => truncated], ['incomplete-input', () => ({})], ['read-failed', () => { throw Error('SECRET error'); }],
+        ['read-timeout', () => new Promise(() => {})]]) {
+        const result = await observeTimeout(s, { readInputs, deadlineMs: 50 });
+        assert.equal(result.failure, result.original); assert.deepEqual(result.retained[0].storedLayout, { status });
+    }
+    const result = await observeTimeout(s, { readInputs: () => absent, onRetain: () => { throw Error('Retention failed'); } });
+    assert.equal(result.failure, result.original);
+});
+
+test('failure-only reader touches only the single local layout key and scrubs unexpected keys before transfer', async () => {
+    const prior = globalThis.chrome, calls = [];
+    globalThis.chrome = { storage: { local: { get: async keys => { calls.push(keys); return { spaceDurableTodayLayout: { secretExtra: 'SECRET nested' },
+        pairingToken: 'SECRET token' }; } } } };
+    try {
+        const result = await readTodayOrderProjectionInputs('sealed-layout-only');
+        assert.deepEqual(calls, [['spaceDurableTodayLayout']]); assert.equal(result.complete, false);
+        assert.deepEqual(Object.keys(result.data.local), ['spaceDurableTodayLayout']);
+        assert.deepEqual(result.data.session, {}); assert.deepEqual(result.data.sync, {}); assert.doesNotMatch(JSON.stringify(result), /SECRET|secretExtra|pairingToken/);
+    } finally { if (prior === undefined) delete globalThis.chrome; else globalThis.chrome = prior; }
+});
 
 for (const groupSync of [false, true]) for (const inverted of [false, true]) test(`Move validator requires exact IDs/order with groupSync=${groupSync}, inverted=${inverted}`, () => {
     const { before, after, request } = sample({ groupSync, inverted });
@@ -230,6 +360,15 @@ const helper = readSourceText(new URL('../../scripts/paired-chrome-today-move.mj
 const runner = readSourceText(new URL('../../scripts/paired-chrome-smoke.mjs', import.meta.url));
 const native = readSourceText(new URL('../../scripts/paired-chrome-native-split.mjs', import.meta.url));
 const workflow = readSourceText(new URL('../../.github/workflows/paired-extension-smoke.yml', import.meta.url));
+test('passive Move capture is wired after the real success toast, before the native gate proof, using only the already-open Options page', () => {
+    const from = helper.indexOf("const request = { tabIds: ids, sourceId:");
+    const text = helper.slice(from, helper.indexOf('const proof = assertTodayMoved(before, after, request)', from));
+    assert.match(text, /native\.page\.waitForFunction[\s\S]*Moved [\s\S]*await waitForConfirmedTodayMove/);
+    assert.match(text, /apiPage\.evaluate\(readTodayOrderProjectionInputs, 'sealed-layout-only'\)/);
+    assert.match(text, /retain: summary => \{ evidence\.moveProjectionTimeout = summary; \}/);
+    assert.doesNotMatch(text, /sendMessage|newPage|nativeSidebar\(|screenshot|checkpoint\(|storage\.|retry/);
+});
+
 test('new full cases retain existing stable IDs and real native host, paired refresh, reload and safety gates', () => {
     assert.match(runner, /await step\(stepNames\[40\][\s\S]*?groupSync:false/); assert.match(runner, /await step\(stepNames\[41\][\s\S]*?groupSync:true/);
     assert.match(runner, /nativeSidebar:nativeTodayMoveSidebar/); assert.match(runner, /reloadArcify:\(\)=>reloadPairedExtension\('arcify'\)/);
@@ -241,6 +380,13 @@ test('new full cases retain existing stable IDs and real native host, paired ref
     assert.match(helper, /assert.equal\(hosting.tab, null\)/); assert.match(helper, /assert.equal\(hosting.windowId, windowId\)/);
     assert.match(helper, /page.click\(todayRow\(id\), \{ button: 'right' \}\)/); assert.match(helper, /clickBookmarkFixtureRow\(native.page/);
     assert.match(helper, /assertTodayMoveNativeQuiet\(nativeEvents\)/);
+    const firstSource = helper.slice(helper.indexOf("await input('Choose source Space for native Move'"), helper.indexOf('const beforeCancel = await read()'));
+    assert(firstSource.indexOf('await waitForTodayMoveSourceReady') > 0 && firstSource.indexOf('await waitForTodayMoveSourceReady') < firstSource.indexOf('clickExactTodayMoveSourceRow'));
+    assert.match(firstSource, /first-source-row-ready/); assert.match(firstSource, /first-source-row-click/);
+    assert(firstSource.indexOf('firstSourceTraceStart') < firstSource.indexOf('clickExactTodayMoveSourceRow'));
+    assert(firstSource.indexOf('clickExactTodayMoveSourceRow') < firstSource.indexOf('assertFirstTodaySourceClickTrace') && firstSource.indexOf('assertFirstTodaySourceClickTrace') < firstSource.indexOf('exact source content tab active'));
+    assert.match(firstSource, /first-source-row-trusted-receipt/);
+    assert.doesNotMatch(firstSource, /native\.page\.click\(todayRow\(seed\[0\]\)\)/);
     const transition = helper.slice(helper.indexOf('// Visiting the moved page intentionally'), helper.indexOf('const savedPin ='));
     assert.match(transition, /spaceId: destination.id, activeTabId: seed\[0\]/);
     assert.match(transition, /foreground-destination-selection-settled/); assert.match(transition, /source-selection-settled-for-rejections/);
@@ -264,4 +410,163 @@ test('new full cases retain existing stable IDs and real native host, paired ref
     assert.match(native, /sidebar.page.evaluate\(message=>chrome.runtime.sendMessage\(message\),rejectedMoveRequest\)/);
     assert.match(native, /native-split-today-move-rejected/); assert.match(native, /assertNativeSplitRejected\(beforeMoveRejection,afterMoveRejection\)/);
     assert.match(runner, /assertNoTargetCrashes\(report.targetLifecycle\)/); assert.match(runner, /assertNoPageErrors\(report.diagnostics\)/);
+});
+
+const firstSourceScope = { spaceId: 'source', tabId: 11, windowId: 7 };
+const firstSourceAuthority = () => structuredClone(sample().before.snapshot);
+const firstSourceRow = (overrides = {}) => ({ nodeId: 1, row: true, tabId: '11', bookmarkId: null, connected: true,
+    spaceId: 'source', section: 'temporary', display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto',
+    rects: [{ x: 20, y: 100, width: 300, height: 28 }], ...overrides });
+const firstSourceGeometry = (overrides = {}) => ({ visibility: 'visible', activeSpaces: ['source'], source: firstSourceRow(), current: firstSourceRow(),
+    count: 1, sourceIsCurrent: true, pointHitsCurrent: true, ...overrides });
+const firstSourceReplaced = (overrides = {}) => firstSourceGeometry({
+    source: firstSourceRow({ connected:false,spaceId:null,section:null,rects:[] }),
+    current:firstSourceRow({nodeId:2}), sourceIsCurrent:false, ...overrides });
+const firstSourceReadback = (overrides = {}) => {
+    const rendered = selectionReadback().rendered;
+    Object.assign(rendered,{selectedSpaces:['source'],visibleSpaces:['source']});
+    return {snapshot:firstSourceAuthority(),rendered,target:firstSourceGeometry(),...overrides};
+};
+function firstSourceScrollError(extra = '') {
+    const error = new Error('Node is detached from document');
+    const driver = 'file:///fixture/node_modules/puppeteer-core/lib/puppeteer';
+    error.stack = 'Error: ' + error.message + '\n    at CdpElementHandle.assertConnectedElement (' + driver + '/api/ElementHandle.js:1314:23)\n    at async CdpElementHandle.scrollIntoView (' + driver + '/cdp/ElementHandle.js:106:13)\n    at async CdpElementHandle.<anonymous> (' + driver + '/api/ElementHandle.js:119:20)\n    at async CdpElementHandle.scrollIntoViewIfNeeded (' + driver + '/api/ElementHandle.js:1326:13)\n    at async CdpElementHandle.click (' + driver + '/cdp/ElementHandle.js:722:13)' + extra;
+    return error;
+}
+function firstSourceHarness(attempts=[{}], {authority=firstSourceAuthority, mouseError, recordError}={}) {
+    let lookups=0, mouseCalls=0, reads=0; const records=[],calls=[];
+    const page={
+        async $(selector) {
+            calls.push('lookup');assert.equal(selector,todayMoveSourceSelector('source',11));
+            const step=attempts[lookups++];assert(step,'Unexpected fresh lookup');
+            if(step.missing)return null;
+            let observations=0;
+            return {
+                async evaluate(fn,args) {
+                    calls.push('observe');assert.equal(fn,readTodayMoveSourceGeometry);assert.equal(args.selector,selector);
+                    if(step.observationError && observations>0)throw step.observationError;
+                    const state=observations++ ? (step.after??firstSourceGeometry()) : (step.before??firstSourceGeometry());
+                    return structuredClone(state);
+                },
+                async scrollIntoView(){calls.push('scroll');if(step.scrollError)throw step.scrollError;},
+                async clickablePoint(){calls.push('point');if(step.pointError)throw step.pointError;return {x:50,y:110};},
+                async dispose(){calls.push('dispose');}
+            };
+        },
+        mouse:{async click(x,y){calls.push('mouse');mouseCalls++;assert.deepEqual([x,y],[50,110]);if(mouseError)throw mouseError;}}
+    };
+    const readAuthority=async()=>{calls.push('authority');return authority(reads++);};
+    const record=async receipt=>{records.push(receipt);if(recordError)throw recordError;};
+    return {page,readAuthority,record,records,calls,counts:()=>({lookups,mouseCalls,reads})};
+}
+const firstSourceClick=h=>clickExactTodayMoveSourceRow(h.page,firstSourceScope,h.readAuthority,h.record);
+
+test('first Today activation waits for the same exact authoritative owner and stable replacement row, not merely a selected chip', async()=>{
+    const stale=firstSourceReadback({target:firstSourceGeometry({count:0,current:null})});
+    const before=firstSourceReadback(),replacement=firstSourceReadback({target:firstSourceGeometry({current:firstSourceRow({nodeId:2})})});
+    const states=[stale,before,replacement,replacement];let reads=0;
+    const result=await waitForTodayMoveSourceReady({...firstSourceScope,extensionId:'arcify',read:async()=>states[reads++],poll:boundedPoll});
+    assert.equal(result.target.current.nodeId,2);assert.equal(reads,4);
+    for(const change of [
+        state=>state.snapshot.activeSpaceId='destination',
+        state=>state.snapshot.tabs[0].windowId=8,
+        state=>state.snapshot.spaces[1].temporaryTabIds.push(11),
+        state=>state.snapshot.spaces[0].pinnedTabIds.push(11),
+        state=>state.target.current.tabId='011',
+        state=>state.target.current.bookmarkId='pin',
+        state=>state.target.current.connected=false,
+        state=>state.target.current.rects=[],
+        state=>state.target.count=2
+    ]){
+        const unready=firstSourceReadback();change(unready);
+        await assert.rejects(waitForTodayMoveSourceReady({...firstSourceScope,extensionId:'arcify',read:async()=>unready,poll:boundedPoll}),/Selection did not settle/);
+    }
+});
+
+test('first Today source uses one exact mouse input after rechecking authority and current geometry',async()=>{
+    const h=firstSourceHarness();await firstSourceClick(h);
+    assert.deepEqual(h.counts(),{lookups:1,mouseCalls:1,reads:2});
+    assert.deepEqual(h.calls,['authority','lookup','observe','scroll','point','authority','observe','mouse','dispose']);
+    assert.equal(h.records[0].status,'clicked');assert.equal(h.records[0].mouseClickAttempts,1);
+});
+test('first Today source permits one fresh lookup only for detached retained row and exact current replacement before input',async()=>{
+    const error=firstSourceScrollError(),h=firstSourceHarness([{scrollError:error,after:firstSourceReplaced()},{}]);
+    await firstSourceClick(h);assert.deepEqual(h.counts(),{lookups:2,mouseCalls:1,reads:3});
+    const receipt=h.records[0];assert.equal(receipt.observations[1].preInputVerified,true);
+    assert.equal(receipt.observations[1].source.connected,false);assert.equal(receipt.observations[1].current.tabId,'11');
+    assert.equal(receipt.observations[1].reacquisition,'detached-after-pre-input-scroll-failure');
+    assert.equal(receipt.mouseClickAttempts,1);
+    const early=firstSourceHarness([{before:firstSourceReplaced()},{}]);await firstSourceClick(early);
+    assert.deepEqual(early.counts(),{lookups:2,mouseCalls:1,reads:3});
+    assert.equal(early.records[0].observations[0].reacquisition,'detached-before-measurement');
+});
+for (const [name,after] of [
+    ['old row still connected',firstSourceGeometry()],
+    ['duplicate current row',firstSourceReplaced({count:2})],
+    ['no current row',firstSourceReplaced({count:0,current:null})],
+    ['wrong retained ID',firstSourceReplaced({source:firstSourceRow({connected:false,tabId:'12'})})],
+    ['wrong current ID',firstSourceReplaced({current:firstSourceRow({tabId:'12'})})],
+    ['changed Space',firstSourceReplaced({activeSpaces:['destination']})],
+    ['hidden replacement',firstSourceReplaced({current:firstSourceRow({display:'none',rects:[]})})],
+    ['saved rather than Today',firstSourceReplaced({current:firstSourceRow({bookmarkId:'saved'})})]
+]) test('first Today source refuses detached pre-input correction for '+name,async()=>{
+    const error=firstSourceScrollError(),h=firstSourceHarness([{scrollError:error,after}]);
+    await assert.rejects(firstSourceClick(h),actual=>actual===error);
+    assert.equal(h.counts().lookups,1);assert.equal(h.counts().mouseCalls,0);assert.equal(h.records[0].mouseClickAttempts,0);
+});
+test('first Today source never replays generic, uncertain, post-measurement or second-detachment input',async()=>{
+    for(const step of [
+        {scrollError:new Error('Node is detached from document'),after:firstSourceReplaced()},
+        {scrollError:firstSourceScrollError('\n    at async CdpMouse.click (file:///fixture/input.js:1:1)'),after:firstSourceReplaced()},
+        {pointError:new Error('Node is either not clickable or not an Element')},
+        {after:firstSourceReplaced()},
+        {after:firstSourceGeometry({pointHitsCurrent:false})},
+        {scrollError:firstSourceScrollError(),observationError:new Error('Detached handle unreadable')}
+    ]){
+        const h=firstSourceHarness([step]);await assert.rejects(firstSourceClick(h));assert.equal(h.counts().lookups,1);assert.equal(h.counts().mouseCalls,0);
+    }
+    const second=firstSourceHarness([{before:firstSourceReplaced()},{scrollError:firstSourceScrollError(),after:firstSourceReplaced()}]);
+    await assert.rejects(firstSourceClick(second));assert.equal(second.counts().lookups,2);assert.equal(second.counts().mouseCalls,0);
+    const uncertain=firstSourceHarness([{}],{mouseError:new Error('Actual mouse dispatch uncertain')});
+    await assert.rejects(firstSourceClick(uncertain),/mouse dispatch uncertain/);assert.equal(uncertain.counts().lookups,1);assert.equal(uncertain.counts().mouseCalls,1);
+    const capture=firstSourceHarness([{}],{recordError:new Error('Receipt write failed')});
+    await assert.rejects(firstSourceClick(capture),/Receipt write failed/);assert.equal(capture.counts().lookups,1);assert.equal(capture.counts().mouseCalls,1);
+});
+test('first Today source refuses stale authoritative owner before acquisition and before actual mouse input',async()=>{
+    const stale=firstSourceAuthority();stale.activeSpaceId='destination';
+    for(const failAt of [0,1,2]){
+        const h=firstSourceHarness(failAt===2?[{before:firstSourceReplaced()},{}]:[{}],
+            {authority:index=>index===failAt?stale:firstSourceAuthority()});
+        await assert.rejects(firstSourceClick(h),/same authoritative source/);assert.equal(h.counts().mouseCalls,0);
+    }
+});
+test('first Today source DOM observation ties exact retained row, active Space and point hit without changing the tree',()=>{
+    const {document}=parseHTML('<div id="spacesList"><div class="space active" data-space-id="source"><div data-tab-type="temporary"><div class="tab" data-tab-id="11"><span>Fixture</span></div></div></div><div class="space" data-space-id="destination"><div data-tab-type="temporary"><div class="tab" data-tab-id="11">Other</div></div></div></div>');
+    const previous={document:globalThis.document,getComputedStyle:globalThis.getComputedStyle,identity:globalThis.__todayMoveSourceIdentity};
+    const install=node=>{node.getClientRects=()=>node.isConnected?[{x:20,y:100,width:300,height:28}]:[];return node;};
+    Object.defineProperty(document,'visibilityState',{value:'visible'});
+    globalThis.document=document;globalThis.getComputedStyle=()=>({display:'block',visibility:'visible',opacity:'1',pointerEvents:'auto'});
+    delete globalThis.__todayMoveSourceIdentity;
+    try {
+        const selector=todayMoveSourceSelector('source',11),old=install(document.querySelector(selector)),before=document.toString();
+        document.elementFromPoint=()=>old.firstElementChild;
+        const observed=readTodayMoveSourceGeometry(old,{selector,point:{x:50,y:110}});
+        assert.equal(observed.count,1);assert.equal(observed.sourceIsCurrent,true);assert.equal(observed.pointHitsCurrent,true);assert.equal(document.toString(),before);
+        const replacement=install(old.cloneNode(true));old.replaceWith(replacement);document.elementFromPoint=()=>replacement;
+        const changed=readTodayMoveSourceGeometry(old,{selector,point:{x:50,y:110}});
+        assert.equal(changed.source.connected,false);assert.equal(changed.current.connected,true);assert.equal(changed.current.tabId,'11');
+        assert.notEqual(changed.source.nodeId,changed.current.nodeId);assert.equal(changed.sourceIsCurrent,false);
+        const duplicate=install(replacement.cloneNode(true));replacement.after(duplicate);
+        assert.equal(readTodayMoveSourceGeometry(replacement,{selector}).count,2);
+    } finally {globalThis.document=previous.document;globalThis.getComputedStyle=previous.getComputedStyle;
+        if(previous.identity===undefined)delete globalThis.__todayMoveSourceIdentity;else globalThis.__todayMoveSourceIdentity=previous.identity;}
+});
+
+
+test('first Today source requires one exact trusted plain click receipt, not merely an already-active tab',()=>{
+    const valid={type:'click',trusted:true,tabId:11,action:null,spaceId:null,ctrl:false,key:null};
+    assertFirstTodaySourceClickTrace([valid],11);
+    for(const trace of [[],[valid,valid],[{...valid,trusted:false}],[{...valid,tabId:12}],
+        [{...valid,tabId:null}],[{...valid,ctrl:true}],[{...valid,action:'closeTab'}],[{...valid,type:'contextmenu'}],
+        [valid,{...valid,type:'keydown',key:'Enter'}]])assert.throws(()=>assertFirstTodaySourceClickTrace(trace,11),/exactly one trusted plain click/);
 });

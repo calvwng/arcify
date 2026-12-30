@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { overlayRecoveryFixtureResponse, assertOverlayRecoveryEnvironment, assertRecoveryManifest,
     assertRecoverySourceUnchanged, assertRecoveryReload, installOverlayRecoveryTrace, readOverlayRecoveryTrace, stopOverlayRecoveryTrace,
     assertRecoveryTrace, assertRecoveryOrphanPreserved, assertRecoveredOverlay, assertLegacyOverlayPreserved, assertRecoveryNativeTabs,
-    assertOneRecoveryReceiver, assertRecoveryTrustedTyping, assertUncertainRecoveryTrace, assertRecoveryWorkerStopped, assertRecoveryWindowsUnchanged, assertColdRecoveryWake, recordOverlayRecoveryFailure } from '../../scripts/paired-chrome-overlay-recovery.mjs';
+    assertOneRecoveryReceiver, assertRecoveryTrustedTyping, assertUncertainRecoveryTrace, assertRecoveryWorkerStopped, selectColdRecoveryWorker, assertRecoveryWindowsUnchanged, assertColdRecoveryWake, recordOverlayRecoveryFailure } from '../../scripts/paired-chrome-overlay-recovery.mjs';
 const id = 'a'.repeat(32), nonce = 'b'.repeat(32), url = `http://localhost:1234/overlay-recovery-host?nonce=${nonce}`;
 const source = { id: 12, windowId: 3, url, active: true, incognito: false, pinned: false, index: 0, groupId: 5 };
 const manifest = { permissions: ['activeTab', 'scripting'], commands: { toggleSpotlightNewTab: { suggested_key: { default: 'Alt+T' } } } };
@@ -196,4 +196,32 @@ test('recovery cannot proceed when reload setup removes, replaces or edits the i
             assert.throws(() => assertRecoveryOrphanPreserved(before, { ...before, ...patch }));
         }
     }
+});
+
+test('cold worker discovery ignores the cached terminated wrapper and binds the selected fresh raw target', async () => {
+    const workerUrl = 'chrome-extension://' + id + '/background.js';
+    const handle = (type, url) => ({ type: () => type, url: () => url });
+    const terminated = handle('service_worker', workerUrl), replacement = handle('service_worker', workerUrl);
+    const old = { targetId: 'old', type: 'service_worker', url: workerUrl };
+    const fresh = { ...old, targetId: 'new' }, operations = [];
+    const browser = { async waitForTarget(predicate) {
+        // The ordinary URL-only predicate would accept the first cached old
+        // wrapper before the new native Target.targetCreated callback arrives.
+        for (const target of [terminated, handle('page', workerUrl), handle('service_worker', 'other'), replacement]) {
+            if (predicate(target)) return target;
+        }
+        throw Error('No fresh target');
+    } };
+    const observe = async target => {
+        operations.push(target);
+        return { async send(command) { assert.equal(command, 'Target.getTargetInfo'); return { targetInfo: fresh }; } };
+    };
+    const selected = await selectColdRecoveryWorker({ browser, terminatedTarget: terminated, old, observeReplacementWorker: observe });
+    assert.equal(selected.target, replacement);
+    assert.equal(selected.targetInfo.targetId, 'new');
+    assert.deepEqual(operations, [replacement], 'Never attach an observer or evaluate the detached cached wrapper');
+    await assert.rejects(selectColdRecoveryWorker({ browser, terminatedTarget: terminated, old,
+        observeReplacementWorker: async () => ({ send: async () => ({ targetInfo: old }) }) }), /different raw worker/);
+    await assert.rejects(selectColdRecoveryWorker({ browser, terminatedTarget: terminated, old,
+        observeReplacementWorker: async () => ({ send: async () => ({ targetInfo: { ...fresh, url: 'other' } }) }) }));
 });

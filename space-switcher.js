@@ -4,9 +4,10 @@ import { applySpaceSwitcherTheme } from './sidebar-theme.js';
 const CHIP = 'button[data-space-id]';
 const BEFORE = 'space-drop-before';
 const AFTER = 'space-drop-after';
+const switcherTitle = (name, shortcut = '') => `${name}${shortcut ? '\nShortcut: ' + shortcut : ''}\nDrag to reorder. Keyboard: Left/Right or Home/End to focus; Enter/Space to switch; Alt+Shift+Left or Right to reorder. Right-click or Shift+F10 for Space options.`;
 
 // Mount once. Rendering replaces only chips, never installs another listener.
-export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, activate, move, onDragState = () => {}, report = () => {} }) {
+export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, activate, move, onDragState = () => {}, report = () => {}, getShortcutAssignments = null, shortcutHintDelay = 280 }) {
     const document = container.ownerDocument;
     const view = document.defaultView;
     // A body-level overlay escapes both the switcher's fading mask and the
@@ -23,11 +24,87 @@ export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, ac
     let pointer = null;
     let frame = null;
     let lastTime = null;
+    let hintOwner = null, hintGeneration = 0, hintTimer = null, pointerOwner = null;
+    let restoringFocus = false;
+    const useOwnHint = typeof getShortcutAssignments === 'function';
+    // Native title tooltips snapshot their text before asynchronous command
+    // assignment reads return. Use one ordinary, accessible tooltip instead,
+    // with no native title underneath it and no simulated pointer events.
+    const hint = useOwnHint ? document.createElement('div') : null;
+    if (hint) {
+        hint.id = 'space-shortcut-hint'; hint.className = 'space-shortcut-hint';
+        hint.setAttribute('role', 'tooltip'); hint.hidden = true;
+        document.body.appendChild(hint);
+    }
     const buttons = () => [...container.querySelectorAll(CHIP)];
     const chip = target => {
         const button = target?.closest?.(CHIP);
         return container.contains(button) ? button : null;
     };
+    function clearShortcutHint() {
+        hintGeneration++;
+        if (hintTimer !== null) clearTimeout(hintTimer);
+        hintTimer = null;
+        if (hintOwner && hint && hintOwner.getAttribute('aria-describedby') === hint.id) hintOwner.removeAttribute('aria-describedby');
+        hintOwner = null;
+        if (hint) { hint.hidden = true; hint.textContent = ''; }
+    }
+    function paintShortcutHint(button) {
+        if (!hint || hintOwner !== button || !button.isConnected || !container.contains(button)) return;
+        const rect = button.getBoundingClientRect(), width = view.innerWidth, height = view.innerHeight;
+        hint.hidden = false;
+        const bounds = hint.getBoundingClientRect();
+        if (![rect.left, rect.right, rect.top, rect.bottom, rect.width, bounds.width, bounds.height, width, height].every(Number.isFinite)) { clearShortcutHint(); return; }
+        const above = rect.top - bounds.height, below = rect.bottom;
+        // Keep the chip itself uncovered, even in a very short sidebar.
+        const top = above >= 4 ? above : below + bounds.height <= height - 4 ? below : null;
+        if (top === null || rect.right <= 0 || rect.left >= width) { clearShortcutHint(); return; }
+        hint.style.left = Math.max(4, Math.min(rect.left + (rect.width - bounds.width) / 2, width - bounds.width - 4)) + 'px';
+        hint.style.top = top + 'px';
+        button.setAttribute('aria-describedby', hint.id);
+    }
+    async function showShortcutHint(button, keyboard = false) {
+        if (hintOwner === button) return;
+        clearShortcutHint();
+        if (!button || draggedId || saving || !hint) return;
+        const snapshot = getSpaces();
+        const index = snapshot.findIndex(space => space.id === button.dataset.spaceId);
+        if (index < 0 || snapshot.filter(space => space.id === button.dataset.spaceId).length !== 1) return;
+        const id = button.dataset.spaceId, name = snapshot[index].name, order = snapshot.map(space => space.id);
+        const ticket = hintGeneration;
+        hintOwner = button;
+        hint.textContent = switcherTitle(name);
+        const current = () => {
+            if (ticket !== hintGeneration || hintOwner !== button || !button.isConnected || !container.contains(button) || draggedId || saving) return false;
+            const spaces = getSpaces();
+            return spaces[index]?.id === id && spaces[index].name === name && spaces.length === order.length &&
+                spaces.every((space, at) => space.id === order[at]);
+        };
+        hintTimer = setTimeout(() => {
+            hintTimer = null;
+            if (current()) paintShortcutHint(button);
+            else if (ticket === hintGeneration) clearShortcutHint();
+        }, keyboard ? 0 : shortcutHintDelay);
+        // The browser reports assignments by current slot, not by profile, URL
+        // or Space name. An unavailable/unassigned command leaves generic text.
+        if (index >= 5) return;
+        const command = 'goToSpace' + (index + 1);
+        try {
+            const commands = await getShortcutAssignments();
+            if (!current()) {
+                if (ticket === hintGeneration) clearShortcutHint();
+                return;
+            }
+            const matches = Array.isArray(commands) ? commands.filter(item => item?.name === command) : [];
+            const shortcut = matches.length === 1 && typeof matches[0].shortcut === 'string' ? matches[0].shortcut.trim() : '';
+            if (shortcut && shortcut.length <= 80 && !/[\x00-\x1f\x7f]/.test(shortcut)) {
+                hint.textContent = switcherTitle(name, shortcut);
+                // If the initial dwell already elapsed, update the displayed
+                // tooltip in place; no second hover or pointer movement.
+                if (!hint.hidden) paintShortcutHint(button);
+            }
+        } catch { /* Unavailable assignments never become guessed keyboard hints. */ }
+    }
     function clearIndicator() {
         buttons().forEach(button => button.classList.remove(BEFORE, AFTER));
         indicator.hidden = true;
@@ -44,6 +121,8 @@ export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, ac
     function render() {
         if (draggedId || saving) { needsRender = true; refreshIndicator(true); return; }
         needsRender = false;
+        clearShortcutHint();
+        pointerOwner = null;
         const focusedId = chip(document.activeElement)?.dataset.spaceId;
         container.replaceChildren();
         for (const space of getSpaces()) {
@@ -69,10 +148,11 @@ export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, ac
                 button.setAttribute('aria-current', 'true');
             }
             button.setAttribute('aria-label', `Switch to space ${space.name}`);
-            button.setAttribute('aria-keyshortcuts', 'Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Shift+F10');
-            button.title = `${space.name}\nDrag to reorder. Keyboard: Alt+Shift+Left or Right. Right-click or Shift+F10 for Space options.`;
+            button.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Home End Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Shift+F10');
+            if (useOwnHint) button.setAttribute('aria-description', switcherTitle(space.name));
+            else button.title = switcherTitle(space.name);
             container.appendChild(button);
-            if (space.id === focusedId) button.focus();
+            if (space.id === focusedId) { restoringFocus = true; try { button.focus(); } finally { restoringFocus = false; } }
         }
     }
     function finishDrag() {
@@ -156,6 +236,7 @@ export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, ac
     async function commit(operation) {
         if (!operation || saving) return;
         saving = true;
+        clearShortcutHint();
         container.setAttribute('aria-busy', 'true');
         try {
             await move(operation);
@@ -168,6 +249,38 @@ export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, ac
             render();
         }
     }
+    if (hint) {
+        const insideHint = target => target?.nodeType === 1 && hint.contains(target);
+        container.addEventListener('pointerover', event => {
+            const button = chip(event.target);
+            if (!button || button === chip(event.relatedTarget)) return;
+            pointerOwner = button;
+            void showShortcutHint(button);
+        });
+        container.addEventListener('pointerout', event => {
+            const button = chip(event.target);
+            if (!button || chip(event.relatedTarget) === button || (hintOwner === button && insideHint(event.relatedTarget))) return;
+            if (pointerOwner === button) pointerOwner = null;
+            if (hintOwner === button && document.activeElement !== button) clearShortcutHint();
+        });
+        // A visible tooltip is hoverable and never focusable or actionable.
+        // It closes before pointerdown, drag, scroll, Escape, or context menus.
+        hint.addEventListener('pointerover', () => { pointerOwner = hintOwner; });
+        hint.addEventListener('pointerout', event => {
+            if (insideHint(event.relatedTarget) || chip(event.relatedTarget) === hintOwner) return;
+            pointerOwner = null;
+            if (document.activeElement !== hintOwner) clearShortcutHint();
+        });
+        container.addEventListener('focusin', event => {
+            if (!restoringFocus) void showShortcutHint(chip(event.target), true);
+        });
+        container.addEventListener('focusout', event => {
+            if (hintOwner === chip(event.target) && pointerOwner !== hintOwner && chip(event.relatedTarget) !== hintOwner) clearShortcutHint();
+        });
+        document.addEventListener('pointerdown', clearShortcutHint, true);
+        document.addEventListener('contextmenu', clearShortcutHint, true);
+        document.addEventListener('dragstart', clearShortcutHint, true);
+    }
     container.addEventListener('click', event => {
         const button = chip(event.target);
         if (!button || event.button > 0 || draggedId || (event.detail !== 0 && Date.now() < suppressClickUntil)) return;
@@ -178,6 +291,7 @@ export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, ac
         if (!button || saving || !event.dataTransfer || !getSpaces().some(space => space.id === button.dataset.spaceId)) { event.preventDefault(); return; }
         event.stopPropagation();
         clearFeedback();
+        clearShortcutHint();
         draggedId = button.dataset.spaceId;
         event.dataTransfer.setData('application/x-arcify-space', draggedId);
         event.dataTransfer.setData('text/plain', draggedId);
@@ -210,14 +324,31 @@ export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, ac
     });
     document.addEventListener('dragend', finishDrag);
     document.addEventListener('drop', event => { if (!container.contains(event.target)) finishDrag(); }, true);
-    document.addEventListener('scroll', () => refreshIndicator(true), true);
+    document.addEventListener('scroll', () => { clearShortcutHint(); refreshIndicator(true); }, true);
     document.addEventListener('dragleave', event => { if (!event.relatedTarget) clearFeedback(); });
-    view.addEventListener('resize', () => refreshIndicator(true));
-    view.addEventListener('blur', finishDrag);
+    view.addEventListener('resize', () => { clearShortcutHint(); refreshIndicator(true); });
+    view.addEventListener('blur', () => { clearShortcutHint(); finishDrag(); });
     document.addEventListener('keydown', event => {
-        if (event.key === 'Escape') finishDrag();
+        if (event.key === 'Escape') { clearShortcutHint(); finishDrag(); }
     });
     container.addEventListener('keydown', event => {
+        // Browsing the chips is focus-only. The native button click remains
+        // the explicit activation (Enter/Space), and modified reorder is separate.
+        if (!event.defaultPrevented && !event.isComposing && !event.altKey && !event.shiftKey &&
+            !event.ctrlKey && !event.metaKey && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+            const button = chip(event.target);
+            if (!button) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (saving || draggedId) return;
+            const list = buttons().filter(item => !item.disabled);
+            const index = list.indexOf(button);
+            if (index < 0) return;
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? list.length - 1 :
+                index + (event.key === 'ArrowLeft' ? -1 : 1);
+            if (next !== index) list[next]?.focus();
+            return;
+        }
         if (!event.altKey || !event.shiftKey || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
         const button = chip(event.target);
         if (!button) return;
@@ -231,5 +362,5 @@ export function createSpaceSwitcher({ container, getSpaces, getActiveSpaceId, ac
         if (index < 0 || !anchor) return;
         void commit({ spaceId: button.dataset.spaceId, anchorSpaceId: anchor.id, position: offset < 0 ? 'before' : 'after' });
     });
-    return { render, refresh: () => refreshIndicator(true) };
+    return { render, refresh: () => { clearShortcutHint(); refreshIndicator(true); } };
 }

@@ -101,6 +101,57 @@ export function installNewTabRowTrace() {
     globalThis.__newTabRowTrace = { events, stop: () => { for (const name of ['click', 'keydown']) document.removeEventListener(name, listener, true); } };
 }
 
+// Read-only readiness may be sampled repeatedly as the native panel repaints.
+// Never retry a pointer action: a detached/uncertain input may already have fired.
+export async function stableFixtureChipPoint(spaceId) {
+    const find = () => [...document.querySelectorAll('#spaceSwitcher > button[data-space-id]')].filter(b => b.dataset.spaceId === spaceId);
+    const found = find(), button = found.length === 1 ? found[0] : null;
+    if (!button?.isConnected || button.disabled) return false;
+    button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const sample = () => {
+        const exact = find(); if (exact.length !== 1 || exact[0] !== button || !button.isConnected || button.disabled) return null;
+        const { x, y, width, height } = button.getBoundingClientRect();
+        const point = { x: x + width / 2, y: y + height / 2, width, height };
+        const hit = document.elementFromPoint(point.x, point.y);
+        return width > 0 && height > 0 && hit && button.contains(hit) ? point : null;
+    };
+    const a = sample(); if (!a) return false;
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    const b = sample(); if (!b) return false;
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    const c = sample();
+    return c && Object.keys(a).every(k => a[k] === b[k] && b[k] === c[k]) ? { x: c.x, y: c.y } : false;
+}
+
+export async function clickFixtureChipOnce(page, spaceId) {
+    const pointHandle = await page.waitForFunction(stableFixtureChipPoint, { timeout: 10000, polling: 50 }, spaceId);
+    let point;
+    try { point = await pointHandle.jsonValue(); } finally { await pointHandle.dispose(); }
+    const armed = await page.evaluate(({ spaceId, point }) => {
+        const nodes = [...document.querySelectorAll('#spaceSwitcher > button[data-space-id]')].filter(b => b.dataset.spaceId === spaceId);
+        const b = nodes.length === 1 ? nodes[0] : null, hit = document.elementFromPoint(point.x, point.y);
+        if (!b?.isConnected || b.disabled || !hit || !b.contains(hit) || globalThis.__newTabFixtureChipReceipt) return false;
+        const events = [];
+        const observe = e => events.push({ spaceId: e.target?.closest?.('#spaceSwitcher > button[data-space-id]')?.dataset.spaceId ?? null,
+            trusted: e.isTrusted, button: e.button, detail: e.detail });
+        document.addEventListener('click', observe, true);
+        globalThis.__newTabFixtureChipReceipt = { events, observe }; return true;
+    }, { spaceId, point });
+    assert(armed, 'Exact visible Space chip changed before pointer dispatch; no click was sent.');
+    let failure, receipt;
+    try { await page.mouse.click(point.x, point.y); } catch (error) { failure = error; }
+    try {
+        receipt = await page.evaluate(() => {
+            const capture = globalThis.__newTabFixtureChipReceipt; if (!capture) return null;
+            document.removeEventListener('click', capture.observe, true);
+            delete globalThis.__newTabFixtureChipReceipt; return capture.events;
+        });
+    } catch (error) { if (!failure) throw error; }
+    if (failure) throw failure;
+    assert.deepEqual(receipt, [{ spaceId, trusted: true, button: 0, detail: 1 }], 'One trusted primary click must reach the exact Space chip.');
+    return receipt[0];
+}
+
 // Input checkpoints must never replace the accumulated layout/draft/fallback proof.
 export function recordNewTabRowEvidence(report, observation) {
     if (observation.phase === 'native-new-tab-input') {
@@ -160,6 +211,11 @@ export async function exerciseNativeNewTabRow({ page, helper, apiPage, peerPage,
             windowId: (await chrome.windows.getCurrent()).id, visibility: document.visibilityState }));
         assert.equal(hosting.tab, null); assert.equal(hosting.windowId, windowId); assert.equal(hosting.visibility, 'visible');
         await record({ phase: 'native-new-tab-input', label, hosting }); return action();
+    };
+    const selectFixture = async label => {
+        const receipt = await input(label, () => clickFixtureChipOnce(page, folder.spaceId));
+        (evidence.spaceSelections ||= []).push({ label, ...receipt });
+        await record(structuredClone(evidence));
     };
     const focusWindow = () => apiPage.evaluate(windowId => chrome.windows.update(windowId, { focused: true }), windowId);
     const option = async value => {
@@ -246,11 +302,11 @@ export async function exerciseNativeNewTabRow({ page, helper, apiPage, peerPage,
             return { folderId: folder.id, spaceId: state.spaces.find(space => space.bookmarkFolderId === folder.id).id };
         });
         await page.waitForSelector(`#spaceSwitcher > button[data-space-id="${folder.spaceId}"]`);
-        await input('Select genuinely empty Space', () => page.click(`#spaceSwitcher > button[data-space-id="${folder.spaceId}"]`));
+        await selectFixture('Select genuinely empty Space');
         await poll(snapshot, state => state.activeSpaceId === folder.spaceId, 'empty current Space');
         await layout('empty-saved-inverted', folder.spaceId, inverted);
         await option(false);
-        await input('Keep empty Space selected after returning from options', () => page.click(`#spaceSwitcher > button[data-space-id="${folder.spaceId}"]`));
+        await selectFixture('Keep empty Space selected after returning from options');
         await poll(snapshot, state => state.activeSpaceId === folder.spaceId, 'empty current Space after options');
         await layout('empty-saved-normal', folder.spaceId, inverted);
         await apiPage.evaluate(id => chrome.bookmarks.update(id, { title: 'New Tab row renamed fixture' }), folder.folderId);
@@ -260,7 +316,7 @@ export async function exerciseNativeNewTabRow({ page, helper, apiPage, peerPage,
             await apiPage.click('#bridgeDisconnect'); await apiPage.waitForSelector('#bridgeStatus[data-state="disabled"]');
         }); disconnected = true;
         await focusWindow();
-        await input('Keep empty Space selected after disconnect', () => page.click(`#spaceSwitcher > button[data-space-id="${folder.spaceId}"]`));
+        await selectFixture('Keep empty Space selected after disconnect');
         await poll(read, state => state.activeSpaces[windowId] === folder.spaceId, 'empty current Space after disconnect');
         const beforeFallback = await read();
         await input('Open one ordinary New Tab while companion is disconnected', () => page.click('#newTabBtn'));

@@ -53,7 +53,7 @@ export function createTodayTabSelection({ document, getContext, onGesture = () =
         status.hidden = !selected.size; status.dataset.count = String(selected.size);
         status.textContent = selected.size > MAX_TODAY_SELECTION
             ? `${selected.size} Today tabs selected. Select at most ${MAX_TODAY_SELECTION} for one action.`
-            : selected.size ? `${selected.size} Today tab${selected.size === 1 ? '' : 's'} selected. Right-click for actions. Escape clears selection.` : '';
+            : selected.size ? `${selected.size} Today tab${selected.size === 1 ? '' : 's'} selected. Right-click for actions. Delete on a selected row closes tabs. Esc clears.` : '';
     }
     function clear({ keepAnchor = false } = {}) {
         interaction++;
@@ -163,5 +163,6 @@ export function createTodayTabSelection({ document, getContext, onGesture = () =
     });
     return { register, clear, reconcile, freeze, validate, captureActivation,
         isSelected: element => { reconcile(); return selected.get(Number(element.dataset.tabId))?.element === element; },
+        hasSelection: () => { reconcile(); return selected.size > 0; },
         isBatch: () => { reconcile(); return selected.size > 1; } };
 }

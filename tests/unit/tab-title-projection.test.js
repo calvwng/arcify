@@ -58,3 +58,18 @@ test('live projections resolve saved pins by exact bookmark and owning Space des
     chrome.bookmarks.get = async () => { throw new Error('Folder unavailable'); };
     assert.deepEqual(await titles(), ['Page 1', 'Stale second alias', 'Page 3', 'Page 4']);
 });
+
+test('live search does not present an old alias as the identity of an unidentified saved pin', async () => {
+    const url = 'https://same.test/repeated';
+    const tabs = [1, 2, 3].map(id => ({id, title: 'Native ' + id, windowId: 1, url}));
+    const overrides = {1:{name:'Old guessed name'}, 2:{name:'Ordinary user alias'}, 3:{name:'Retained exact alias'}};
+    const bindings = {3:{bookmarkId:'known', pinnedUrl:url}};
+    // The tree is temporarily unavailable, but exact legacy metadata and the
+    // ordinary Today alias must retain their old behavior.
+    globalThis.chrome = {storage:{local:{get:async()=>({tabNameOverridesById:overrides,pinnedTabStatesById:bindings})}},
+        bookmarks:{get:async()=>{throw Error('Missing folder');}}};
+    const projected=await projectLiveTabTitles(tabs,[{id:'a',bookmarkFolderId:'folder-a',spaceBookmarks:[1,3],temporaryTabs:[2]}]);
+    assert.deepEqual(projected.map(t=>t.title),['Native 1','Ordinary user alias','Retained exact alias']);
+    assert.equal(overrides[1].name,'Old guessed name');
+    assert.deepEqual(tabs.map(t=>t.title),['Native 1','Native 2','Native 3']);
+});

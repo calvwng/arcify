@@ -980,6 +980,10 @@ test('Confirm rejects navigation during fresh candidate generation', async () =>
     await assert.rejects(s.review('confirmRecovery'), { code: 'STALE_RECOVERY' });
     assert.deepEqual(s.favorites.state.bindings, []); assert(s.favorites.ownsTab(101));
     assert(!effects.some(([kind]) => ['remove', 'create', 'update'].includes(kind)));
+    // onUpdated enqueues a real Space persistence operation behind the
+    // rejected review. Drain it before the next fixture replaces global chrome
+    // and its storage mocks; the result assertions above are unchanged.
+    await s.idle();
 });
 
 test('Undo preserves stable source Space and neighbor order after a second full restart', async () => {

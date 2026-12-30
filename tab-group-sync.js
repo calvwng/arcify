@@ -3,16 +3,19 @@
 import { normalizeSpaceColor } from './space-colors.js';
 import { hasNativeSplit } from './native-split-safety.js';
 
-const exclusionHooks = (options = {}) => {
-    const excludedWindow = id => options.isExcludedWindow?.(id) || false;
-    const excluded = tab => options.isExcludedTab?.(tab) || excludedWindow(tab?.windowId);
+const exclusionHooks = (options = {}, layoutDeferred) => {
+    const windowReason = id => options.isExcludedWindow?.(id) ? 'excluded'
+        : layoutDeferred?.(id) ? 'layout' : null;
+    const reason = tab => options.isExcludedTab?.(tab) ? 'excluded' : windowReason(tab?.windowId);
+    const excludedWindow = id => Boolean(windowReason(id));
+    const excluded = tab => Boolean(reason(tab));
     const query = async filter => {
         const tabs = await chrome.tabs.query(filter);
         for (const tab of tabs) options.observeTab?.(tab);
         await options.flushObserved?.();
         return tabs;
     };
-    return { excluded, excludedWindow, query };
+    return { excluded, excludedWindow, query, reason };
 };
 
 export async function detachGlobalTabs(tabIds, options = {}) {
@@ -38,8 +41,7 @@ export async function syncSpaceGroups(spaces, activeSpaces = {}, globalTabIds = 
     // Ownership promotion must eject only the exact Favorite, even when group
     // projection is disabled; otherwise a prior collapsed group hides it.
     await detachGlobalTabs(globalTabIds, options);
-    const { excluded, excludedWindow, query } = exclusionHooks({...options,
-        isExcludedWindow:id=>options.isExcludedWindow?.(id)||options.isProjectionDeferredWindow?.(id)});
+    const { excluded, excludedWindow, query, reason } = exclusionHooks(options, options.isProjectionDeferredWindow);
     const globalIds = new Set(globalTabIds);
     const { syncTabGroups = false } = await chrome.storage.sync.get('syncTabGroups');
     if (!syncTabGroups) {
@@ -84,8 +86,20 @@ export async function syncSpaceGroups(spaces, activeSpaces = {}, globalTabIds = 
             moveIndex: targetMembers.length ? Math.min(...targetMembers.map(tab => tab.index)) : null };
     };
     const windowGroups = new Map();
+    const layoutDecisions = new Map();
+    const projectableMember = tab => {
+        if (!tab || tab.pinned || globalIds.has(tab.id)) return false;
+        const why = reason(tab);
+        // Record the actual membership filter decision, never infer it from
+        // absent groups. Private, transient, protected and split-only members
+        // cannot create a diagnostic for an otherwise unobserved window.
+        if (options.onLayoutPass && why !== 'excluded' && tab.incognito === false
+            && Number.isSafeInteger(tab.windowId) && tab.windowId > 0 && !hasNativeSplit(tab))
+            layoutDecisions.set(tab.windowId, why === 'layout');
+        return !why;
+    };
     for (const space of spaces) {
-        const members = [...space.spaceBookmarks, ...space.temporaryTabs].map(id => byId.get(id)).filter(t => t && !t.pinned && !globalIds.has(t.id) && !excluded(t));
+        const members = [...space.spaceBookmarks, ...space.temporaryTabs].map(id => byId.get(id)).filter(projectableMember);
         const windows = [...new Set(members.map(t => t.windowId))];
         for (const windowId of windows) {
             if (excludedWindow(windowId)) continue;
@@ -170,5 +184,6 @@ export async function syncSpaceGroups(spaces, activeSpaces = {}, globalTabIds = 
         }
     }
     await chrome.storage.session.set({ spaceGroupProjection: next, spaceGroupSplitDeferrals: [...deferred.values()] });
+    options.onLayoutPass?.(layoutDecisions);
     return { deferred: [...deferred.values()] };
 }

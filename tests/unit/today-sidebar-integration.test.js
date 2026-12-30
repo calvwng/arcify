@@ -119,7 +119,7 @@ globalThis.chrome = {
         } },
     storage: { onChanged, local: area(local), sync: area(settings), session: area(session) },
     windows: { async update(id, properties) { mutations.push(['window-update',id,properties]); return {id,...properties}; }, async getAll() { return [{id:10,type:'normal'}, {id:20,type:'normal'}]; }, async get(id) { return { id, type: 'normal', incognito: false }; }, getCurrent(_options, callback) { callback?.({ id: 10 }); return Promise.resolve({ id: 10 }); } },
-    tabs: { ...Object.fromEntries(['onActivated', 'onCreated', 'onUpdated', 'onRemoved', 'onAttached', 'onDetached', 'onMoved'].map(name => [name, listeners()])),
+    tabs: { ...Object.fromEntries(['onActivated', 'onCreated', 'onUpdated', 'onRemoved', 'onAttached', 'onDetached', 'onMoved', 'onReplaced'].map(name => [name, listeners()])),
         async query(query) { return structuredClone(tabs.filter(tab => (!query.windowId || tab.windowId === query.windowId) && (!query.active || tab.active))); },
         async get(id) { await beforeGetTab?.(id); return structuredClone(tabs.find(tab => tab.id === id)); },
         async remove(id) { tabs.splice(tabs.findIndex(tab => tab.id === id), 1); await beforeRemove?.(id); await chrome.tabs.onRemoved.emit(id, { windowId: 10 }); },
@@ -200,6 +200,87 @@ test.beforeEach(async t=>{
  store.spaces=storedSpaces;store.active=session.activeSpaces;
  await publishSpaces();await refresh();
  event(document.querySelector('#spaceSwitcher button[data-space-id="alpha"]'),'click');await wait(100);await refresh();
+});
+
+test('Archive Tab uses the clicked row once per menu activation', async t => {
+    const original = chrome.runtime.sendMessage;
+    const requests = [];
+    let reply;
+    chrome.runtime.sendMessage = message => {
+        if (message.type !== 'archiveStore' || message.action !== 'archive') return original(message);
+        requests.push(structuredClone(message));
+        return new Promise(resolve => { reply = resolve; });
+    };
+    const menu = () => document.getElementById('tab-context-menu');
+    const archive = () => [...menu().querySelectorAll('.context-menu-item')].find(item => item.textContent === 'Archive Tab');
+    const expected = { type: 'archiveStore', action: 'archive', tabId: 4, windowId: 10, spaceId: 'alpha',
+        bookmarkFolderId: 'p', url: 'https://same.test/' };
+    try {
+        for (const key of ['Enter', ' ']) await t.test(`keyboard activation with ${key === ' ' ? 'Space' : key}`, async () => {
+            clear();
+            await splitKeyboardMenu(4);
+            const option = archive();
+            assert.equal(option.getAttribute('role'), 'menuitem');
+            assert.equal(option.getAttribute('tabindex'), '0');
+            event(menu(), 'keydown', { key: 'Home' });
+            const itemCount = menu().querySelectorAll('[role="menuitem"]').length;
+            for (let n = 0; n < itemCount && document.activeElement !== option; n++) {
+                event(document.activeElement, 'keydown', { key: 'ArrowDown' });
+            }
+            assert.equal(document.activeElement, option);
+            const before = requests.length;
+            for (const extra of [{ repeat: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }]) {
+                event(option, 'keydown', { key, ...extra });
+            }
+            assert.equal(requests.length, before);
+            assert(event(option, 'keydown', { key }).defaultPrevented);
+            event(option, 'keydown', { key, repeat: true }); option.click();
+            assert.deepEqual(requests.slice(before), [expected]);
+            reply({ success: true, result: { archived: true } });
+            await wait(30);
+            assert.equal(menu(), null);
+            option.click();
+            assert.equal(requests.length, before + 1);
+        });
+
+        await t.test('dismissed menus do nothing and double click sends one request', async () => {
+            clear();
+            const before = requests.length;
+            await context(4);
+            const staleOption = archive();
+            clear();
+            staleOption.click(); event(staleOption, 'keydown', { key: 'Enter' });
+            assert.equal(requests.length, before);
+
+            await context(4);
+            const pointerOption = archive();
+            pointerOption.click(); pointerOption.click();
+            assert.deepEqual(requests.slice(before), [expected]);
+            assert.equal(pointerOption.getAttribute('aria-disabled'), 'true');
+            reply({ success: false, error: 'This tab changed. Reopen its menu.' });
+            await wait(30);
+            assert.equal(archive(), pointerOption);
+            assert.equal(pointerOption.hasAttribute('aria-disabled'), false);
+            assert.match(document.body.textContent, /This tab changed\. Reopen its menu\./);
+        });
+
+        await t.test('closed pins and a two-tab selection have no Archive Tab action', async () => {
+            clear();
+            await pinContext('b10');
+            assert.equal(archive(), undefined);
+            clear();
+            event(live(3), 'click', { ctrlKey: true });
+            event(live(4), 'click', { ctrlKey: true });
+            await context(4);
+            assert.equal(archive(), undefined);
+            assert.deepEqual(selected().sort(), [3, 4]);
+            assert.equal(tabs.find(tab => tab.active).id, 1);
+        });
+    } finally {
+        reply?.({ success: true, result: { archived: true } });
+        chrome.runtime.sendMessage = original;
+        clear();
+    }
 });
 
 test('built-in diagnostic captures plain-click batch through real sidebar menu without recovery writes',async()=>{
@@ -392,6 +473,143 @@ test('real sidebar copies clicked row rather than active tab, exposes live mute,
 });
 
 
+test('real sidebar Copy Saved URL is distinct, fresh and read-only on an away inactive Space pin', async () => {
+    const tab = tabs.find(item => item.id === 2);
+    const saved = bookmarks.find(item => item.id === 'b30');
+    assert(tab && saved && !tab.active, 'Use the inactive pin rather than the active page');
+    const original = structuredClone(tab);
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const requests = [], copied = [], savedUrl = saved.url;
+    const currentUrl = new URL('/other/path?value=kept#part', savedUrl).href;
+    const nativeState = patch => {
+        for (const key of Object.keys(tab)) delete tab[key];
+        Object.assign(tab, structuredClone(original), { status: 'complete', incognito: false, url: currentUrl }, patch);
+    };
+    const readProof = () => structuredClone({ tabs, bookmarks, storedSpaces, bindings: local.pinnedTabStatesById,
+        aliases: local.tabNameOverridesById, mutations });
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { async writeText(value) { copied.push(value); } } } });
+    beforeTabMenuRequest = message => { requests.push(structuredClone(message)); };
+    try {
+        nativeState({});
+        await chrome.tabs.onUpdated.emit(tab.id, { url: tab.url, status: 'complete' }, structuredClone(tab));
+        await refresh();
+        assert.equal(live(2).dataset.pinnedUrl, savedUrl);
+        const proof = readProof(), expected = { currentUrl, savedUrl };
+        await pinContext('b30');
+        assert.equal(menuItem('copyLink').textContent, 'Copy Link');
+        const mouse = menuItem('copySavedUrl');
+        assert(mouse); assert.equal(mouse.textContent, 'Copy Saved URL'); assert.equal(mouse.getAttribute('role'), 'menuitem');
+        event(mouse, 'click'); await wait(50);
+        assert.deepEqual(requests, [{ type: 'tabMenuAction', windowId: 10, spaceId: 'alpha', bookmarkFolderId: 'p',
+            tabId: 2, bookmarkId: 'b30', parentId: 'p', action: 'copySavedUrl', expected }]);
+        assert.deepEqual(copied, [savedUrl]);
+        assert.match(document.getElementById('favoritesDropNotice').textContent, /Saved URL copied/);
+        assert.deepEqual(readProof(), proof);
+
+        clear(); const origin = live(2); origin.focus();
+        event(origin, 'keydown', { key: 'F10', shiftKey: true }); await wait(30);
+        const keyboard = menuItem('copySavedUrl'); assert(keyboard); keyboard.focus();
+        event(keyboard, 'keydown', { key: 'Enter' }); event(keyboard, 'click'); await wait(50);
+        assert.equal(document.getElementById('tab-context-menu'), null);
+        assert.equal(document.activeElement, origin);
+        assert.deepEqual(requests, [requests[0], requests[0]], 'Exactly one request per explicit menu activation');
+        assert.deepEqual(copied, [savedUrl, savedUrl]);
+        assert.deepEqual(readProof(), proof);
+
+        await pinContext('b30'); event(menuItem('copyLink'), 'click'); await wait(50);
+        assert.equal(requests.at(-1).action, 'copyLink');
+        assert.deepEqual(copied, [savedUrl, savedUrl, currentUrl]);
+        assert.deepEqual(readProof(), proof);
+
+        // Native navigation can race the click before a sidebar repaint. The
+        // worker still checks the captured URLs, rather than copying either old
+        // or newly unrelated metadata from the stale menu.
+        await pinContext('b30'); const stale = menuItem('copySavedUrl'); assert(stale);
+        beforeTabMenuRequest = message => { requests.push(structuredClone(message)); tab.url = 'https://changed-after-menu.test/'; };
+        event(stale, 'click'); await wait(50);
+        assert.equal(requests.length, 4); assert.deepEqual(requests.at(-1).expected, expected);
+        assert.deepEqual(copied, [savedUrl, savedUrl, currentUrl]);
+        assert.match(document.getElementById('favoritesDropNotice').textContent, /could not be confirmed/);
+        nativeState({}); assert.deepEqual(readProof(), proof);
+        beforeTabMenuRequest = message => { requests.push(structuredClone(message)); };
+
+        // These changes exist only in the fresh native read; retaining the
+        // stale row here ensures its cached divergence cannot expose the action.
+        for (const [label, patch] of [
+            ['same path', { url: savedUrl + '?query=other#hash' }],
+            ['non-web', { url: 'chrome://settings/' }],
+            ['loading', { status: 'loading' }],
+            ['pending', { pendingUrl: 'https://pending.test/' }],
+            ['discarded', { discarded: true }],
+            ['native split', { splitViewId: 7 }],
+            ['native Favorite', { pinned: true }],
+            ['private', { incognito: true }]
+        ]) {
+            nativeState(patch); await pinContext('b30');
+            assert(document.getElementById('tab-context-menu'), label);
+            assert.equal(menuItem('copySavedUrl'), null, label);
+            clear();
+        }
+        nativeState({});
+        await pinContext('b10'); assert(menuItem('copyLink')); assert.equal(menuItem('copySavedUrl'), null, 'closed');
+        clear();
+        event(row('b30'), 'click', { ctrlKey: true }); event(row('b10'), 'click', { ctrlKey: true });
+        event(row('b30'), 'contextmenu', { pageX: 20, pageY: 20 }); await wait(30);
+        assert.equal(menuItem('copySavedUrl'), null, 'multiple saved pins');
+        clear();
+        // Choose a real ordinary Today row from this fixture's current
+        // projection, not a tab created by an earlier test in this file.
+        const currentSpace = storedSpaces.find(space => space.id === 'alpha');
+        const todayRow = [...content().querySelectorAll('[data-tab-type="temporary"] .tab[data-tab-id]')]
+            .find(element => !element.dataset.bookmarkId && currentSpace.temporaryTabs.includes(Number(element.dataset.tabId)));
+        assert(todayRow, 'A rendered ordinary Today row is required');
+        const todayId = Number(todayRow.dataset.tabId), nativeToday = await chrome.tabs.get(todayId);
+        assert.equal(live(todayId), todayRow);
+        assert.equal(nativeToday.id, todayId);
+        assert.equal(nativeToday.windowId, 10);
+        assert.equal(nativeToday.pinned, false);
+        assert(!nativeToday.incognito);
+        assert.equal(nativeToday.url, todayRow.dataset.url);
+        assert(!local.pinnedTabStatesById[todayId]?.bookmarkId);
+        await context(todayId); assert(menuItem('copyLink')); assert.equal(menuItem('copySavedUrl'), null, 'ordinary Today');
+        clear();
+
+        // Favorites use their own separate menu path even when attached to
+        // a live native tab at an address different from the saved record.
+        const send = chrome.runtime.sendMessage;
+        chrome.runtime.sendMessage = message => message.type === 'favoriteStore' && message.action === 'get'
+            ? Promise.resolve({ success: true, favorites: [
+                { id: 'copy-live-favorite', title: 'Live Favorite', url: savedUrl, tabId: 2 },
+                { id: 'copy-closed-favorite', title: 'Closed Favorite', url: savedUrl, tabId: null }
+            ], nativeTabs: [{ id: 620, index: 0, title: 'Browser pin', url: currentUrl, pinned: true }] })
+            : send(message);
+        try {
+            await onChanged.emit({ favoriteSession: { newValue: { fixture: true } } }, 'session'); await wait(50);
+            for (const selector of ['[data-favorite-id="copy-live-favorite"]', '[data-favorite-id="copy-closed-favorite"]', '.native-favorite[data-tab-id="620"]']) {
+                const favorite = document.querySelector('#pinnedFavicons ' + selector); assert(favorite);
+                event(favorite, 'contextmenu');
+                assert(document.getElementById('tab-context-menu'));
+                assert.equal(menuItem('copySavedUrl'), null);
+                assert.doesNotMatch(document.getElementById('tab-context-menu').textContent, /Copy Saved URL/);
+                clear();
+            }
+        } finally {
+            chrome.runtime.sendMessage = send;
+            await onChanged.emit({ favoriteSession: { newValue: {} } }, 'session'); await wait(50);
+        }
+        assert.equal(requests.length, 4); assert.deepEqual(copied, [savedUrl, savedUrl, currentUrl]);
+        assert.deepEqual(readProof(), proof);
+    } finally {
+        clear(); beforeTabMenuRequest = null;
+        for (const key of Object.keys(tab)) delete tab[key];
+        Object.assign(tab, original);
+        await chrome.tabs.onUpdated.emit(tab.id, { url: tab.url }, structuredClone(tab)); await refresh();
+        if (descriptor) Object.defineProperty(globalThis, 'navigator', descriptor);
+        else delete globalThis.navigator;
+    }
+});
+
+
 test('real sidebar discards async Today/pin menus after a newer selection gesture', async () => {
     clear(); document.getElementById('tab-context-menu')?.remove();
     for (const [id, newer] of [[6, () => event(live(88), 'click', { ctrlKey: true })], [1, () => event(row('b10'), 'click', { ctrlKey: true })]]) {
@@ -533,12 +751,45 @@ test('native update refresh does not invalidate a freshly opened keyboard End me
     assert.equal(document.activeElement, live(101));
 });
 
+// Dismissal releases a debounced Space read. Observe the committed replacement
+// of the exact Today row, including when the old row is removed before repaint.
+async function waitForSplitMenuReplacement(root, original, exit, deadline = 1500) {
+    const id = original.dataset.tabId;
+    let observer, timer;
+    try {
+        return await new Promise((resolve, reject) => {
+            const check = () => {
+                if (original.isConnected || !root.isConnected || !root.closest('.space.active')) return;
+                const rows = root.querySelectorAll(`[data-tab-type="temporary"] .tab[data-tab-id="${id}"]`);
+                if (rows.length === 1 && rows[0].isConnected) resolve(rows[0]);
+            };
+            observer = new root.ownerDocument.defaultView.MutationObserver(check);
+            observer.observe(root, { childList: true, subtree: true });
+            timer = setTimeout(() => reject(new Error(`${exit} releases pending refresh: Today tab ${id} was not replaced`)), deadline);
+            check();
+        });
+    } finally {
+        observer?.disconnect();
+        clearTimeout(timer);
+    }
+}
+
+test('Split menu replacement rejects a missing Today row despite unrelated mutations', async () => {
+    const { document: probe } = parseHTML('<html><body><div class="space active"><div data-tab-type="temporary"><div class="tab" data-tab-id="101"></div></div></div></body></html>');
+    const root = probe.querySelector('.space'), original = root.querySelector('.tab');
+    const waiting = waitForSplitMenuReplacement(root, original, 'probe', 25);
+    const other = original.cloneNode();
+    other.dataset.tabId = '102';
+    original.replaceWith(other);
+    await assert.rejects(waiting, /probe releases pending refresh: Today tab 101 was not replaced/);
+});
+
 test('Split menu cancellation resumes queued refresh without a native action', async () => {
     const before = nativeSplitCalls.length;
     for (const exit of ['Escape', 'outside', 'superseding', 'removed', 'blur', 'hidden', 'pagehide']) {
         clear(); event(live(101), 'click', { ctrlKey: true }); event(live(102), 'click', { ctrlKey: true });
         await splitKeyboardMenu(101);
-        const original = live(101); assert(menuItem('createSplitView'));
+        const root = content(), original = live(101); assert(menuItem('createSplitView'));
         await chrome.tabs.onUpdated.emit(101, { splitViewId: -1 }, structuredClone(tabs.find(tab => tab.id === 101)));
         await wait(160); assert.equal(live(101), original, 'Frozen rows stay connected during the menu interaction');
         if (exit === 'Escape') clear();
@@ -551,7 +802,8 @@ test('Split menu cancellation resumes queued refresh without a native action', a
         }
         if (exit === 'removed') document.getElementById('tab-context-menu').remove();
         if (['blur', 'hidden', 'pagehide'].includes(exit)) leaveSidebar(exit);
-        await wait(260);
+        const replacement = await waitForSplitMenuReplacement(root, original, exit);
+        assert.equal(live(101), replacement);
         if (['blur', 'hidden', 'pagehide'].includes(exit)) assert.equal(document.activeElement, document.getElementById('newTabBtn'));
         assert.notEqual(live(101), original, `${exit} releases pending refresh`);
         clear();
@@ -744,9 +996,19 @@ test('visible Today, saved/live pin and folder menus dismiss across external foc
 });
 
 test('saved pin menu holds exact row through delayed bookmark preparation and releases queued refresh on dismissal', async () => {
+    // The deadline only reports a missing event. It never stands in for success,
+    // and rejects inside the test so a broken dismissal still releases test hooks.
+    const milestone = async (work, label) => {
+        let timer;
+        try {
+            return await Promise.race([work, new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('Dismissal did not ' + label)), 1500);
+            })]);
+        } finally { clearTimeout(timer); }
+    };
     clear(); const before = structuredClone(mutations);
     for (const id of ['b10', 'b0']) {
-        let release, entered = false;
+        let release, entered = false, releaseTree, observer;
         const waiting = new Promise(resolve => { release = resolve; });
         const original = row(id);
         beforeGetBookmarks = ids => { if (Array.isArray(ids)) { entered = true; return waiting; } };
@@ -758,10 +1020,32 @@ test('saved pin menu holds exact row through delayed bookmark preparation and re
             assert(row(id) === original, 'Pending menu must hold its exact trusted input row before asynchronous validation finishes');
             beforeGetBookmarks = null; release(); await wait(60);
             assert(document.getElementById('tab-context-menu')); assert(row(id) === original);
-            clear(); await wait(180);
-            assert(row(id) !== original, 'Dismissal must release the queued refresh');
+            // A real refresh debounces, reads the bookmark tree, then replaces the
+            // row. A 180 ms sleep conflates slow reads with a missed restart.
+            let observedRead;
+            const readStarted = new Promise(resolve => { observedRead = resolve; });
+            const heldTree = new Promise(resolve => { releaseTree = resolve; });
+            beforeTree = () => { observedRead(); return heldTree; };
+            const rowReplaced = new Promise(resolve => {
+                observer = new window.MutationObserver(() => {
+                    const replacement = row(id);
+                    if (replacement && replacement !== original) resolve(replacement);
+                });
+                observer.observe(content(), { childList: true, subtree: true });
+            });
+            clear();
             assert.equal(document.getElementById('tab-context-menu'), null);
-        } finally { beforeGetBookmarks = null; release(); clear(); await refresh(); }
+            await milestone(readStarted, 'restart the queued bookmark-tree read');
+            assert.equal(row(id), original, 'Dismissal restarted the queued read but cannot paint its unfinished result');
+            beforeTree = null; releaseTree();
+            const replacement = await milestone(rowReplaced, 'replace the exact saved row after the read completed');
+            assert.equal(row(id), replacement);
+            assert.equal(replacement.dataset.bookmarkId, id);
+            assert.equal(document.getElementById('tab-context-menu'), null);
+        } finally {
+            beforeGetBookmarks = null; beforeTree = null; release(); releaseTree?.();
+            observer?.disconnect(); clear(); await refresh();
+        }
     }
     assert.deepEqual(mutations, before);
 });
@@ -876,7 +1160,11 @@ test('real sidebar destination picker holds exact rows, and every dismissal rele
         }
         if (exit === 'removed') document.getElementById('tab-context-menu').remove();
         if (['blur', 'hidden', 'pagehide'].includes(exit)) leaveSidebar(exit);
-        await wait(260); assert.notEqual(live(301), original, `${exit} releases the picker refresh gate`);
+        // A refresh queued by this dismissal can outlive a fixed debounce delay.
+        const deadline = Date.now() + 3000;
+        while ((!live(301) || live(301) === original) && Date.now() < deadline) await wait(10);
+        assert(live(301), `${exit} repaints the destination source row`);
+        assert.notEqual(live(301), original, `${exit} releases the picker refresh gate`);
         if (['blur', 'hidden', 'pagehide'].includes(exit)) assert.equal(document.activeElement, document.getElementById('newTabBtn'));
         event(stale, 'click'); await wait(10); assert.equal(todayMoveRequests.length, 0);
         clear();
@@ -970,6 +1258,23 @@ test('real sidebar wires closed/live saved batches and clicked folders to exact 
 });
 
 
+test('the Today row X requests a same-Space successor for exactly the clicked tab', async () => {
+    clear(); await refresh();
+    const [first, second] = document.querySelectorAll('.space.active [data-tab-type="temporary"] .tab[data-tab-id]');
+    assert(first && second);
+    event(second, 'click', {ctrlKey: true});
+    const button = first.querySelector('.tab-close'); assert(button);
+    const tabId = Number(first.dataset.tabId);
+    const before = closeRequests.length;
+    const nativeBefore = structuredClone(tabs);
+    event(button, 'click'); await wait(50);
+    assert.equal(closeRequests.length, before + 1);
+    assert.deepEqual(closeRequests.at(-1), {type:'closeSelectedTabs', windowId:10, spaceId:'alpha', bookmarkFolderId:'p',
+        entries:[{tabId, url:tabs.find(t=>t.id===tabId).url}], keepTodayFocus:true, reverseTodayOrder:false});
+    assert.deepEqual(tabs, nativeBefore, 'the sidebar delegates rather than directly removing the native tab');
+    clear();
+});
+
 test('real sidebar close selected pins keeps closed pins out of live request and consumes selection', async () => {
     clear(); await refresh();
     const a = row('b0'), b = row('b10'); assert(a && b);
@@ -984,7 +1289,7 @@ test('real sidebar close selected pins keeps closed pins out of live request and
     assert.equal(document.querySelectorAll('.bookmark-selected').length, 0);
 });
 
-test('real sidebar Delete closes selected Today IDs; outside focused row uses singleton semantics', async () => {
+test('real sidebar Delete closes selected Today IDs; outside focused row requires explicit selection clearance', async () => {
     clear(); await refresh();
     const rows = [...document.querySelectorAll('.space.active [data-tab-type="temporary"] .tab[data-tab-id]')];
     assert(rows.length >= 2);
@@ -995,7 +1300,22 @@ test('real sidebar Delete closes selected Today IDs; outside focused row uses si
     clear(); await refresh();
     const first = live(ids[0]), second = live(ids[1]);
     event(first, 'click', { ctrlKey: true });
+    const before = closeRequests.length;
+    second.focus();
+    event(second, 'keydown', { key: 'Delete' }); await wait(50);
+    assert.equal(closeRequests.length, before);
+    assert.deepEqual(selected(), [ids[0]]);
+    assert.match(document.getElementById('favoritesDropStatus').textContent, /Focus a selected row/);
+    clear();
     event(second, 'keydown', { key: 'Delete' }); await wait(300);
+    assert.equal(closeRequests.length, before + 1);
+    assert.deepEqual(closeRequests.at(-1).entries.map(e => e.tabId), [ids[1]]);
+    // Context-menu intent still explicitly targets the row clicked, not the old selection.
+    clear(); await refresh();
+    event(live(ids[0]), 'click', {ctrlKey:true});
+    await context(ids[1]);
+    event(menuItem('closeSelectedTabs'), 'click'); await wait(300);
+    assert.equal(closeRequests.length, before + 2);
     assert.deepEqual(closeRequests.at(-1).entries.map(e => e.tabId), [ids[1]]);
 });
 
@@ -1529,6 +1849,79 @@ for(const detachId of [4,5]) test(`return probe detaching ${detachId===4?'the ex
  }
 });
 
+test('return picked split menu uses saved row order once, preserves both tabs and ignores stale feedback', async () => {
+    const original = chrome.runtime.sendMessage, requests = [];
+    let respond;
+    chrome.runtime.sendMessage = message => {
+        if (message.type !== 'splitPinAction' || message.action !== 'saveFromBookmarks') return original(message);
+        requests.push(structuredClone(message));
+        return new Promise(done => { respond = done; });
+    };
+    const status = document.getElementById('favoritesDropStatus');
+    const beforeTabs = structuredClone(tabs), beforeBookmarks = structuredClone(bookmarks);
+    const open = async (ids, keyboard) => {
+        clear();
+        for (const id of ids) event(row(id), 'click', { ctrlKey: true });
+        const target = row(ids[0]);
+        target.focus();
+        if (keyboard) event(target, 'keydown', { key: 'F10', shiftKey: true });
+        else event(target, 'contextmenu', { pageX: 30, pageY: 40 });
+        await wait(50);
+        assert(document.getElementById('tab-context-menu'));
+        return menuItem('savePickedPinsAsSplit');
+    };
+    try {
+        for (const invalid of [{success:true}, {success:true,bookmarkId:'b10'}, {success:'yes',bookmarkId:'saved'},
+            {success:true,bookmarkId:'saved',reused:'true'}]) {
+            const action = await open(['b10','b11'], false);
+            const count = requests.length;
+            event(action, 'click');
+            respond(invalid);
+            await wait(80);
+            assert.match(status.textContent, /save was not confirmed/i);
+            assert.equal(requests.length, count + 1);
+        }
+        assert.equal(await open(['b10'], false), null);
+        assert.equal(await open(['b10', 'b11', 'b12'], true), null);
+        for (const keyboard of [true, false]) {
+            const count = requests.length, ids = keyboard ? ['b30', 'b0'] : ['b11', 'b10'];
+            const action = await open(ids, keyboard);
+            assert.equal(action.textContent, 'Save as Split View');
+            const displayed = [...content().querySelectorAll('.bookmark-selected')].map(node => node.dataset.bookmarkId);
+            assert.equal(displayed.length, 2);
+            action.focus();
+            if (keyboard) event(action, 'keydown', { key: 'Enter' });
+            else event(action, 'click');
+            event(action, 'click'); // An old detached action cannot replay the request.
+            assert.equal(document.getElementById('tab-context-menu'), null);
+            assert.equal(requests.length, count + 1);
+            assert.deepEqual(requests.at(-1), {type:'splitPinAction', action:'saveFromBookmarks',
+                windowId:10, spaceId:'alpha', bookmarkFolderId:'p', entries:displayed.map(bookmarkId => {
+                    const {parentId, title, url} = bookmarks.find(n => n.id === bookmarkId);
+                    return {bookmarkId, parentId, title, url};
+                }) });
+            if (keyboard) {
+                assert(document.activeElement === row(ids[0]), 'keyboard action should return focus to its current originating pin');
+                respond({success:true, bookmarkId:'saved'});
+                await wait(300);
+                assert.match(status.textContent, /Both original pins were kept/);
+            } else {
+                // The user leaves this presentation while the worker is saving.
+                event(document, 'visibilitychange');
+                const previous = status.textContent;
+                respond({success:false, error:'outdated result'});
+                await wait(40);
+                assert.equal(status.textContent, previous);
+            }
+        }
+        assert.deepEqual(tabs, beforeTabs);
+        assert.deepEqual(bookmarks, beforeBookmarks);
+    } finally {
+        chrome.runtime.sendMessage = original;
+        clear();
+    }
+});
+
 
 test('real sidebar keyboard Open saved URL preserves the original pinned document and opens one ordinary Today row', async () => {
     assert.equal(document.querySelector('.space.active').dataset.spaceId, 'alpha');
@@ -1538,7 +1931,7 @@ test('real sidebar keyboard Open saved URL preserves the original pinned documen
     assert.equal(store.active[10], 'alpha');
     const source = tabs.find(tab => tab.id === 1), saved = bookmarks.find(node => node.id === 'b0');
     assert(source && saved);
-    source.status = 'complete'; source.url = 'https://away.test/unsaved';
+    Object.assign(source, { status: 'complete', incognito: false, url: 'https://away.test/unsaved' });
     await chrome.tabs.onUpdated.emit(1, { url: source.url }, structuredClone(source)); await wait(250);
     const row = live(1), originalSource = structuredClone(source), beforeBookmarks = structuredClone(bookmarks),
         beforeBindings = structuredClone(local.pinnedTabStatesById), before = mutations.length;

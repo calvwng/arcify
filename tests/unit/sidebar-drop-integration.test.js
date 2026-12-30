@@ -79,8 +79,11 @@ globalThis.chrome = {
             if (message.type === 'favoriteStore') return { success: true, favorites: [], nativeTabs: tabs.filter(tab => tab.pinned) };
             if (message.type === 'sidebarTour') return { success: true, state: null };
             if (message.type === 'bookmarkOrder') {
-                try { return { success: true, ...await enqueueBookmarkOperation(message.operation, { beforeWrite: createNativeSplitWriteGuard(message.guardTab) }) }; }
-                catch (error) { return { success: false, error: error.message, code: error.code, moved: error.moved, createdId: error.createdId }; }
+                try {
+                    const result = await enqueueBookmarkOperation(message.operation, { beforeWrite: createNativeSplitWriteGuard(message.guardTab) });
+                    hooks.bookmarkCommitted?.(message.operation.relocation);
+                    return { success: true, ...result };
+                } catch (error) { return { success: false, error: error.message, code: error.code, moved: error.moved, createdId: error.createdId }; }
             }
             if (message.type === 'arcifySharedToday') return { success: true, entries: [] };
             if (message.type === 'reorderSpaceWithUndo') {
@@ -206,7 +209,8 @@ test('folder self/cycle and temporary-section attempts do not mutate bookmark or
     await drop(row('f'), temporary(), 101);
     await drop(row('c'), temporary(), 101);
     assert.deepEqual(ids('p'), order); assert.deepEqual(allIds(), before);
-    assert.equal(row('f').parentElement, root()); assert.equal(row('c').parentElement, root());
+    assert(row('f').parentElement === root(), 'The folder must remain at the root');
+    assert(row('c').parentElement === root(), 'The bookmark must remain at the root');
     assert.deepEqual(writes, []); assert.deepEqual(alerts, []);
 });
 
@@ -770,15 +774,27 @@ for (const inverted of [false, true]) for (const targetKind of ['header', 'empty
         rect(header, 80, 32);
         const target = targetKind === 'header' ? header : folder.querySelector('.folder-content');
         assert(target);
+        // Both DOM placement and the mock tree update precede writer
+        // verification. Start the return gesture only after that response.
+        const committed = [];
+        hooks.bookmarkCommitted = move => {
+            if (move?.kind === 'move' && move.bookmarkId === 'c') committed.push(move.parentId);
+        };
         await drop(row('c'), target, targetKind === 'header' ? 96 : 125);
+        await until(() => committed.includes('g'), 'The split marker move into the folder must finish');
         assert.deepEqual(ids('g'), ['c']); assert.equal(row('c').closest('.folder').dataset.bookmarkId, 'g');
         rect(row('a'), 80);
         await drop(row('c'), row('a'), 81);
-        assert.equal(row('c').parentElement, root()); assert.deepEqual(ids('g'), []);
+        await until(() => committed.includes('p'), 'The split marker return to the root must finish');
+        // Comparing the DOM objects directly can exhaust memory when Node
+        // formats their cyclic LinkeDOM trees on an assertion failure.
+        assert(row('c').parentElement === root(), 'The split marker must return to the root');
+        assert.deepEqual(ids('g'), []);
+        assert.deepEqual(committed, ['g', 'p']);
         assert.deepEqual({ recipes: local.savedSplitRecipesV1, pins: local.splitPinsV1, session, tabs, spaces: storedSpaces, bindings: local.pinnedTabStatesById }, baseline);
         assert(writes.length > 0 && writes.every(write => write.kind === 'move' && write.id === 'c'));
         assert.deepEqual(alerts, []);
-    } finally { delete local.splitPinsV1; delete local.savedSplitRecipesV1; await reset(); }
+    } finally { delete hooks.bookmarkCommitted; delete local.splitPinsV1; delete local.savedSplitRecipesV1; await reset(); }
 });
 
 for (const inverted of [false, true]) test(`actual Today split drag sends one pair pin operation without one-tab writes (inverted=${inverted})`, async () => {
@@ -865,6 +881,130 @@ for (const inverted of [false, true]) for (const partial of [false, true]) test(
     } finally { hooks = {}; delete local.splitPinsV1; await reset(); }
 });
 
+for (const first of ['button', 'middle click']) test('real split close sends only the rendered pair once via ' + first, async () => {
+    await reset({ empty:true });
+    const recipeId = '12345678-1234-4123-8123-123456789abc';
+    getNode('p').children.push({ id:'pair', title:'Pair', url:chrome.runtime.getURL(`saved-split.html#${recipeId}`) });
+    local.splitPinsV1 = { version:1, destination:'p', pins:[{ recipeId, bookmarkId:'pair', parentId:'p', phase:'committed' }] };
+    const entries = [1,2].map((tabId,index) => ({ tabId, index, url:tabs[index].url, groupId:-1, pinned:false, splitViewId:7 }));
+    const expected = structuredClone(entries), requests = [];
+    let reply;
+    hooks.splitAction = message => {
+        if (message.action === 'close') {
+            requests.push(structuredClone(message));
+            return new Promise(resolve => { reply = resolve; });
+        }
+        return { success:true, pins:[{ bookmarkId:'pair', tabIds:[1,2], entries, splitViewId:7 }] };
+    };
+    try {
+        await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged'});
+        await until(() => row('pair')?.dataset.splitLive === 'true', 'live split pin appeared');
+        const source = row('pair'), close = source.querySelector('.tab-close');
+        const middle = () => source.dispatchEvent(Object.assign(new window.Event('auxclick', {bubbles:true}), {button:1}));
+        entries[0].url = 'https://late-change.test/';
+        if (first === 'button') close.click();
+        else middle();
+        middle();
+        close.click();
+        assert.deepEqual(requests, [{ type:'splitPinAction', action:'close', bookmarkId:'pair', windowId:10,
+            spaceId:'alpha', bookmarkFolderId:'p', entries:expected }]);
+        reply({success:true});
+        await until(() => !source.isConnected, 'refreshed split row');
+        middle();
+        assert.equal(requests.length, 1);
+        const replacement = row('pair');
+        replacement.dataset.bookmarkId = 'substitute';
+        replacement.querySelector('.tab-close').click();
+        assert.equal(requests.length, 1);
+        assert.deepEqual(writes, []);
+    } finally {
+        reply?.({success:true});
+        hooks = {}; delete local.splitPinsV1; await reset();
+    }
+});
+
+test('real split list and sidebar project one verified live pin, then revalidate a linked pair after loading', async () => {
+    const { runSplitPinAction } = await import('../../split-pins.js');
+    await reset({ empty: true });
+    const originalTabs = structuredClone(tabs);
+    const originalWindow = chrome.windows.get, originalReplacement = chrome.tabs.onReplaced, originalSearch = chrome.bookmarks.search;
+    try {
+        chrome.windows.get = async id => ({ id, type: 'normal', incognito: false });
+        chrome.tabs.onReplaced = listeners();
+        chrome.bookmarks.search = async query => query.url ? structuredClone(nodes().filter(n => n.url === query.url)) : originalSearch(query);
+        tabs.forEach((tab,index) => Object.assign(tab, { index, active: index === 1, status: 'complete',
+            incognito: false, pinned: false, splitViewId: index < 2 ? 0 : -1, groupId: -1 }));
+        const before = structuredClone(tabs);
+        const store = { spaces: storedSpaces, active: { 10: 'alpha' }, run: task => task() };
+        const route = { type:'splitPinAction', windowId:10, spaceId:'alpha', bookmarkFolderId:'p' };
+        const entries = tabs.slice(0,2).map(({id:tabId,url,index,groupId,pinned,splitViewId}) =>
+            ({tabId,url,index,groupId,pinned,splitViewId}));
+        const { bookmarkId } = await runSplitPinAction(store,{...route, action:'pin', entries});
+        const action = (action, extra = {}) => runSplitPinAction(store,{ ...route, bookmarkId, action, ...extra });
+        hooks.splitAction = async message => ({success:true, ...await runSplitPinAction(store,message)});
+        const today = () => [...temporary().querySelectorAll('.tab[data-tab-id]')].map(el => Number(el.dataset.tabId));
+        const current = () => row(bookmarkId)?.getAttribute('aria-current') === 'true';
+        await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged'});
+        await until(current, 'the second pane must highlight its live pin');
+        assert.equal(row(bookmarkId).dataset.splitLive, 'true');
+        assert.deepEqual(today(),[3]);
+        // A move into a collapsed folder keeps both Today rows suppressed.
+        // The one current indicator follows the outermost visible folder.
+        const child = { id:'pin-child', title:'Child', children:[getNode('p').children.shift()] };
+        getNode('p').children.push({ id:'pin-parent', title:'Parent', children:[child] });
+        local['folderCollapsed:pin-parent'] = local['folderCollapsed:pin-child'] = true;
+        await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged'});
+        await until(() => row(bookmarkId)?.closest('.folder-content.collapsed'), 'moved into collapsed folders');
+        const indicator = () => document.querySelector('#spacesList .split-pin-current');
+        for (const folder of ['pin-parent', 'pin-child']) {
+            assert.equal(document.querySelectorAll('#spacesList .split-pin-current').length, 1);
+            assert(indicator() === row(folder).querySelector(':scope > .folder-header'));
+            assert.equal(indicator().getAttribute('aria-current'), 'true');
+            assert(!indicator().closest('.folder-content.collapsed'));
+            assert(!current());
+            assert.deepEqual(today(), [3]);
+            toggleFolder(folder);
+        }
+        assert(current());
+        toggleFolder('pin-parent');
+        assert(!current());
+        assert(indicator() === row('pin-parent').querySelector(':scope > .folder-header'));
+        toggleFolder('pin-parent');
+        assert(current());
+        await wait(100);
+        const oldValue = session.splitPinInstancesV1;
+        delete session.splitPinInstancesV1;
+        await onChanged.emit({splitPinInstancesV1:{oldValue}},'session');
+        await until(() => row(bookmarkId)?.dataset.splitLive === 'false', 'loss of the witness must reveal the panes');
+        assert.equal(current(),false);
+        assert.deepEqual(today(),[1,2,3]);
+        const { candidates } = await action('attachCandidates');
+        await action('attach',{candidateToken:candidates[0].candidateToken});
+        await onChanged.emit({splitPinFocusLinksV1:{newValue:session.splitPinFocusLinksV1}},'session');
+        await until(current, 'advisory link must highlight the same bookmark');
+        tabs[1].status = 'loading';
+        await chrome.tabs.onUpdated.emit(2,{status:'loading'},tabs[1]);
+        assert.equal(current(),false);
+        tabs[1].status = 'complete';
+        await chrome.tabs.onUpdated.emit(2,{status:'complete'},tabs[1]);
+        await until(current, 'completion alone must refresh the receipt');
+        assert.equal(row(bookmarkId).dataset.splitLive,'false');
+        assert.equal(row(bookmarkId).querySelector('.tab-remove').hidden,true);
+        assert.deepEqual(today(),[1,2,3]);
+        assert.deepEqual(tabs,before);
+        assert.deepEqual(writes.map(w => w.kind),['create']);
+    } finally {
+        chrome.windows.get = originalWindow;
+        chrome.tabs.onReplaced = originalReplacement;
+        chrome.bookmarks.search = originalSearch;
+        delete local.splitPinsV1; delete local.savedSplitRecipesV1;
+        delete session.splitPinInstancesV1; delete session.splitPinFocusLinksV1;
+        hooks = {};
+        tabs.splice(0,tabs.length,...originalTabs);
+        await reset();
+    }
+});
+
 test('actual sidebar decorates an exact linked split without a new queue request or altering Today', async () => {
     await reset({ empty: true });
     const originalTabs = structuredClone(tabs);
@@ -917,4 +1057,123 @@ test('actual sidebar decorates an exact linked split without a new queue request
         tabs.splice(0,tabs.length,...originalTabs);
         await reset();
     }
+});
+
+test('the wired saved Split refresh cannot remove a newer Space reorder result and Undo', async () => {
+    await resetSpaces();
+    const recipeId='12345678-1234-4123-8123-123456789abc';
+    getNode('c').url=chrome.runtime.getURL(`saved-split.html#${recipeId}`);
+    local.splitPinsV1={version:1,destination:{spaceId:'alpha',parentId:'p'},
+        pins:[{recipeId,bookmarkId:'c',parentId:'p',phase:'committed'}]};
+    local.savedSplitRecipesV1=[{id:recipeId,name:'Pair',pages:[{url:'https://one.test/'},{url:'https://two.test/'}]}];
+    const originalCreate=document.createElement, originalQuery=chrome.tabs.query;
+    let openCalls=0, armed=false, rejectRefresh;
+    try {
+        document.createElement=function(tag,...args) {
+            const el=originalCreate.call(this,tag,...args);
+            if(tag==='dialog'){el.showModal=()=>{};el.close=()=>{};}
+            return el;
+        };
+        hooks.splitAction=message=>{
+            if(message.action==='activate')return {success:true,openReview:true,candidates:[],openNewToken:'once'};
+            if(message.action==='openNew'){assert.equal(message.candidateToken,'once');openCalls++;armed=true;return {success:true};}
+            return {success:true,pins:[{bookmarkId:'c',tabIds:[]}]};
+        };
+        chrome.tabs.query=function(query) {
+            if(armed && query.active && query.currentWindow) {
+                armed=false;
+                return new Promise((_,reject)=>{rejectRefresh=reject;});
+            }
+            return originalQuery.call(this,query);
+        };
+        await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged'});
+        await until(()=>row('c')?.classList.contains('split-pin'),'saved Split row');
+        drag(row('c'),'click',100,{button:0});
+        await until(()=>document.querySelector('[data-action="openNewSplit"]'),'open-new choice');
+        document.querySelector('[data-action="openNewSplit"]').click();
+        await until(()=>typeof rejectRefresh==='function','accepted Split awaiting actual sidebar refresh');
+        assert.equal(document.querySelector('.split-pin-recovery-dialog'),null);
+        drag(spaceChips()[2],'keydown',730,{key:'ArrowLeft',altKey:true,shiftKey:true});
+        const notice=document.getElementById('favoritesDropStatus'), undo=document.getElementById('generalUndo');
+        await until(()=>notice.textContent==='Space order updated.'&&!undo.hidden,'newer Space result and Undo');
+        rejectRefresh(Error('fixture: superseded Split refresh failed'));
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(openCalls,1);
+        assert.equal(notice.textContent,'Space order updated.');
+        assert.equal(undo.hidden,false);
+    } finally {
+        document.createElement=originalCreate;chrome.tabs.query=originalQuery;hooks={};
+        delete local.splitPinsV1;delete local.savedSplitRecipesV1;
+        await reset();
+    }
+});
+
+for (const [route, superseded] of [['direct',true],['chooser',true],['direct-error',true],['direct',false],['chooser',false]]) {
+    test(`wired Split ${route} focus receipt ${superseded?'respects newer Undo':'continues its read-only confirmation'}`,async()=>{
+        await resetSpaces();
+        const id='12345678-1234-4123-8123-123456789abc';
+        getNode('c').url=chrome.runtime.getURL(`saved-split.html#${id}`);
+        local.splitPinsV1={version:1,destination:{spaceId:'alpha',parentId:'p'},pins:[{recipeId:id,bookmarkId:'c',parentId:'p',phase:'committed'}]};
+        local.savedSplitRecipesV1=[{id,name:'Pair',pages:[{url:'https://one.test/'},{url:'https://two.test/'}]}];
+        const make=document.createElement, calls=[];
+        let release;
+        try {
+            document.createElement=function(tag,...rest) {
+                const node=make.call(this,tag,...rest);
+                if(tag==='dialog'){node.showModal=()=>{};node.close=()=>{};}
+                return node;
+            };
+            hooks.splitAction=m=>{
+                calls.push(m.action);
+                if(m.action==='activate'&&route==='chooser')return {success:true,openReview:true,openNewToken:'no',candidates:[{candidateToken:'one',entries:[{tabId:1,index:0,title:'Pane',url:'https://one.test/'}]}]};
+                if(m.action===(route==='chooser'?'focusExisting':'activate')){
+                    assert.equal(m.deferFocusConfirmation,true);
+                    return new Promise(resolve=>{release=()=>resolve(route==='direct-error'?{success:false,error:'Unconfirmed old receipt.'}:{success:true,activeTabId:1,confirmationToken:'proof',pendingMessage:'Checking pair.',expiresAt:Date.now()+1000});});
+                }
+                if(m.action==='confirmFocus'){assert.equal(m.confirmationToken,'proof');return {success:true,confirmed:false};}
+                return {success:true,pins:[{bookmarkId:'c',tabIds:[]}]};
+            };
+            await chrome.runtime.onMessage.emit({action:'arcifyBookmarksChanged'});
+            await until(()=>row('c')?.classList.contains('split-pin'),'saved Split row');
+            drag(row('c'),'click',100,{button:0});
+            if(route==='chooser'){
+                const focus=()=>[...document.querySelectorAll('.split-pin-recovery-dialog button')].find(b=>b.textContent==='Focus existing');
+                await until(focus,'choose existing pair');focus().click();
+            }
+            await until(()=>release,'deferred receipt');
+            const notice=document.getElementById('favoritesDropStatus'),undo=document.getElementById('generalUndo');
+            if(superseded){
+                drag(spaceChips()[2],'keydown',730,{key:'ArrowLeft',altKey:true,shiftKey:true});
+                await until(()=>notice.textContent==='Space order updated.'&&!undo.hidden,'real Space reorder and Undo');
+            }
+            release();
+            await new Promise(resolve=>setImmediate(resolve));
+            if(superseded){
+                assert.equal(notice.textContent,'Space order updated.');assert.equal(undo.hidden,false);
+            }else{
+                await until(()=>notice.textContent==="Couldn't confirm focus on this split. No new tabs were opened.",'observed current read-only confirmation');
+            }
+            assert.equal(calls.filter(a=>a==='confirmFocus').length,superseded?0:1);
+            assert.equal(calls.filter(a=>a==='activate').length,1);
+            assert.equal(calls.filter(a=>a==='focusExisting').length,route==='chooser'?1:0);
+        }finally{
+            document.createElement=make;hooks={};delete local.splitPinsV1;delete local.savedSplitRecipesV1;await reset();
+        }
+    });
+}
+test('activation paints a just-projected live child without requiring another refresh', async () => {
+    await reset();
+    const activate = async tabId => {
+        for (const tab of tabs) tab.active = tab.id === tabId;
+        await onActivated.emit({windowId:10, tabId});
+        await wait(80);
+    };
+    await activate(1);
+    await onChanged.emit({showAllOpenTabsInCollapsedFolders:{newValue:false}},'sync');
+    const b = row('b');
+    assert.equal(b.parentElement.classList.contains('folder-content'),true);
+    assert.equal(b.parentElement.classList.contains('collapsed'),true);
+    await activate(2);
+    assert.equal(row('b').parentElement.classList.contains('folder-collapsed-tabs'),true);
+    assert.equal(row('b').classList.contains('active'),true);
 });

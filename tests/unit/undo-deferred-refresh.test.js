@@ -17,6 +17,7 @@ for (const success of [true, false]) test(`Undo ${success ? 'success' : 'uncerta
     let persisted = [], adopted = [], paints = 0;
     const context = vm.createContext({ document, activeSpaceId: 'qa', pendingMutationCount: 0,
         isDraggingTab: false, isDraggingSpace: false, editorSessions: { isActive: () => false },
+        currentWindow: { id: 10 }, activationSequenceByWindow: new Map(),
         spaces: [{ id: 'qa' }], updatePinnedSectionPlaceholders() {}, activateTabInDOM() {},
         chrome: { tabs: { query: async () => [] } }, Logger: { warn() {} },
         loadTabs: async (_space, _pins, today) => {

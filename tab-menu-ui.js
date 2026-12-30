@@ -1,4 +1,4 @@
-import { canOpenSavedAddress } from './pinned-return-url.js';
+import { canUseSavedPinAddress } from './pinned-return-url.js';
 
 // One cancellable editor for exact live-tab aliases and saved Space bookmarks.
 // Values are always text/input values, never HTML. Opening/cancelling writes nothing.
@@ -61,18 +61,30 @@ function readWhileEditing(signal, read) {
 
 export function createTabMenuActions({ document, getContext, sendRequest, showStatus, begin = () => {}, end = () => {}, refresh = async () => {}, copy = text => navigator.clipboard.writeText(text) }) {
     let pending = false, editController = null;
-    function actionsFor(target, { selectionCount = 1, muted = false, validate = () => true, savedAddress = null } = {}) {
+    function actionsFor(target, { selectionCount = 1, muted = false, validate = () => true, copySavedUrlExpected = null, savedAddress = null } = {}) {
+        // A menu's displayed divergence is only a witness, never a fallback
+        // clipboard value. The worker must confirm both exact addresses.
+        const expectedSavedCopy = selectionCount === 1 && target.bookmarkId && Number.isSafeInteger(target.tabId) && target.tabId > 0 &&
+            canUseSavedPinAddress(copySavedUrlExpected?.currentUrl, copySavedUrlExpected?.savedUrl)
+            ? Object.freeze({ currentUrl: copySavedUrlExpected.currentUrl, savedUrl: copySavedUrlExpected.savedUrl }) : null;
+        const expectedOpen = selectionCount === 1 && target.bookmarkId && Number.isSafeInteger(target.tabId) && target.tabId > 0 &&
+            canUseSavedPinAddress(savedAddress?.currentUrl, savedAddress?.savedUrl)
+            ? Object.freeze({ currentUrl: savedAddress.currentUrl, savedUrl: savedAddress.savedUrl }) : null;
         const execute = async (action, useCurrent = false) => {
             if (pending || selectionCount > 1) return;
             pending = true; begin(); let attempted = false;
             const editor = ['rename', 'editUrl'].includes(action) && !useCurrent ? new AbortController() : null;
             const origin = editor && document.activeElement;
             if (editor) editController = editor;
+            const assertContext = () => {
+                const context = getContext();
+                if (context.windowId !== target.windowId || context.spaceId !== target.spaceId ||
+                    ((action === 'copySavedUrl' || action === 'openSavedAddress') && context.pendingActiveSpaceId)) throw new Error('The active Space changed. Reopen the menu.');
+            };
             const request = async (verb, extra = {}) => {
                 if (verb === 'moveToNewWindow' && !validate()) throw new Error('This selection changed. Reopen its menu before moving.');
                 if (verb === 'openSavedAddress' && !validate()) throw new Error('This pin changed. Reopen its menu before opening the saved URL.');
-                const context = getContext();
-                if (context.windowId !== target.windowId || context.spaceId !== target.spaceId) throw new Error('The active Space changed. Reopen the menu.');
+                assertContext();
                 const result = await sendRequest(verb === 'moveToNewWindow' ? { type: 'moveTabToNewWindow', ...target } : { type: 'tabMenuAction', ...target, action: verb, ...extra });
                 if (!result?.success) throw new Error(result?.error || 'The action could not be confirmed. Check the row before trying again.');
                 return result;
@@ -81,7 +93,22 @@ export function createTabMenuActions({ document, getContext, sendRequest, showSt
                 if (action === 'copyLink') {
                     const result = await request(action); await copy(result.url); showStatus('Link copied.'); return;
                 }
-                let extra = action === 'openSavedAddress' ? { expected: savedAddress } : {};
+                if (action === 'copySavedUrl') {
+                    let result;
+                    try {
+                        if (!expectedSavedCopy || !validate()) throw new Error();
+                        result = await request(action, { expected: expectedSavedCopy });
+                        assertContext();
+                        if (!validate() || result.url !== expectedSavedCopy.savedUrl) throw new Error();
+                    } catch {
+                        throw new Error('The saved URL could not be confirmed. Reopen its menu before copying.');
+                    }
+                    try { await copy(result.url); }
+                    catch { throw new Error('The saved URL could not be copied to the clipboard.'); }
+                    showStatus('Saved URL copied.');
+                    return;
+                }
+                let extra = action === 'openSavedAddress' ? { expected: expectedOpen } : {};
                 if (action === 'rename' || action === 'editUrl') {
                     const current = editor ? await readWhileEditing(editor.signal, () => request('describe')) : await request('describe');
                     if (current === null) return;
@@ -107,8 +134,9 @@ export function createTabMenuActions({ document, getContext, sendRequest, showSt
             }
         };
         return { selectionCount, muted, copyLink: () => execute('copyLink'), rename: () => execute('rename'),
-            ...(target.bookmarkId ? { editUrl: () => execute('editUrl'), removePin: () => execute('removePin'), ...(target.tabId ? { useCurrentUrl: () => execute('editUrl', true),
-                ...(canOpenSavedAddress(savedAddress?.currentUrl, savedAddress?.savedUrl) ? { openSavedAddress: () => execute('openSavedAddress') } : {}) } : {}) } : {}),
+            ...(expectedOpen ? { openSavedAddress: () => execute('openSavedAddress') } : {}),
+            ...(expectedSavedCopy ? { copySavedUrl: () => execute('copySavedUrl') } : {}),
+            ...(target.bookmarkId ? { editUrl: () => execute('editUrl'), removePin: () => execute('removePin'), ...(target.tabId ? { useCurrentUrl: () => execute('editUrl', true) } : {}) } : {}),
             ...(target.tabId ? { ...(selectionCount === 1 ? { moveToNewWindow: () => execute('moveToNewWindow') } : {}), mute: () => execute('mute'), ...(!target.bookmarkId ? { duplicate: () => execute('duplicate') } : {}) } : {}) };
     }
     // Cancel only the unsubmitted editor/description, never an in-flight write.

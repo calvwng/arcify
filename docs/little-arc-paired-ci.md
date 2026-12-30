@@ -1,5 +1,7 @@
 # Little Arc paired-browser acceptance candidate
 
+This page records the original PR #75 acceptance work. For a later run, [check the pins and the job report at its exact Arcify commit](bridge-validation.md#reading-a-paired-run). The historical SHAs below are not installation instructions.
+
 Status: the startup correction at `f735701eeb885e126968b87f6c8dae2047a3a3b8` completed both trusted native launches and first same-tab promotion. The run then established that full extension reload removes the controller, invalidating this harness's original surviving-controller assumption. The approved test-only correction below verifies missing-controller ordinary-tab fallback. Intact-controller recovery remains explicitly native-unverified. See [reload boundary and exact cleanup evidence](little-arc-reload-boundary.md). A later exact-head hosted run is required; source tests and build success are not native acceptance. No workflow has been dispatched manually.
 
 ## Isolated scope
@@ -42,7 +44,7 @@ Pure unit fixtures validate assertion rejection paths, run-plan wiring, actual e
 
 Do not invoke the browser runner on this cloud workspace or the user's computer. The repository restricts it to its dedicated GitHub Actions environment, using a fresh disposable profile, headed installed Chrome under Xvfb, the ordinary non-root runner user, the isolated reviewed Puppeteer runtime, and Chrome's normal namespace sandbox. Keep every existing launch/security guard. A launch denial is a failed check, not permission to change the sandbox.
 
-Both repositories must contain the reviewed Little Arc changes and must be rebuilt together. The eight legacy jobs and all legacy harness modes retain the published companion pin `c13511fd36d56358156c10336b8961b7ef95d5bc`. Only `little-arc` uses the separate literal candidate pin `3b0b178f2c11b3add351c430a1e7734f54f25c8f`. A pin alone does not establish that a published pair contains the approved changes: verify exact source provenance, the recorded source/build hashes, both production builds, and the real `transientWindowsV1` capability before accepting a result.
+Both repositories must contain the reviewed Little Arc changes and must be rebuilt together. In the original PR #75 setup, the eight legacy jobs and legacy harness modes retained the companion pin `c13511fd36d56358156c10336b8961b7ef95d5bc`. Only `little-arc` used the separate literal candidate pin `3b0b178f2c11b3add351c430a1e7734f54f25c8f`. A pin alone does not establish that a published pair contains the approved changes: verify exact source provenance, the recorded source/build hashes, both production builds, and the real `transientWindowsV1` capability before accepting a result.
 
 ### Published baseline and exact acceptance identity
 

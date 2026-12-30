@@ -21,15 +21,27 @@ export async function getSpaceBookmarkTree(space) {
     return read(folder);
 }
 
-export async function getSpaceBookmarkById(space, bookmarkId) {
+// Optional path records just the matched bookmark and its ancestors. A caller
+// observing moves or removal can then ignore changes to unrelated branches.
+export async function getSpaceBookmarkById(space, bookmarkId, path) {
     if (!bookmarkId) return null;
     const folder = await getSpaceBookmarkFolder(space);
+    // A recursive removal reports only the outer folder, not its children.
+    path?.add(folder.parentId);
     async function find(parentId) {
         for (const node of await chrome.bookmarks.getChildren(parentId)) {
-            if (String(node.id) === String(bookmarkId)) return node.url ? node : null;
+            if (String(node.id) === String(bookmarkId)) {
+                if (!node.url) return null;
+                path?.add(node.id);
+                path?.add(parentId);
+                return node;
+            }
             if (!node.url) {
                 const match = await find(node.id);
-                if (match) return match;
+                if (match) {
+                    path?.add(parentId);
+                    return match;
+                }
             }
         }
         return null;

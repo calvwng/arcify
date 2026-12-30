@@ -28,7 +28,7 @@ test('startup bookmark binding preserves navigated pins and does not steal their
     const ids = await BookmarkUtils.matchTabsWithBookmarks({ id: 'space' }, 's', null,
         async (id, binding) => bindings.push([id, binding]), null, url => url);
     assert.deepEqual(ids, [1]);
-    assert.equal(bindings.find(([id]) => id === 1)[1].bookmarkId, 'bound');
+    assert.deepEqual(bindings, [], 'the exact original binding is retained without rewriting either URL twin');
 });
 
 test('a stale binding never deletes the first URL twin', async () => {

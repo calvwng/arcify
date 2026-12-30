@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readSourceText } from '../source-text.js';
-import { restoreNewTabFixtureSpace, assertTodayNewTabRow, assertRowDraftPreserved, assertOrdinaryRowFallback, cleanupNewTabFixtureSpace, recordNewTabRowEvidence, assertNonemptyDraftSelection, assertFrozenTodayRowOrder } from '../../scripts/paired-chrome-newtab-row.mjs';
+import { stableFixtureChipPoint, clickFixtureChipOnce, restoreNewTabFixtureSpace, assertTodayNewTabRow, assertRowDraftPreserved, assertOrdinaryRowFallback, cleanupNewTabFixtureSpace, recordNewTabRowEvidence, assertNonemptyDraftSelection, assertFrozenTodayRowOrder } from '../../scripts/paired-chrome-newtab-row.mjs';
 const id = 'a'.repeat(32);
 const row = () => ({ count: 1, buttons: 1, obsolete: 0, activeSpaceId: 'space', rowSpaceId: 'space', tag: 'BUTTON', text: '+ New Tab',
     visible: true, disabled: false, insideSortable: false, draggable: false, immediatelyAfterHeader: true, immediatelyBeforeList: true,
@@ -218,4 +218,57 @@ test('row cleanup reports which stage failed without weakening native visibility
     assert.match(source, /await page.waitForSelector\(selector, \{ visible: true \}\)/);
     assert.match(source, /await input\('Restore initial Space after row proof'/);
     assert.match(source, /evidence.cleanup = await cleanupNewTabFixtureSpace/);
+});
+
+// Pure mocked scheduling/receipt tests. Native trusted input is verified separately by the hosted pair.
+async function withChipFixture(config, operation) {
+    const beforeDocument = globalThis.document, beforeFrame = globalThis.requestAnimationFrame;
+    const make = () => ({ dataset: { spaceId: 'fixture' }, isConnected: true, disabled: false, scrollIntoView() {},
+        getBoundingClientRect: () => ({ x: 20, y: 10, width: 40, height: 20 }), contains(hit) { return hit === this; },
+        closest() { return this; } });
+    let chip = make(), hit = chip, frame = 0, listener, input = 0, evalCount = 0, disposed = 0;
+    globalThis.document = { querySelectorAll: () => config.duplicate ? [chip, chip] : [chip], elementFromPoint: () => hit,
+        addEventListener: (_name, fn) => { assert(!listener); listener = fn; },
+        removeEventListener: (_name, fn) => { assert.equal(fn, listener); listener = null; } };
+    globalThis.requestAnimationFrame = cb => { if (++frame === 1 && config.replaced) { chip = make(); hit = chip; } queueMicrotask(cb); };
+    const page = { waitForFunction: async (fn, options, id) => {
+        assert.equal(options.timeout, 10000); const point = await fn(id); if (!point) throw Error('not stable');
+        return { jsonValue: async () => point, dispose: async () => { disposed++; } };
+    }, evaluate: async (fn, arg) => { if (++evalCount === 1 && config.preInputLost) hit = null; return fn(arg); },
+    mouse: { click: async (x, y) => {
+        assert.deepEqual([x, y], [40, 20]); input++;
+        const event = { target: config.wrong ? { closest: () => ({ dataset: { spaceId: 'other' } }) } : chip,
+            isTrusted: !config.untrusted, button: 0, detail: 1 };
+        listener(event); if (config.twice) listener(event); if (config.uncertain) throw config.uncertain;
+    } } };
+    try {
+        await operation({ page, state: () => ({ input, listener: !!listener, disposed }) });
+    } finally {
+        if (beforeDocument === undefined) delete globalThis.document; else globalThis.document = beforeDocument;
+        if (beforeFrame === undefined) delete globalThis.requestAnimationFrame; else globalThis.requestAnimationFrame = beforeFrame;
+        delete globalThis.__newTabFixtureChipReceipt;
+    }
+}
+test('native Space fixture waits for one stable node and hit target before issuing a single trusted primary click', async () => {
+    for (const config of [{ replaced: true }, { duplicate: true }]) await withChipFixture(config, async f => {
+        assert.equal(await stableFixtureChipPoint('fixture'), false); assert.equal(f.state().input, 0);
+    });
+    await withChipFixture({}, async f => {
+        assert.deepEqual(await clickFixtureChipOnce(f.page, 'fixture'), { spaceId: 'fixture', trusted: true, button: 0, detail: 1 });
+        assert.deepEqual(f.state(), { input: 1, listener: false, disposed: 1 });
+    });
+});
+test('native Space fixture refuses a changed pre-input target without dispatching or arming a listener', async () => {
+    await withChipFixture({ preInputLost: true }, async f => {
+        await assert.rejects(clickFixtureChipOnce(f.page, 'fixture'), /before pointer dispatch/);
+        assert.deepEqual(f.state(), { input: 0, listener: false, disposed: 1 });
+    });
+});
+test('native Space fixture rejects wrong, duplicate or synthetic deliveries and never replays uncertain input', async () => {
+    for (const config of [{ wrong: true }, { twice: true }, { untrusted: true }, { uncertain: Error('uncertain original click') }]) {
+        await withChipFixture(config, async f => {
+            await assert.rejects(clickFixtureChipOnce(f.page, 'fixture'), e => config.uncertain ? e === config.uncertain : /One trusted primary click/.test(e.message));
+            assert.deepEqual(f.state(), { input: 1, listener: false, disposed: 1 });
+        });
+    }
 });

@@ -87,16 +87,16 @@ test('input observer records native provenance passively and replaces old listen
 const spaces = () => [{ id: 'home', name: 'Personal', temporaryTabs: [], icon: null }, { id: 'work', name: 'Work', temporaryTabs: [22], icon: 'star' }];
 const appearance = (hidden = true) => ({ hideNames: String(hidden), activeSpaceId: 'home', viewport: { width: 224, height: 600 },
     chips: spaces().map(space => ({ id: space.id, name: space.name, headerName: space.name, nameVisible: !hidden,
-        title: `${space.name}\nDrag to reorder. Keyboard: Alt+Shift+Left or Right. Right-click or Shift+F10 for Space options.`,
-        aria: `Switch to space ${space.name}`, shortcuts: 'Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Shift+F10', tag: 'BUTTON', disabled: false,
+        title: '', description: `${space.name}\nDrag to reorder. Keyboard: Left/Right or Home/End to focus; Enter/Space to switch; Alt+Shift+Left or Right to reorder. Right-click or Shift+F10 for Space options.`,
+        aria: `Switch to space ${space.name}`, shortcuts: 'ArrowLeft ArrowRight Home End Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Shift+F10', tag: 'BUTTON', disabled: false,
         draggable: true, tabIndex: 0, active: space.id === 'home', glyph: space.icon ? '⭐' : null, iconVisible: Boolean(space.icon), iconAriaHidden: space.icon ? 'true' : null,
         fallback: space.icon ? null : '●', fallbackVisible: !space.icon && hidden, fallbackAriaHidden: space.icon ? null : 'true', rect: { x: 8, y: 560, width: hidden ? 32 : 80, height: 32 } })) });
 const appearanceRequest = hidden => ({ spaces: spaces(), activeSpaceId: 'home', hidden });
-test('switcher proof preserves full names, native titles and labels while allowing only visual name hiding', () => {
+test('switcher proof preserves full names, accessible descriptions and labels while allowing only visual name hiding', () => {
     for (const hidden of [true, false]) assertSpaceNameAppearance(appearance(hidden), appearanceRequest(hidden));
 });
 for (const [name, mutate] of Object.entries({ stillNamed: s => s.chips[0].nameVisible = true, missingName: s => s.chips[0].name = '', headerChanged: s => s.chips[0].headerName = 'P',
-    tooltipLost: s => s.chips[0].title = 'Drag to reorder.', ariaLost: s => s.chips[0].aria = '●', shortcutLost: s => s.chips[0].shortcuts = '',
+    tooltipLost: s => s.chips[0].description = 'Drag to reorder.', nativeTitleReintroduced: s => s.chips[0].title = 'Stale title', ariaLost: s => s.chips[0].aria = '●', shortcutLost: s => s.chips[0].shortcuts = '',
     missingFallback: s => s.chips[0].fallbackVisible = false, fallbackNoise: s => s.chips[0].fallbackAriaHidden = null, iconLost: s => { s.chips[1].glyph = null; s.chips[1].iconVisible = false; },
     wrongIcon: s => s.chips[1].glyph = '🚀', glyphNoise: s => s.chips[1].iconAriaHidden = null, activated: s => s.chips[0].active = false,
     notDraggable: s => s.chips[0].draggable = false, disabled: s => s.chips[0].disabled = true, untabbable: s => s.chips[0].tabIndex = -1,
