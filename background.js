@@ -1,3 +1,4 @@
+import { switchToSpaceSlot } from './space-shortcuts.js';
 import { registerSplitPinMessages } from './split-pins.js';
 import { registerGeneralUndoMessages } from './general-undo.js';
 import { registerSavedSplitMessages } from './saved-splits.js';
@@ -41,6 +42,7 @@ import { enqueueBookmarkOperation } from './bookmark-writer.js';
 import { registerTodayFolderMessages } from './today-folder-store.js';
 import { registerTodayMoveMessages } from './today-move-store.js';
 import { registerSavedMoveMessages } from './saved-move-store.js';
+import { registerSidebarPinOpen } from './sidebar-pin-open.js';
 import { registerTabMenuMessages } from './tab-menu-actions.js';
 import { registerMoveTabWindowMessages } from './move-tab-new-window.js';
 import { registerTodaySplitMessages } from './today-split-action.js';
@@ -79,6 +81,7 @@ registerGeneralUndoMessages(spaceStore);
 registerTodayRecoveryMessages(spaceStore);
 registerSavedMoveMessages(spaceStore);
 registerTabMenuMessages(spaceStore);
+registerSidebarPinOpen(spaceStore);
 registerSelectedTabClose(spaceStore);
 registerTodaySplitMessages(spaceStore);
 registerSavedSplitMessages(spaceStore);
@@ -178,7 +181,13 @@ chrome.runtime.onMessage.addListener(function (request, sender, sendResponse) {
     }
 });
 
-chrome.commands.onCommand.addListener(async function (command) {
+chrome.commands.onCommand.addListener(async function (command, tab) {
+    const directSpace = /^goToSpace([1-5])$/.exec(command);
+    if (directSpace) {
+        try { await switchToSpaceSlot(spaceStore, Number(directSpace[1]), tab); }
+        catch (error) { Logger.warn('Space shortcut could not finish:', error.message); }
+        return;
+    }
     if (command === "quickPinToggle") {
         // Send a message to the sidebar
         chrome.runtime.sendMessage({ command: "quickPinToggle" });

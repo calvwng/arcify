@@ -196,6 +196,87 @@ test.beforeEach(async t=>{
  event(document.querySelector('#spaceSwitcher button[data-space-id="alpha"]'),'click');await wait(100);await refresh();
 });
 
+test('Archive Tab uses the clicked row once per menu activation', async t => {
+    const original = chrome.runtime.sendMessage;
+    const requests = [];
+    let reply;
+    chrome.runtime.sendMessage = message => {
+        if (message.type !== 'archiveStore' || message.action !== 'archive') return original(message);
+        requests.push(structuredClone(message));
+        return new Promise(resolve => { reply = resolve; });
+    };
+    const menu = () => document.getElementById('tab-context-menu');
+    const archive = () => [...menu().querySelectorAll('.context-menu-item')].find(item => item.textContent === 'Archive Tab');
+    const expected = { type: 'archiveStore', action: 'archive', tabId: 4, windowId: 10, spaceId: 'alpha',
+        bookmarkFolderId: 'p', url: 'https://same.test/' };
+    try {
+        for (const key of ['Enter', ' ']) await t.test(`keyboard activation with ${key === ' ' ? 'Space' : key}`, async () => {
+            clear();
+            await splitKeyboardMenu(4);
+            const option = archive();
+            assert.equal(option.getAttribute('role'), 'menuitem');
+            assert.equal(option.getAttribute('tabindex'), '0');
+            event(menu(), 'keydown', { key: 'Home' });
+            const itemCount = menu().querySelectorAll('[role="menuitem"]').length;
+            for (let n = 0; n < itemCount && document.activeElement !== option; n++) {
+                event(document.activeElement, 'keydown', { key: 'ArrowDown' });
+            }
+            assert.equal(document.activeElement, option);
+            const before = requests.length;
+            for (const extra of [{ repeat: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }]) {
+                event(option, 'keydown', { key, ...extra });
+            }
+            assert.equal(requests.length, before);
+            assert(event(option, 'keydown', { key }).defaultPrevented);
+            event(option, 'keydown', { key, repeat: true }); option.click();
+            assert.deepEqual(requests.slice(before), [expected]);
+            reply({ success: true, result: { archived: true } });
+            await wait(30);
+            assert.equal(menu(), null);
+            option.click();
+            assert.equal(requests.length, before + 1);
+        });
+
+        await t.test('dismissed menus do nothing and double click sends one request', async () => {
+            clear();
+            const before = requests.length;
+            await context(4);
+            const staleOption = archive();
+            clear();
+            staleOption.click(); event(staleOption, 'keydown', { key: 'Enter' });
+            assert.equal(requests.length, before);
+
+            await context(4);
+            const pointerOption = archive();
+            pointerOption.click(); pointerOption.click();
+            assert.deepEqual(requests.slice(before), [expected]);
+            assert.equal(pointerOption.getAttribute('aria-disabled'), 'true');
+            reply({ success: false, error: 'This tab changed. Reopen its menu.' });
+            await wait(30);
+            assert.equal(archive(), pointerOption);
+            assert.equal(pointerOption.hasAttribute('aria-disabled'), false);
+            assert.match(document.body.textContent, /This tab changed\. Reopen its menu\./);
+        });
+
+        await t.test('closed pins and a two-tab selection have no Archive Tab action', async () => {
+            clear();
+            await pinContext('b10');
+            assert.equal(archive(), undefined);
+            clear();
+            event(live(3), 'click', { ctrlKey: true });
+            event(live(4), 'click', { ctrlKey: true });
+            await context(4);
+            assert.equal(archive(), undefined);
+            assert.deepEqual(selected().sort(), [3, 4]);
+            assert.equal(tabs.find(tab => tab.active).id, 1);
+        });
+    } finally {
+        reply?.({ success: true, result: { archived: true } });
+        chrome.runtime.sendMessage = original;
+        clear();
+    }
+});
+
 test('built-in diagnostic captures plain-click batch through real sidebar menu without recovery writes',async()=>{
  const original=chrome.runtime.sendMessage,requests=[];let respond;
  chrome.runtime.sendMessage=message=>{
@@ -664,12 +745,45 @@ test('native update refresh does not invalidate a freshly opened keyboard End me
     assert.equal(document.activeElement, live(101));
 });
 
+// Dismissal releases a debounced Space read. Observe the committed replacement
+// of the exact Today row, including when the old row is removed before repaint.
+async function waitForSplitMenuReplacement(root, original, exit, deadline = 1500) {
+    const id = original.dataset.tabId;
+    let observer, timer;
+    try {
+        return await new Promise((resolve, reject) => {
+            const check = () => {
+                if (original.isConnected || !root.isConnected || !root.closest('.space.active')) return;
+                const rows = root.querySelectorAll(`[data-tab-type="temporary"] .tab[data-tab-id="${id}"]`);
+                if (rows.length === 1 && rows[0].isConnected) resolve(rows[0]);
+            };
+            observer = new root.ownerDocument.defaultView.MutationObserver(check);
+            observer.observe(root, { childList: true, subtree: true });
+            timer = setTimeout(() => reject(new Error(`${exit} releases pending refresh: Today tab ${id} was not replaced`)), deadline);
+            check();
+        });
+    } finally {
+        observer?.disconnect();
+        clearTimeout(timer);
+    }
+}
+
+test('Split menu replacement rejects a missing Today row despite unrelated mutations', async () => {
+    const { document: probe } = parseHTML('<html><body><div class="space active"><div data-tab-type="temporary"><div class="tab" data-tab-id="101"></div></div></div></body></html>');
+    const root = probe.querySelector('.space'), original = root.querySelector('.tab');
+    const waiting = waitForSplitMenuReplacement(root, original, 'probe', 25);
+    const other = original.cloneNode();
+    other.dataset.tabId = '102';
+    original.replaceWith(other);
+    await assert.rejects(waiting, /probe releases pending refresh: Today tab 101 was not replaced/);
+});
+
 test('Split menu cancellation resumes queued refresh without a native action', async () => {
     const before = nativeSplitCalls.length;
     for (const exit of ['Escape', 'outside', 'superseding', 'removed', 'blur', 'hidden', 'pagehide']) {
         clear(); event(live(101), 'click', { ctrlKey: true }); event(live(102), 'click', { ctrlKey: true });
         await splitKeyboardMenu(101);
-        const original = live(101); assert(menuItem('createSplitView'));
+        const root = content(), original = live(101); assert(menuItem('createSplitView'));
         await chrome.tabs.onUpdated.emit(101, { splitViewId: -1 }, structuredClone(tabs.find(tab => tab.id === 101)));
         await wait(160); assert.equal(live(101), original, 'Frozen rows stay connected during the menu interaction');
         if (exit === 'Escape') clear();
@@ -682,7 +796,8 @@ test('Split menu cancellation resumes queued refresh without a native action', a
         }
         if (exit === 'removed') document.getElementById('tab-context-menu').remove();
         if (['blur', 'hidden', 'pagehide'].includes(exit)) leaveSidebar(exit);
-        await wait(260);
+        const replacement = await waitForSplitMenuReplacement(root, original, exit);
+        assert.equal(live(101), replacement);
         if (['blur', 'hidden', 'pagehide'].includes(exit)) assert.equal(document.activeElement, document.getElementById('newTabBtn'));
         assert.notEqual(live(101), original, `${exit} releases pending refresh`);
         clear();
@@ -1039,7 +1154,11 @@ test('real sidebar destination picker holds exact rows, and every dismissal rele
         }
         if (exit === 'removed') document.getElementById('tab-context-menu').remove();
         if (['blur', 'hidden', 'pagehide'].includes(exit)) leaveSidebar(exit);
-        await wait(260); assert.notEqual(live(301), original, `${exit} releases the picker refresh gate`);
+        // A refresh queued by this dismissal can outlive a fixed debounce delay.
+        const deadline = Date.now() + 3000;
+        while ((!live(301) || live(301) === original) && Date.now() < deadline) await wait(10);
+        assert(live(301), `${exit} repaints the destination source row`);
+        assert.notEqual(live(301), original, `${exit} releases the picker refresh gate`);
         if (['blur', 'hidden', 'pagehide'].includes(exit)) assert.equal(document.activeElement, document.getElementById('newTabBtn'));
         event(stale, 'click'); await wait(10); assert.equal(todayMoveRequests.length, 0);
         clear();
@@ -1132,6 +1251,23 @@ test('real sidebar wires closed/live saved batches and clicked folders to exact 
     } finally { settings.invertTabOrder = false; clear(); await refresh(); }
 });
 
+
+test('the Today row X requests a same-Space successor for exactly the clicked tab', async () => {
+    clear(); await refresh();
+    const [first, second] = document.querySelectorAll('.space.active [data-tab-type="temporary"] .tab[data-tab-id]');
+    assert(first && second);
+    event(second, 'click', {ctrlKey: true});
+    const button = first.querySelector('.tab-close'); assert(button);
+    const tabId = Number(first.dataset.tabId);
+    const before = closeRequests.length;
+    const nativeBefore = structuredClone(tabs);
+    event(button, 'click'); await wait(50);
+    assert.equal(closeRequests.length, before + 1);
+    assert.deepEqual(closeRequests.at(-1), {type:'closeSelectedTabs', windowId:10, spaceId:'alpha', bookmarkFolderId:'p',
+        entries:[{tabId, url:tabs.find(t=>t.id===tabId).url}], keepTodayFocus:true, reverseTodayOrder:false});
+    assert.deepEqual(tabs, nativeBefore, 'the sidebar delegates rather than directly removing the native tab');
+    clear();
+});
 
 test('real sidebar close selected pins keeps closed pins out of live request and consumes selection', async () => {
     clear(); await refresh();
@@ -1705,4 +1841,77 @@ for(const detachId of [4,5]) test(`return probe detaching ${detachId===4?'the ex
    tabs.splice(0,tabs.length,...saved.tabs);folders.splice(0,folders.length,...saved.folders);
    mutations.length=saved.mutationCount;clear();await publishSpaces();await refresh();
  }
+});
+
+test('return picked split menu uses saved row order once, preserves both tabs and ignores stale feedback', async () => {
+    const original = chrome.runtime.sendMessage, requests = [];
+    let respond;
+    chrome.runtime.sendMessage = message => {
+        if (message.type !== 'splitPinAction' || message.action !== 'saveFromBookmarks') return original(message);
+        requests.push(structuredClone(message));
+        return new Promise(done => { respond = done; });
+    };
+    const status = document.getElementById('favoritesDropStatus');
+    const beforeTabs = structuredClone(tabs), beforeBookmarks = structuredClone(bookmarks);
+    const open = async (ids, keyboard) => {
+        clear();
+        for (const id of ids) event(row(id), 'click', { ctrlKey: true });
+        const target = row(ids[0]);
+        target.focus();
+        if (keyboard) event(target, 'keydown', { key: 'F10', shiftKey: true });
+        else event(target, 'contextmenu', { pageX: 30, pageY: 40 });
+        await wait(50);
+        assert(document.getElementById('tab-context-menu'));
+        return menuItem('savePickedPinsAsSplit');
+    };
+    try {
+        for (const invalid of [{success:true}, {success:true,bookmarkId:'b10'}, {success:'yes',bookmarkId:'saved'},
+            {success:true,bookmarkId:'saved',reused:'true'}]) {
+            const action = await open(['b10','b11'], false);
+            const count = requests.length;
+            event(action, 'click');
+            respond(invalid);
+            await wait(80);
+            assert.match(status.textContent, /save was not confirmed/i);
+            assert.equal(requests.length, count + 1);
+        }
+        assert.equal(await open(['b10'], false), null);
+        assert.equal(await open(['b10', 'b11', 'b12'], true), null);
+        for (const keyboard of [true, false]) {
+            const count = requests.length, ids = keyboard ? ['b30', 'b0'] : ['b11', 'b10'];
+            const action = await open(ids, keyboard);
+            assert.equal(action.textContent, 'Save as Split View');
+            const displayed = [...content().querySelectorAll('.bookmark-selected')].map(node => node.dataset.bookmarkId);
+            assert.equal(displayed.length, 2);
+            action.focus();
+            if (keyboard) event(action, 'keydown', { key: 'Enter' });
+            else event(action, 'click');
+            event(action, 'click'); // An old detached action cannot replay the request.
+            assert.equal(document.getElementById('tab-context-menu'), null);
+            assert.equal(requests.length, count + 1);
+            assert.deepEqual(requests.at(-1), {type:'splitPinAction', action:'saveFromBookmarks',
+                windowId:10, spaceId:'alpha', bookmarkFolderId:'p', entries:displayed.map(bookmarkId => {
+                    const {parentId, title, url} = bookmarks.find(n => n.id === bookmarkId);
+                    return {bookmarkId, parentId, title, url};
+                }) });
+            if (keyboard) {
+                assert(document.activeElement === row(ids[0]), 'keyboard action should return focus to its current originating pin');
+                respond({success:true, bookmarkId:'saved'});
+                await wait(300);
+                assert.match(status.textContent, /Both original pins were kept/);
+            } else {
+                // The user leaves this presentation while the worker is saving.
+                event(document, 'visibilitychange');
+                const previous = status.textContent;
+                respond({success:false, error:'outdated result'});
+                await wait(40);
+                assert.equal(status.textContent, previous);
+            }
+        }
+        assert.deepEqual(tabs, beforeTabs);
+        assert.deepEqual(bookmarks, beforeBookmarks);
+    } finally {
+        chrome.runtime.sendMessage = original;
+        clear();
+    }
 });

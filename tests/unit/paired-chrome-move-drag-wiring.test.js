@@ -102,7 +102,10 @@ test('setup already initializes Today ordering and supplies every owned menu/nat
     const options = read('options.js'), store = read('space-store.js'), ordering = read('today-order.js');
     assert.match(options, /async function restoreOptions\(\) \{\n  await Utils.getTodayOrderInverted\(\);/);
     assert.match(options, /await restoreOptions\(\);\n    setupAutoSave\(\);/);
-    assert.match(store, /dispatch\(message\) \{\n        if \(message.action === 'activate'\) invalidateFocusConfirmation\(this\);\n        return this\.run\(\(\) => this\.applyAction\(message\)\);\n    \}/);
+    // Activation still retires stale focus before queue admission. The
+    // common helper now also invalidates in-flight actions for this window.
+    assert.match(store, /function noteSpaceActivation\(store, message\) \{\n    invalidateFocusConfirmation\(store\);\n    spaceIntentObservers\.get\(store\)\?\.forEach\(observe => observe\(message\)\);\n\}/);
+    assert.match(store, /dispatch\(message\) \{\n        if \(message.action === 'activate'\) noteSpaceActivation\(this, message\);\n        return this\.run\(\(\) => this\.applyAction\(message\)\);\n    \}/);
     assert.match(store, /await this.initialize\(\);/);
     assert.match(store, /this.initializeUnlocked\(\)/);
     assert.match(store.slice(store.indexOf('async initializeUnlocked()'), store.indexOf('exactTodayOpener(')),
@@ -156,7 +159,7 @@ test('new job retains the exact existing runner, peer pin, readonly checkouts an
     assert.equal(selected, job('archive-reopen').replaceAll('archive-reopen', 'move-drag')
         .replace('Exercise Spotlight Archive exact entry reopening in an independent fresh profile',
             'Exercise tab menus, native Move and sticky New Tab drag in an independent fresh profile'));
-    assert.match(selected, /ref: 6a2dccaf6a58d731aef2932b5cb62b938098f3d7/);
+    assert.match(selected, /ref: 2a4ac4bc9f23d0630b3ad164cb4f8f8329355fe4/);
     assert.match(selected, /ARCIFY_TEST_HEAD: \$\{\{ github.event.pull_request.head.sha \|\| github.sha \}\}/);
     assert.match(selected, /ref: \$\{\{ github.event.pull_request.head.sha \|\| github.sha \}\}/);
     assert.equal((selected.match(/persist-credentials: false/g) || []).length, 2);

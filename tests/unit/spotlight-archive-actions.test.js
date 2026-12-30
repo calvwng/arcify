@@ -188,3 +188,17 @@ test('native close occurring while open() is synchronous still invalidates befor
     f.state.duringOpen = () => f.browser.sidePanel.onClosed.emit({ windowId: 10 });
     f.open(scope); await f.drain(); assert.equal(f.state.responses[0].ok, false); assert.equal(f.actions.intents.size, 0);
 });
+
+for (const phase of ['validate', 'ack']) test(`native archive intent expires during async ${phase} and cannot confirm`, async t => {
+    const f = fixture(t, { ttlMs: 100 }), { channel, token } = await claimed(f);
+    if (phase === 'ack') assert.equal((await channel.request('validate', { token })).success, true);
+    f.state.contextRead = async () => { f.state.now = 101; };
+    const outcome = await channel.request(phase, { token, ...(phase === 'ack' ? { displayed: true } : {}) });
+    assert.equal(outcome.success, false);
+    assert.equal(outcome.code, 'STALE_ARCHIVE');
+    assert.equal(f.state.responses.length, 1);
+    assert.equal(f.state.responses[0].ok, false);
+    assert.equal(f.state.opened.length, 1);
+    assert.equal(f.state.effects.length, 0);
+    assert.equal(f.actions.intents.size, 0);
+});

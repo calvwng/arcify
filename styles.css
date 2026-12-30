@@ -843,7 +843,7 @@ h3 {
     /* background-color: #bdbdbd; */
 }
 
-.tab.active {
+.tab.active, .unresolved-saved-pin[aria-current="true"] {
     background-color: #ECEFF1;
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
 }
@@ -2082,6 +2082,21 @@ select:focus-visible,
 .space-drop-anchor::before { top: 0; }
 .space-drop-anchor::after { top: 100%; }
 .space-drop-anchor[hidden] { display: none; }
+/* A single, read-only footer tooltip: no native title snapshot, no layout or
+   drag marker effects. Its visible text can update when browser getAll returns. */
+.space-shortcut-hint {
+    position: fixed; z-index: 1001; box-sizing: border-box;
+    max-width: min(260px, calc(100vw - 8px)); padding: 7px 9px;
+    background: var(--sidebar-bg, Canvas); color: var(--sidebar-text-color, CanvasText);
+    border: 1px solid var(--sidebar-border-color, ButtonBorder); border-radius: 8px;
+    box-shadow: 0 3px 12px #0003; font: 12px/1.4 system-ui, sans-serif;
+    white-space: pre-line; overflow-wrap: anywhere;
+}
+.space-shortcut-hint[hidden] { display: none; }
+@media (forced-colors: active) {
+    .space-shortcut-hint { background: Canvas; color: CanvasText; border-color: ButtonText; box-shadow: none; }
+}
+
 #spaceSwitcher button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 
 .space-order-status:not(:empty) {
@@ -2347,7 +2362,7 @@ select:focus-visible,
     .archived-tab-item:hover, .placeholder-close-btn:hover, .add-space-toggle:hover,
     #createSpaceBtn:hover:not(:disabled), .tab-favicon.pinned-back:hover) { background: var(--tab-hover-bg); }
 :root[data-theme] :is(.tab.active, .tab.bookmark-selected, .tab.today-selected,
-    .pinned-favicon.active, .space-switcher button.active) {
+    .pinned-favicon.active, .space-switcher button.active, .unresolved-saved-pin[aria-current="true"]) {
     background: var(--theme-selected-bg); color: var(--theme-selected-text);
 }
 :root[data-theme] :is(.tab.active, .tab.bookmark-selected, .tab.today-selected) :is(.tab-title-display, .tab-title-input,
@@ -2600,8 +2615,9 @@ select:focus-visible,
 .split-pin .tab-close[hidden], .split-pin .tab-remove[hidden] { display: none; }
 .split-pin .tab-favicon { object-fit: contain; }
 
-/* Display-only: the linked panes remain Today tabs and keep their highlight. */
-.tab.split-pin-current {
+/* Display only. A collapsed folder can contain the current live split. */
+.tab.split-pin-current,
+.folder-header.split-pin-current {
     outline: 2px solid currentColor;
     outline-offset: -2px;
 }

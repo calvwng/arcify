@@ -267,3 +267,23 @@ for (const inverted of [false, true]) for (const top of [false, true]) for (cons
     else assert.equal(visible[top ? 0 : visible.length - 1], 100);
     assert.equal(f.local.pinnedTabStatesById[100], undefined); assert.equal(f.local.tabNameOverridesById[100], undefined);
 });
+
+for (const action of ['rename', 'editUrl']) {
+    for (const mode of ['reordered', 'missing', 'extra', 'different']) test(`nested saved pin compare ${action}: ${mode}`, async () => {
+        const f = fixture(), { expected } = await f.run(f.pin, 'describe');
+        const reordered = { parentId: expected.parentId, url: expected.url, title: expected.title };
+        if (mode === 'missing') delete reordered.parentId;
+        if (mode === 'extra') reordered.extra = true;
+        if (mode === 'different') reordered.parentId = 'stale-parent';
+        const before = structuredClone(f.nodes.find(node => node.id === 'twin'));
+        const operation = f.run(f.pin, action, { expected: reordered, value: action === 'rename' ? 'New pin' : 'https://new.example/' });
+        if (mode === 'reordered') {
+            await operation;
+            assert.deepEqual(f.nodes.find(node => node.id === 'twin'), before);
+            assert.equal(f.effects.filter(([name]) => name === 'update-bookmark').length, 1);
+        } else {
+            await assert.rejects(operation);
+            assert.deepEqual(f.effects, []);
+        }
+    });
+}
