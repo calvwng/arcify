@@ -24,11 +24,12 @@ export function folderSearchEntries(folder) {
             if (!isSupportedSavedWebLink(node.url)) continue;
             textLength += node.title.length + node.url.length + names.reduce((sum, name) => sum + name.length, 0);
             if (textLength > 4 * 1024 * 1024) return null;
-            const used = Number.isFinite(node.dateLastUsed) && node.dateLastUsed > 0 && node.dateLastUsed < 8.64e15 ? node.dateLastUsed : 0;
-            result.push({id:node.id,title:label(node),ancestors,path:names.join(' / '),used});
+            // Browser dateLastUsed can omit Arcify opens and may be stale in
+            // the retained saved subtree. Do not present it as visit history.
+            result.push({id:node.id,title:label(node),ancestors,path:names.join(' / ')});
         }
     }
-    return result.sort((a,b)=>b.used-a.used);
+    return result;
 }
 
 export function revealFolderEntry(folder, entry, expand) {
@@ -94,7 +95,7 @@ export function mountFolderSearch({document,guard,expand,report,authorizeReveal,
             button.type='button';button.setAttribute('aria-label','Reveal '+row.title+(row.path?' in '+row.path:''));
             const name=document.createElement('span');name.textContent=row.title;
             const detail=document.createElement('small');
-            detail.textContent=[row.path,row.used?new Date(row.used).toLocaleDateString():null].filter(Boolean).join(' · ');
+            detail.textContent=row.path;
             button.append(name,detail);
             button.addEventListener('click',async()=>{
                 if(!current()){close();return;}
@@ -119,7 +120,7 @@ export function mountFolderSearch({document,guard,expand,report,authorizeReveal,
             fragment.append(button);
         }
         list.replaceChildren(fragment);
-        status.textContent=hits.length>40?'Showing 40 of '+hits.length:!hits.length?'No matching saved items':'';
+        status.textContent=hits.length>40?'Saved order · Showing 40 of '+hits.length:!hits.length?'No matching saved items':'Saved order';
     }
     function open(element,keyboard) {
         close();
