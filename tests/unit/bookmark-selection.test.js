@@ -412,3 +412,34 @@ test('removed plain-click anchor never substitutes an equal-URL row', () => {
 test('moved saved anchor loses pending additive eligibility', () => {
     const f=fixture();f.click('a');f.document.querySelector('.folder-content').append(f.row('a'));f.click('d',{ctrlKey:true});assert.deepEqual(f.ids(),['d']);
 });
+
+test('reconcile removes a selected and anchored ID when a second exact row appears', () => {
+    const f = fixture();
+    f.click('a', { ctrlKey: true });
+    f.click('d', { ctrlKey: true });
+    const frozen = f.selection.freeze(f.row('d'));
+    const duplicate = f.row('d').cloneNode(true);
+    f.selection.register(duplicate);
+    f.row('d').after(duplicate);
+    assert.equal(f.selection.validate(frozen), false);
+    f.selection.reconcile();
+    assert.deepEqual(f.ids(), ['a']);
+    duplicate.remove();
+    f.click('e', { shiftKey: true });
+    assert.deepEqual(f.ids(), ['e'], 'restoring uniqueness must not revive the old anchor');
+});
+
+test('starting an ordinary drag outside a range retains only its exact same-address source', () => {
+    const f = fixture(Array.from({ length: 250 }, (_, i) => htmlRow('pin' + i)).join(''));
+    f.click('pin150');
+    f.click('pin249', { shiftKey: true });
+    assert.equal(f.ids().length, 100);
+    const start = f.start('pin1');
+    const frozen = start.source.selectionSnapshot;
+    assert.deepEqual(frozen.entries.map(entry => entry.bookmarkId), ['pin1']);
+    assert.equal(frozen.entries[0].element, f.row('pin1'));
+    assert.equal(frozen.entries[0].parentId, 'root');
+    assert.equal(f.selection.validate(frozen), true);
+    f.row('pin0').after(f.row('pin249'));
+    assert.equal(f.selection.validate(frozen), false, 'a sibling reorder invalidates the frozen source');
+});
