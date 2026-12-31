@@ -197,6 +197,55 @@ async function waitForFavoriteDrop() {
     assert.notEqual(favorites().getAttribute('aria-busy'), 'true', 'Favorite drop did not settle');
 }
 
+// Completion of this exact dispatched batch is observed within the existing
+// Favorite helper's 3s bound, starting at dispatch rather than after a delay.
+async function waitForExactFavoriteBatchSuccess({
+    operation, deadline, now = () => performance.now(), pause = wait,
+    read = () => ({ operation: favorites().dataset.dropOperation,
+        state: favorites().dataset.dropState, busy: favorites().getAttribute('aria-busy'),
+        message: status(), requests: batchRequests().length })
+}) {
+    for (;;) {
+        const observed = read();
+        assert.equal(observed.operation, operation, 'Favorite batch operation changed');
+        assert(now() <= deadline, `Favorite batch did not complete before its original deadline: ${JSON.stringify(observed)}`);
+        if (observed.state === 'success') {
+            assert.equal(observed.busy, 'false', 'successful Favorite batch left itself busy');
+            return observed;
+        }
+        assert.equal(observed.state, 'pending', `Favorite batch failed: ${JSON.stringify(observed)}`);
+        assert.equal(observed.busy, 'true', 'pending Favorite batch was not busy');
+        const remaining = deadline - now();
+        assert(remaining > 0, `Favorite batch did not settle: ${JSON.stringify(observed)}`);
+        await pause(Math.min(10, remaining));
+    }
+}
+
+test('exact batch completion observer permits delayed success but rejects stuck, error and superseded operations', async () => {
+    for (const outcome of ['success', 'stuck', 'error', 'superseded', 'pending-not-busy', 'success-still-busy']) {
+        let clock = 0, reads = 0;
+        const operation = '17';
+        const options = { operation, deadline: 3000, now: () => clock,
+            pause: async ms => { clock += ms; }, read: () => {
+                reads++;
+                const delayed = clock >= 270;
+                return { operation: delayed && outcome === 'superseded' ? '18' : operation,
+                    state: delayed && ['success', 'success-still-busy'].includes(outcome) ? 'success'
+                        : delayed && outcome === 'error' ? 'error' : 'pending',
+                    busy: delayed && ['success', 'error', 'pending-not-busy'].includes(outcome) ? 'false' : 'true' };
+            } };
+        if (outcome === 'success') {
+            assert.deepEqual(await waitForExactFavoriteBatchSuccess(options), { operation, state: 'success', busy: 'false' });
+            assert.equal(clock, 270); assert(reads > 1);
+        } else {
+            const expected = { stuck: /did not settle/, error: /batch failed/, superseded: /operation changed/,
+                'pending-not-busy': /not busy/, 'success-still-busy': /left itself busy/ }[outcome];
+            await assert.rejects(waitForExactFavoriteBatchSuccess(options), expected, outcome);
+            assert.equal(clock, outcome === 'stuck' ? 3000 : 270);
+        }
+    }
+});
+
 const favorites = () => document.getElementById('pinnedFavicons');
 const status = () => document.getElementById('favoritesDropStatus').textContent;
 const notice = () => document.getElementById('favoritesDropNotice');
@@ -305,12 +354,14 @@ test('actual sidebar repeats and concurrent drops reuse one exact pin; same-URL 
 
 test('actual native pin events retain binding and source bookmark, allowing later saved-row reuse', async () => {
     await resetFavorites(); const before = structuredClone(tree);
+    const projection = captureFavoriteSourceProjection(['b']);
     await drop(row('b'), target(), 25);
     await wait(80);
     assert.deepEqual(tree, before); assert.deepEqual(writes, []);
     assert.equal(local.pinnedTabStatesById[2].bookmarkId, 'b');
     assert.equal(tabs.find(tab => tab.id === 2).pinned, true);
     assert(!storedSpaces[0].spaceBookmarks.includes(2));
+    await projection.waitForCommit();
     assert(row('b').classList.contains('bookmark-only'));
     await drop(row('b'), favorites(), 25);
     assert.equal(effects.filter(([kind]) => kind === 'create').length, 0);
@@ -726,6 +777,59 @@ test('actual drop recomputes the final pointer destination instead of committing
     assert.deepEqual(effects, []); assert.deepEqual(writes, []);
 });
 
+
+function captureFavoriteSourceProjection(sourceIds) {
+    const capturedDeadline = performance.now() + 3000; // Default for single-pin callers.
+    const operation = String(Number(favorites().dataset.dropOperation || 0) + 1);
+    const spaceId = session.activeSpaces[10], space = storedSpaces.find(item => item.id === spaceId);
+    const pinnedRoot = root(), list = document.getElementById('spacesList');
+    const expected = sourceIds.map(id => {
+        const { parentId, title, url } = nodes().find(item => item.id === id);
+        return { id, parentId, title, url };
+    });
+    function matches() {
+        assert.equal(favorites().dataset.dropOperation, operation, 'Favorite operation changed');
+        assert.equal(favorites().dataset.dropState, 'success', 'Favorite transaction must already have succeeded');
+        assert.equal(favorites().getAttribute('aria-busy'), 'false', 'Favorite transaction is still active');
+        assert.equal(session.activeSpaces[10], spaceId, 'owner Space changed');
+        assert.equal(storedSpaces.find(s => s.id === spaceId)?.bookmarkFolderId, space.bookmarkFolderId);
+        assert.equal(root(), pinnedRoot, 'pinned root changed');
+        assert.equal(pinnedRoot.closest('.space.active')?.dataset.spaceId, spaceId);
+        assert.notEqual(pinnedRoot.closest('.space').dataset.bookmarkTreeUnavailable, 'true', 'bookmark tree unavailable');
+        const canonical = nodes();
+        return expected.every(({ id, parentId, title, url }) => {
+            const item = canonical.find(n => n.id === id);
+            assert(item && item.parentId === parentId && item.title === title && item.url === url, 'canonical source changed: ' + id);
+            assert.equal(local.persistentFavorites.filter(f => f.sourceBookmarkId === id).length, 1, 'expected one persisted Favorite: ' + id);
+            const rows = [...pinnedRoot.querySelectorAll('.tab[data-bookmark-id]')].filter(n => n.dataset.bookmarkId === id);
+            if (rows.length !== 1) return false;
+            const [n] = rows;
+            return n.isConnected && n.matches('.inactive.bookmark-only') && !n.hasAttribute('data-tab-id')
+                && (n.closest('.folder')?.dataset.bookmarkId || space.bookmarkFolderId) === parentId
+                && !n.closest('.folder-collapsed-tabs') && n.dataset.url === url && n.querySelector('.tab-title-display')?.textContent === title;
+        });
+    }
+    async function waitForCommit(deadline = capturedDeadline) {
+        assert(performance.now() < deadline, 'Favorite projection deadline exceeded');
+        if (matches()) return;
+        await new Promise((resolve, reject) => {
+            const observer = new window.MutationObserver(check);
+            function finish(callback, value) { observer.disconnect(); clearTimeout(timer); callback(value); }
+            function check() {
+                try {
+                    assert(performance.now() < deadline, 'Favorite projection deadline exceeded');
+                    if (matches()) finish(resolve);
+                } catch (error) { finish(reject, error); }
+            }
+            const timer = setTimeout(() => finish(reject, Error('Exact saved rows missing at the Favorite deadline')), deadline - performance.now());
+            observer.observe(list, { childList: true, attributes: true, characterData: true, subtree: true });
+            observer.observe(favorites(), { attributes: true });
+            check();
+        });
+    }
+    return { matches, waitForCommit };
+}
+
 const selectedBookmarkIds = () => [...document.querySelectorAll('#spacesList .bookmark-selected')].map(node => node.dataset.bookmarkId);
 const selectBookmark = (id, modifiers = { ctrlKey: true }) => drag(row(id), 'click', 100, { button: 0, ...modifiers });
 const batchRequests = () => favoriteMessages.filter(message => message.action === 'addBookmarks');
@@ -839,7 +943,7 @@ test('ordinary singleton drag retains row identity while selection count appears
     drag(source, 'dragend'); await wait(180);
 });
 
-test('actual batch drag shows count and marker, preserves source bookmarks, and reuses exact repeated instances', async () => {
+test('actual batch drag shows count and marker, preserves source bookmarks, and reuses exact repeated instances', async t => {
     await resetFavorites(); const original = structuredClone(tree), originalActive = tabs.filter(tab => tab.active).map(tab => tab.id);
     selectBookmark('a'); selectBookmark('c', { shiftKey: true });
     let ghost;
@@ -848,16 +952,45 @@ test('actual batch drag shows count and marker, preserves source bookmarks, and 
     assert.equal(document.querySelectorAll('.dragging').length, 1);
     drag(target(), 'dragover', 25); assert.equal(favoriteMarker().hidden, false, `Batch marker status: ${status()}; ${favoriteMarker().outerHTML}`);
     assert.match(status(), /3 selected/);
+    const projection = captureFavoriteSourceProjection(['a', 'b', 'c']);
+    const operation = String(Number(favorites().dataset.dropOperation || 0) + 1);
+    const deadline = performance.now() + 3000;
     drag(target(), 'drop', 25); assert.equal(favorites().getAttribute('aria-busy'), 'true');
+    assert.equal(favorites().dataset.dropOperation, operation);
+    assert.equal(favorites().dataset.dropState, 'pending');
     drag(row('b'), 'dragend'); await wait(260);
+    // Retain the original timing checkpoint and data integrity assertions.
+    // Both terminal UI completion and exact source projection share the one
+    // deadline measured at dispatch. Neither wait replays a gesture.
+    const checkpoint = { operation: favorites().dataset.dropOperation, state: favorites().dataset.dropState,
+        busy: favorites().getAttribute('aria-busy'), requests: batchRequests().length, remainingMs: deadline - performance.now() };
+    t.diagnostic(`Favorite batch at original 260ms checkpoint: ${JSON.stringify(checkpoint)}`);
+    assert.equal(checkpoint.operation, operation);
     assert.deepEqual(batchRequests()[0], { type: 'favoriteStore', action: 'addBookmarks', windowId: 10, spaceId: 'alpha', bookmarkFolderId: 'p', beforeId: null,
         bookmarks: [{ bookmarkId: 'a', parentId: 'p', tabId: 1 }, { bookmarkId: 'b', parentId: 'f', tabId: 2 }, { bookmarkId: 'c', parentId: 'p' }] });
     assert.deepEqual(local.persistentFavorites.map(item => item.sourceBookmarkId), ['a', 'b', 'c']);
     assert.equal(tabs.filter(tab => tab.pinned).length, 3); assert.deepEqual(tabs.filter(tab => tab.active).map(tab => tab.id), originalActive);
     assert.deepEqual(tree, original); assert.deepEqual(writes, []);
+    const persistedIds = local.persistentFavorites.map(item => [item.id, item.sourceBookmarkId]);
+    const pinnedIds = tabs.filter(tab => tab.pinned).map(tab => tab.id);
+    const exactRequest = structuredClone(batchRequests()[0]);
+    function assertExactFirstResult() {
+        assert.equal(favorites().dataset.dropOperation, operation);
+        assert.deepEqual(batchRequests(), [exactRequest], 'completion must not replay or replace the dispatched batch');
+        assert.deepEqual(local.persistentFavorites.map(item => [item.id, item.sourceBookmarkId]), persistedIds);
+        assert.deepEqual(tabs.filter(tab => tab.pinned).map(tab => tab.id), pinnedIds);
+        assert.deepEqual(tabs.filter(tab => tab.active).map(tab => tab.id), originalActive);
+        assert.deepEqual(tree, original); assert.deepEqual(writes, []);
+    }
+    await waitForExactFavoriteBatchSuccess({ operation, deadline });
+    assertExactFirstResult();
     assert.equal(favorites().dataset.dropState, 'success'); assert.match(status(), /3 completed, 0 failed, 0 not attempted/);
     assert.equal(favorites().getAttribute('aria-busy'), 'false'); assert.equal(document.querySelector('.bookmark-drag-preview'), null);
     const before = structuredClone(local.persistentFavorites), instances = session.favoriteSession.bindings.map(item => [item.favoriteId, item.tabId]);
+    await projection.waitForCommit(deadline);
+    assertExactFirstResult();
+    assert.equal(favorites().dataset.dropState, 'success'); assert.match(status(), /3 completed, 0 failed, 0 not attempted/);
+    assert.equal(favorites().getAttribute('aria-busy'), 'false'); assert.equal(document.querySelector('.bookmark-drag-preview'), null);
     // All source rows are now closed placeholders; open the folder to make the
     // exact b row visible, then repeat in the same visible order.
     click(row('f').querySelector('.folder-header'));
