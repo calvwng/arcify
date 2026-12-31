@@ -47,12 +47,14 @@ export function createBookmarkSelection({ document, getContext, onGesture = () =
             parentId: element.parentElement.closest('.folder')?.dataset.bookmarkId || current.bookmarkFolderId,
             tabId, url: element.dataset.url, pinnedUrl: element.dataset.pinnedUrl, title: element.dataset.bookmarkTitle };
     }
-    function visible(current = context()) {
+    function visible(current = context(), byId = new Map()) {
         const entries = [...document.querySelectorAll(`#spacesList ${ROW}`)].map(row => descriptor(row, current)).filter(Boolean);
         // Ambiguous duplicate DOM identities are never silently deduplicated.
-        const counts = new Map();
-        for (const entry of entries) counts.set(entry.bookmarkId, (counts.get(entry.bookmarkId) || 0) + 1);
-        return entries.filter(entry => counts.get(entry.bookmarkId) === 1);
+        for (const entry of entries) {
+            const id = entry.bookmarkId;
+            byId.set(id, byId.has(id) ? null : entry);
+        }
+        return entries.filter(entry => byId.get(entry.bookmarkId) === entry);
     }
     function paint() {
         for (const row of document.querySelectorAll(`#spacesList ${ROW}`)) {
@@ -77,12 +79,14 @@ export function createBookmarkSelection({ document, getContext, onGesture = () =
         selected.clear(); paint();
     }
     function reconcile() {
-        const current = context(), entries = visible(current);
+        // Resolve selected IDs and the anchor against this exact scan only.
+        const byId = new Map();
+        const current = context(), entries = visible(current, byId);
         if (!sameContext(scope, current)) { clear(); scope = current; }
         let changed = view.length !== entries.length || entries.some((entry, index) => !same(entry, view[index]));
         view = entries;
         for (const [id, value] of selected) {
-            const next = entries.find(entry => entry.bookmarkId === id);
+            const next = byId.get(id);
             // UI selection belongs to an exact saved bookmark, not its current
             // DOM row or live tab. Only registered, visible rows in this context
             // can replace it. Every strict descriptor change still invalidates
@@ -91,7 +95,7 @@ export function createBookmarkSelection({ document, getContext, onGesture = () =
             else if (!same(value, next)) { selected.set(id, next); changed = true; }
         }
         if (anchor) {
-            const nextAnchor = entries.find(entry => entry.bookmarkId === anchor.bookmarkId);
+            const nextAnchor = byId.get(anchor.bookmarkId);
             if (!sameBookmark(anchor, nextAnchor)) { anchor = null; activationAnchorPending = false; changed = true; }
             else anchor = nextAnchor;
         }
