@@ -443,3 +443,95 @@ test('starting an ordinary drag outside a range retains only its exact same-addr
     f.row('pin0').after(f.row('pin249'));
     assert.equal(f.selection.validate(frozen), false, 'a sibling reorder invalidates the frozen source');
 });
+
+function withLiveStyleDeclarations(f, onRead, run) {
+    const view = f.document.defaultView;
+    const prior = Object.getOwnPropertyDescriptor(view, 'getComputedStyle');
+    const calls = new Map(), displayReads = new Map(), visibilityReads = new Map();
+    const hiddenDisplay = new Set(), hiddenVisibility = new Set();
+    const state = { calls, displayReads, visibilityReads, hiddenDisplay, hiddenVisibility };
+    const count = (map, node) => map.set(node, (map.get(node) || 0) + 1);
+    Object.defineProperty(view, 'getComputedStyle', { configurable: true, writable: true, value: node => {
+        count(calls, node);
+        onRead?.(node, state);
+        // Model the CSSOM's live declaration object, not a frozen style snapshot.
+        return {
+            get display() { count(displayReads, node); return hiddenDisplay.has(node) ? 'none' : 'block'; },
+            get visibility() { count(visibilityReads, node); return hiddenVisibility.has(node) ? 'hidden' : 'visible'; }
+        };
+    } });
+    try { return run(state); }
+    finally {
+        if (prior) Object.defineProperty(view, 'getComputedStyle', prior);
+        else delete view.getComputedStyle;
+    }
+}
+
+test('one fresh scan reuses only live style objects while reading shared ancestor properties afresh', () => {
+    const f = fixture(Array.from({ length: 250 }, (_, i) => htmlRow('style-pin' + i)).join(''));
+    const shared = f.row('a').parentElement;
+    withLiveStyleDeclarations(f, null, ({ calls, displayReads, visibilityReads }) => {
+        const frozen = f.selection.freeze(f.row('style-pin1'));
+        assert.equal(frozen.entries[0].element, f.row('style-pin1'));
+        assert.equal(frozen.entries[0].parentId, 'root');
+        assert(frozen.visibleEntries.some(row => row.bookmarkId === 'projected'));
+        assert(!frozen.visibleEntries.some(row => row.bookmarkId === 'hidden'));
+        assert(calls.size >= 250);
+        assert([...calls.values()].every(count => count === 1));
+        assert.equal(calls.get(shared), 1);
+        assert(displayReads.get(shared) > 250 && visibilityReads.get(shared) > 250,
+            'the shared live declaration properties must still be read on every path');
+        assert.equal(f.selection.validate(frozen), true);
+        assert.equal(calls.get(shared), 2, 'validation must use a new scan, never the frozen style objects');
+    });
+});
+
+test('shared live declaration observes a stylesheet-only ancestor visibility change during the scan', () => {
+    const f = fixture(), shared = f.row('a').parentElement, later = f.row('d');
+    withLiveStyleDeclarations(f, (node, { hiddenVisibility }) => {
+        if (node === later) hiddenVisibility.add(shared);
+    }, ({ calls, visibilityReads }) => {
+        const ids = f.selection.reconcile().map(row => row.bookmarkId);
+        assert(ids.includes('a'), 'earlier valid row remains its original observation');
+        assert(!ids.includes('d') && !ids.includes('e'), 'later rows must read the now-hidden ancestor');
+        assert.equal(calls.get(shared), 1);
+        assert(visibilityReads.get(shared) > 1);
+    });
+});
+
+test('stylesheet visibility changes between freeze and validation cannot reuse an earlier scan', () => {
+    const f = fixture(), sibling = f.row('d');
+    withLiveStyleDeclarations(f, null, ({ hiddenDisplay, calls }) => {
+        hiddenDisplay.add(sibling);
+        const frozen = f.selection.freeze(f.row('a'));
+        assert(!frozen.visibleEntries.some(row => row.bookmarkId === 'd'));
+        hiddenDisplay.delete(sibling);
+        assert.equal(f.selection.validate(frozen), false, 'newly visible sibling changes the exact frozen list');
+        assert.equal(calls.get(sibling), 2);
+    });
+});
+
+test('live structural and identity checks cannot reuse a cached ancestor or detached row', () => {
+    for (const change of ['ancestor-class', 'reparent', 'replacement']) {
+        const f = fixture(), first = f.row('a'), later = f.row('d'), shared = first.parentElement;
+        let changed = false;
+        withLiveStyleDeclarations(f, node => {
+            if (changed) return;
+            if (change === 'ancestor-class' && node === later) {
+                changed = true; shared.classList.add('hidden');
+            } else if (change === 'reparent' && node === first) {
+                changed = true; f.row('other').parentElement.append(later);
+            } else if (change === 'replacement' && node === first) {
+                changed = true;
+                const replacement = later.cloneNode(true);
+                f.selection.register(replacement);
+                later.replaceWith(replacement);
+            }
+        }, () => {
+            const entries = f.selection.reconcile();
+            assert(changed, change);
+            assert(entries.some(row => row.element === first), change);
+            assert(!entries.some(row => row.bookmarkId === 'd'), change);
+        });
+    }
+});

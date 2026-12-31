@@ -1542,7 +1542,18 @@ async function setActiveSpace(spaceId, updateTab = true) {
     await spaceRequest('activate', { windowId: currentWindow.id, spaceId });
     if (activeSpaceId !== spaceId) return false;
     await activateSpaceInDOM(spaceId, spaces, updateSpaceSwitcher);
-    if (await refreshActiveSpaceUI() === false || activeSpaceId !== spaceId) return false;
+    let rendered = await refreshActiveSpaceUI();
+    // A newer display observation may supersede the render even though the
+    // original direct Space selection is still authoritative. Retry only
+    // preparation, never the Space store write or native tab activation.
+    // Busy editors, gestures, mutations, external activation and newer
+    // selections must continue to cancel this route.
+    if (updateTab && rendered === false && activeSpaceId === spaceId &&
+        activateSelection.isCurrent() && !editorSessions.isActive() &&
+        !isDraggingTab && !isDraggingSpace && pendingMutationCount === 0) {
+        rendered = await refreshActiveSpaceUI({ canCommit: activateSelection.isCurrent });
+    }
+    if (rendered === false || activeSpaceId !== spaceId) return false;
     // A session echo of this successful direct navigation is no longer owed.
     if (pendingSessionRevealSpaceId === spaceId) pendingSessionRevealSpaceId = null;
     if (updateTab) {
