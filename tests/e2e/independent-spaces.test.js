@@ -1,4 +1,5 @@
 import { launchBrowserWithExtension, openSidebar, createSpace } from './helpers/extension-helper.js';
+import { gotoWithOptionsFailureLedger } from './helpers/options-navigation-failure-ledger.js';
 
 describe('Independent spaces', () => {
     let browser, extensionId, page;
@@ -34,7 +35,7 @@ describe('Independent spaces', () => {
         }, { polling: 100 }, setup);
         await page.close();
         const helper = await browser.newPage();
-        await helper.goto(`chrome-extension://${extensionId}/options.html`);
+        await gotoWithOptionsFailureLedger(helper, `chrome-extension://${extensionId}/options.html`);
         const child = await helper.evaluate(async ({ tabId }) => {
             const tab = await chrome.tabs.create({ openerTabId: tabId, url: 'https://example.org/', active: false });
             await chrome.runtime.sendMessage({ type: 'spaceStore', action: 'get' });
