@@ -1,5 +1,6 @@
 import { launchBrowserWithExtension, openSidebar } from './helpers/extension-helper.js';
 import { focusSidebarForInteraction } from './helpers/sidebar-focus.js';
+import { withFavoriteReopenEvidence, captureFavoriteReopen } from './helpers/favorite-reopen-evidence.js';
 import { waitForSidebarFixtureRow } from './helpers/sidebar-fixture-evidence.js';
 
 // No internet dependency: all tab navigation uses a local fixture server.
@@ -91,11 +92,23 @@ test('same-URL tabs remain distinct through pin, navigation, reload, close, reop
     await page.waitForSelector(`.space.active .bookmark-only[data-bookmark-id="${second}"]`);
     expect(await page.$eval(`.space.active .bookmark-only[data-bookmark-id="${second}"] .tab-remove`, el => ({ glyph: el.textContent, label: el.getAttribute('aria-label'), title: el.title })))
         .toEqual({ glyph: '×', label: 'Remove Pin (delete bookmark)', title: 'Remove Pin (delete bookmark)' });
-    await page.$eval(`.space.active .bookmark-only[data-bookmark-id="${second}"]`, el => el.click());
-    await page.waitForFunction(({ second, a }) => {
+    // No additional browser round trip or input: sample only the row and
+    // document synchronously in the existing click callback.
+    const before = await page.$eval(`.space.active .bookmark-only[data-bookmark-id="${second}"]`, el => {
+        let receipt;
+        try {
+            receipt = { visibility: document.visibilityState, focused: document.hasFocus(),
+                connected: el.isConnected, bookmarkId: el.dataset.bookmarkId,
+                tabId: el.dataset.tabId || null, spaceId: el.closest('.space')?.dataset.spaceId || null,
+                closeConfirmed: document.getElementById('favoritesDropStatus')?.textContent === 'Closed 1 tab. Saved pins and Favorites are kept.' };
+        } catch { receipt = { capture: 'unavailable' }; }
+        el.click();
+        return receipt;
+    });
+    await withFavoriteReopenEvidence(() => page.waitForFunction(({ second, a }) => {
         const el = document.querySelector(`.space.active .tab[data-bookmark-id="${second}"][data-tab-id]`);
         return el && Number(el.dataset.tabId) !== a;
-    }, { polling: 100 }, { second, a: fixture.a });
+    }, { polling: 100 }, { second, a: fixture.a }), () => captureFavoriteReopen(page, { ...fixture, b, first, second, url }, before));
     const reopened = await page.$eval(`.space.active .tab[data-bookmark-id="${second}"][data-tab-id]`, el => Number(el.dataset.tabId));
     await toggle(reopened);
     await page.waitForFunction(id => document.querySelector(`.space.active [data-tab-type="temporary"] .tab[data-tab-id="${id}"]`), { polling: 100 }, reopened);
