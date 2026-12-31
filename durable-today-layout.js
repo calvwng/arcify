@@ -13,8 +13,9 @@ const integer = value => Number.isSafeInteger(value) && value>=0;
 const nativeId = value => Number.isSafeInteger(value) && value>0;
 const epochShape = value => value && text(value.epoch) && (value.kind==='session'
     ? Object.keys(value).length===2 : value.kind==='browser' && text(value.generation) && Object.keys(value).length===3);
-const nativeIdentityEligible = (store,tab) => tab && !tab.incognito && !tab.pinned && !store.isGlobalTab?.(tab) && !store.isGlobalTab?.(tab.id)
-    && !store.isTransientTab?.(tab) && !isStartupLauncherTab(tab) && text(tab.url);
+const ordinaryNativeTab = (store,tab) => tab && !tab.incognito && !tab.pinned && !store.isGlobalTab?.(tab) && !store.isGlobalTab?.(tab.id)
+    && !store.isTransientTab?.(tab) && !isStartupLauncherTab(tab);
+const nativeIdentityEligible = (store,tab) => ordinaryNativeTab(store,tab) && text(tab.url);
 const eligible = (store,tab) => nativeIdentityEligible(store,tab) && (!tab.pendingUrl || tab.pendingUrl===tab.url);
 // Ephemeral native evidence only: never persist or restore a native split ID.
 const splitMembership = tabs => tabs.map(tab => [tab.id, Number.isInteger(tab.splitViewId) && tab.splitViewId >= 0 ? tab.splitViewId : -1]).sort((a,b)=>a[0]-b[0]);
@@ -270,17 +271,43 @@ export function needsExplicitSubsetChoice(store,tab) {
 // only a deferral, never evidence authorizing membership or historical identity.
 export function pendingLayoutWindowIds(store,tabs,epochs=[]) {
     const urls=new Set((store.durableLayout?.cohorts||[]).filter(c=>store.layoutPending?.has(c.id)||layoutRetired(store.durableLayout,c)).flatMap(c=>c.signature.map(t=>t.url)));
-    const current=new Set((store.durableLayout?.cohorts||[]).filter(c=>!layoutRetired(store.durableLayout,c)&&c.explicitOnly&&c.binding&&!store.layoutPending?.has(c.id)).map(c=>c.binding.windowId));
-    // Ordinary full-window captures are current authority too. Release only an
-    // exact live binding, never a window-ID or URL-only historical match. A
-    // subset cannot authorize projection of its unproven neighbours.
     const live=windows(store,tabs);
+    const acceptedEpoch=epoch=>epochs.some(value=>value&&encode(value)===encode(epoch));
+    const unresolved=tab=>store.provisional?.has(tab.id)||store.recoveryCandidates?.has(tab.id)
+        ||store.layoutProvisional?.has(tab.id)&&!explicitTodayOwner(store,tab);
+    const explicitCohorts=(store.durableLayout?.cohorts||[]).filter(c=>!layoutRetired(store.durableLayout,c)&&c.explicitOnly&&c.binding
+        &&!store.layoutPending?.has(c.id));
+    const explicitWindows=new Set(explicitCohorts.map(c=>c.binding.windowId));
+    const current=new Set(explicitCohorts.filter(c=>acceptedEpoch(c.binding.epoch)).map(c=>c.binding.windowId));
+    const rawHistoricalOverlap=new Set();
+    if(explicitWindows.size){
+        // A current choice proves its selected rows, not unrelated fallback
+        // neighbours. Their provisional markers can disappear during a later
+        // persistence pass without establishing an independent owner. Require
+        // actual current witnesses for colliding Today rows; do not infer new
+        // authority from the presence/absence of a marker or a saved URL.
+        const todayIds=new Set(store.spaces.flatMap(s=>s.temporaryTabs));
+        const projectedIds=new Set([...todayIds,...store.spaces.flatMap(s=>s.spaceBookmarks)]);
+        for(const tab of tabs){
+            if(!explicitWindows.has(tab.windowId)||!projectedIds.has(tab.id)||!ordinaryNativeTab(store,tab))continue;
+            const historical=urls.has(tab.url)||urls.has(tab.pendingUrl);
+            if(historical)rawHistoricalOverlap.add(tab.windowId);
+            // Group projection, unlike durable matching, can affect an
+            // unresolved live row before its pending navigation settles.
+            const uncertainToday=todayIds.has(tab.id)
+                &&(historical||!text(tab.url)||tab.pendingUrl&&tab.pendingUrl!==tab.url)
+                &&!(explicitTodayOwner(store,tab)&&acceptedEpoch(store.explicitToday.get(tab.id).epoch));
+            if(unresolved(tab)||uncertainToday)current.delete(tab.windowId);
+        }
+    }
+    // Ordinary full-window captures are current authority too. Retain their
+    // existing full live-binding check; a subset cannot authorize its
+    // unproven neighbours and is not a full-window proof.
     for(const c of store.durableLayout?.cohorts||[]){
         if(layoutRetired(store.durableLayout,c)||c.explicitOnly||c.contextSubset||!c.binding||store.layoutPending?.has(c.id))continue;
         const w=live.find(w=>w.id===c.binding.windowId);
-        if(w&&!w.tabs.some(tab=>store.provisional?.has(tab.id)||store.recoveryCandidates?.has(tab.id)
-                ||store.layoutProvisional?.has(tab.id)&&!explicitTodayOwner(store,tab))
-            &&epochs.some(epoch=>epoch&&encode(epoch)===encode(c.binding.epoch))
+        if(w&&!w.tabs.some(unresolved)
+            &&acceptedEpoch(c.binding.epoch)
             &&encode(c.binding.tabIds)===encode(w.tabs.map(t=>t.id))&&encode(c.signature)===encode(w.signature)
             &&c.placements.length&&c.placements.every(p=>{
                 const tab=w.tabs[c.signature.findIndex(t=>t.index===p.index)],space=root(store,p);
@@ -288,7 +315,13 @@ export function pendingLayoutWindowIds(store,tabs,epochs=[]) {
                     &&store.spaces.filter(s=>s.temporaryTabs.includes(tab.id)||s.spaceBookmarks.includes(tab.id)).length===1;
             }))current.add(w.id);
     }
-    return new Set(tabs.filter(t=>eligible(store,t)&&(terminalLayoutRefusal(store,t)||urls.has(t.url)&&!current.has(t.windowId))).map(t=>t.windowId));
+    const held=new Set(tabs.filter(t=>eligible(store,t)&&(terminalLayoutRefusal(store,t)||urls.has(t.url)&&!current.has(t.windowId))).map(t=>t.windowId));
+    // A rejected subset with a real historical URL still present among its
+    // raw projected members is not released merely because all those URLs
+    // happen to be in-flight. An unrelated loading page alone is not a new
+    // historical trigger, and a separate exact ordinary proof remains valid.
+    for(const id of rawHistoricalOverlap)if(!current.has(id))held.add(id);
+    return held;
 }
 function partial(w,c) {
     let cursor=0;
