@@ -16,7 +16,7 @@ export function createSidebarActivationSelection({ capture, getContext, readTab,
             // Capture before the initiating gesture's asynchronous preparation.
             const intent = { windowId, spaceId, complete: capture(), armed: false };
             intents.set(windowId, intent); latest.set(windowId, intent);
-            return async (tabId, activate) => {
+            const prepare = async (tabId, activate) => {
                 try {
                     if (!current(intent)) return false;
                     intent.tabId = tabId;
@@ -36,6 +36,10 @@ export function createSidebarActivationSelection({ capture, getContext, readTab,
                     return current(intent);
                 } catch (error) { retire(intent); intent.cancelled = true; throw error; }
             };
+            // A caller may retry read/render preparation only while this exact
+            // gesture remains current, without arming a native event window.
+            prepare.isCurrent = () => current(intent);
+            return prepare;
         },
         consume({ windowId, tabId }) {
             const intent = intents.get(windowId);

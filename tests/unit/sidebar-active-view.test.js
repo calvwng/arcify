@@ -791,3 +791,93 @@ test('ordinary live pin keeps its minus and exact highlight despite a cached hid
         await selectTab(1); await settled('alpha');
     }
 });
+
+for (const [index, mode] of ['control', 'superseded-display', 'newer-same', 'newer-other', 'blur', 'editor'].entries()) {
+    test(`direct Space handoff retains only the current intent after ${mode}`, async () => {
+        await resetActivationOwners();
+        const destination = addStoredSpace('handoff-' + mode, 96500 + index);
+        const helper = { id: 96600 + index, windowId: 10, active: true, pinned: false,
+            url: 'chrome-extension://fixture/sidebar.html', title: 'Sidebar helper' };
+        for (const tab of tabs) tab.active = false;
+        tabs.push(helper);
+        await publishSpaces();
+        await wait(180);
+        const originalUpdate = chrome.tabs.update, originalSend = chrome.runtime.sendMessage;
+        const native = [], writes = [], started = deferred(), release = deferred();
+        chrome.tabs.update = async (id, changes) => {
+            native.push({ id, changes });
+            if (changes.active) for (const tab of tabs) tab.active = tab.id === id;
+            return structuredClone(tabs.find(tab => tab.id === id));
+        };
+        chrome.runtime.sendMessage = async message => {
+            if (message.type === 'spaceStore' && message.action === 'activate') writes.push(message.spaceId);
+            return originalSend(message);
+        };
+        const click = id => {
+            const chip = document.querySelector(`#spaceSwitcher button[data-space-id="${id}"]`);
+            assert(chip);
+            const event = new window.Event('click', { bubbles: true });
+            event.button = 0; event.detail = 1; chip.dispatchEvent(event);
+        };
+        const waitFor = async predicate => {
+            for (let i = 0; i < 100 && !predicate(); i++) await wait(20);
+            assert(predicate(), 'Expected direct handoff checkpoint');
+        };
+        let editor;
+        try {
+            if (mode !== 'control') beforeTree = async id => {
+                if (id !== destination.bookmarkFolderId) return;
+                beforeTree = null; started.resolve(); await release.promise;
+            };
+            click(destination.id);
+            if (mode !== 'control') {
+                await started.promise;
+                assert.equal(session.activeSpaces[10], destination.id);
+                if (mode === 'newer-same' || mode === 'newer-other') {
+                    click(mode === 'newer-same' ? destination.id : 'alpha');
+                    await waitFor(() => writes.length === 2);
+                } else {
+                    if (mode === 'blur') window.dispatchEvent(new window.Event('blur'));
+                    if (mode === 'editor') {
+                        editor = document.querySelector(`.space[data-space-id="${destination.id}"] .space-name`);
+                        editor.dispatchEvent(new window.Event('focus'));
+                    }
+                    // A later equal-value Space observation supersedes the
+                    // in-flight display but not the user's direct navigation.
+                    // Real render checks see it via the normal storage listener.
+                    const same = structuredClone(storedSpaces);
+                    await onChanged.emit({ spaces: { oldValue: same, newValue: structuredClone(same) } }, 'local');
+                }
+                release.resolve();
+            }
+            if (mode === 'editor') { await wait(150); editor.dispatchEvent(new window.Event('blur')); }
+            const targetSpace = mode === 'newer-other' ? 'alpha' : destination.id;
+            const targetTab = targetSpace === 'alpha' ? 1 : destination.temporaryTabs[0];
+            if (!['blur', 'editor'].includes(mode)) await waitFor(() => native.length > 0);
+            await settled(targetSpace);
+            await wait(180); // Allow a queued passive repaint; it must never activate.
+            assert.equal(session.activeSpaces[10], targetSpace);
+            assert.deepEqual(writes, [destination.id, ...(['newer-same','newer-other'].includes(mode) ? [targetSpace] : [])]);
+            assert(document.querySelector(`.space.active .tab[data-tab-id="${targetTab}"]`));
+            if (['blur','editor'].includes(mode)) {
+                assert.deepEqual(native, []);
+                assert.equal(tabs.find(tab => tab.active).id, helper.id);
+            } else {
+                assert.deepEqual(native, [{ id: targetTab, changes: { active: true } }]);
+                assert.equal(tabs.find(tab => tab.active).id, targetTab);
+            }
+        } finally {
+            release.resolve(); beforeTree = null;
+            if (editor) editor.dispatchEvent(new window.Event('blur'));
+            chrome.tabs.update = originalUpdate; chrome.runtime.sendMessage = originalSend;
+            for (const id of [helper.id, ...destination.temporaryTabs]) {
+                const index = tabs.findIndex(item => item.id === id);
+                if (index >= 0) tabs.splice(index, 1);
+            }
+            storedSpaces = storedSpaces.filter(space => space.id !== destination.id);
+            const folderIndex = folders.findIndex(folder => folder.id === destination.bookmarkFolderId);
+            if (folderIndex >= 0) folders.splice(folderIndex, 1);
+            await publishSpaces(); await selectSession('alpha'); await selectTab(1); await settled('alpha');
+        }
+    });
+}
