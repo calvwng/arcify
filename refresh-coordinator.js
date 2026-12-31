@@ -35,6 +35,25 @@ export class RefreshCoordinator {
         this.schedule();
     }
 
+    // A visible saved source row was removed. Expedite only the ordinary
+    // authoritative repaint; share the existing prompt cooldown and busy fence.
+    invalidateBookmarksPromptly() {
+        if (this.destroyed) return;
+        // A new pin can arrive during an outstanding failure retry. Keep its
+        // dirty generation, but never replace that scheduled retry with a
+        // prompt or replenish the retry budget while recovery is in flight.
+        if (this.retryCount > 0) {
+            if (this.timer !== null || this.running) {
+                this.bookmarkGeneration++;
+                return;
+            }
+            this.invalidateBookmarks(); // Exhausted recovery: normal new work.
+            return;
+        }
+        this.promptPending = true;
+        this.invalidateBookmarks();
+    }
+
     invalidateSpaces() {
         this.spacesGeneration++;
         this.retryCount = 0;
