@@ -62,6 +62,22 @@ The initial batch destination is **Favorites only**. Dropping a selected batch o
 a Space, folder, temporary-tab list or other legacy single-item destination is
 rejected. It must not silently move only the physical row being dragged.
 
+## Collapsed folder contents hint
+
+In the default sidebar, hover over a collapsed pinned folder's title or disclosure
+toggle to see its immediate saved-item count and up to three short labels, in
+saved display order. The keyboard-focusable disclosure also has an accessible
+description with the same summary and an action label containing the folder name.
+Nested folders and saved Split Views each count as one saved item; projected live
+children do not add to that count. Blank or recognizable address-like titles use
+generic labels, never the link address itself.
+
+Expanded folders and active rename editors do not show the summary. Hover or
+keyboard focus alone does not expand a folder, change saved links, or open pages.
+When the optional searchable hover preview is enabled, its own panel replaces the
+native collapsed-folder tooltip while retaining the disclosure's accessible
+summary.
+
 ## Find and reveal saved links in a folder
 
 Right-click a saved folder header (or focus it and press Shift+F10) and choose

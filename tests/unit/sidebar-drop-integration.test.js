@@ -1177,3 +1177,51 @@ test('activation paints a just-projected live child without requiring another re
     assert.equal(row('b').parentElement.classList.contains('folder-collapsed-tabs'),true);
     assert.equal(row('b').classList.contains('active'),true);
 });
+
+function directFolderPreview(id) {
+    const folder = row(id), header = folder.querySelector(':scope > .folder-header');
+    return { folder, title: header.querySelector('.folder-title'), toggle: header.querySelector('.folder-toggle') };
+}
+function assertDirectFolderPreview(id, { label, summary }) {
+    const { folder, title, toggle } = directFolderPreview(id);
+    assert.equal(toggle.getAttribute('aria-label'), label);
+    assert.equal(toggle.getAttribute('aria-description'), summary ?? null);
+    assert.equal(title.getAttribute('title'), summary ?? null);
+    assert.equal(toggle.getAttribute('title'), summary ?? label);
+    assert.equal(toggle.getAttribute('aria-expanded'), String(!folder.classList.contains('collapsed')));
+    return { folder, title, toggle };
+}
+test('real collapsed pinned-folder hint counts live projected bookmark once, and hover/focus do not expand or write', async () => {
+    await reset();
+    assert.equal(document.querySelector('.folder-search-panel'), null, 'Default-off fixture must not mount the interactive preview');
+    const { folder, title, toggle } = assertDirectFolderPreview('f', { label: 'Expand folder: Folder', summary:'2 saved items: b; closed' });
+    assertDirectFolderPreview('g', { label: 'Expand folder: Empty', summary:'0 saved items' });
+    assert.equal(row('b').parentElement.className, 'folder-collapsed-tabs');
+    const modelBefore = structuredClone(storedSpaces);
+    let folderWrites = 0, bookmarkReads = 0;
+    hooks.storageSet = next => { if ('folderCollapsed:f' in next) folderWrites++; };
+    hooks.bookmarkGet = () => bookmarkReads++;
+    try {
+        for (const element of [title, toggle]) {
+            drag(element, 'mouseenter');
+            drag(element, 'pointerenter');
+            drag(element, 'pointerover');
+            drag(element, 'focus');
+        }
+        await wait(50);
+        assert.equal(row('f'), folder);
+        assert.equal(toggle.getAttribute('aria-expanded'),'false');
+        assert.equal(folderWrites,0); assert.equal(bookmarkReads,0); assert.deepEqual(writes,[]);
+        assert.deepEqual(storedSpaces,modelBefore);
+        // The existing button action still uses the existing header toggle;
+        // focus and hover above never invoked it.
+        drag(toggle,'click');
+        assertDirectFolderPreview('f',{ label:'Collapse folder: Folder' });
+        await until(()=>local['folderCollapsed:f']===false,'persist expansion');
+        assert.equal(row('b').parentElement.className,'folder-content');
+        drag(directFolderPreview('f').toggle,'click');
+        assertDirectFolderPreview('f',{ label:'Expand folder: Folder',summary:'2 saved items: b; closed' });
+        await until(()=>local['folderCollapsed:f']===true,'persist collapse');
+        assert.deepEqual(writes,[]);
+    } finally {hooks={}; await reset();}
+});
