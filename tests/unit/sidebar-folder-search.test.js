@@ -32,11 +32,11 @@ test('a closed folder search leaves the sidebar dialog guard free', () => {
     assert.equal(Boolean(dialog()), false);
 });
 
-test('saved descendants sort by actual bookmark last-use with duplicate titles and duplicate URLs',()=>{
+test('saved descendants preserve saved order without claiming complete visit history',()=>{
     const rows=folderSearchEntries(tree);
-    assert.deepEqual(rows.map(r=>r.id),['3','2','1','4']);
-    assert.deepEqual(rows[0].ancestors,['n']);assert.equal(rows[0].path,'Nested');
-    assert.equal(rows[3].used,0);
+    assert.deepEqual(rows.map(r=>r.id),['1','2','3','4']);
+    assert.deepEqual(rows[2].ancestors,['n']);assert.equal(rows[2].path,'Nested');
+    assert(rows.every(row=>!Object.hasOwn(row,'used')&&!Object.hasOwn(row,'dateLastUsed')));
     assert.equal(folderSearchEntries({...tree,children:[item('1','wrong','Old')]}),null);
     assert.equal(folderSearchEntries({...tree,children:[...tree.children,item('2','f','collision')]}),null);
     assert(!JSON.stringify(rows).includes('qa.invalid'));
@@ -45,7 +45,7 @@ test('saved descendants sort by actual bookmark last-use with duplicate titles a
 test('reveal opens only the exact registered ancestor path and focuses the chosen existing row',()=>{
     const f=fixture(), row=f.folder.querySelector('[data-bookmark-id="3"]');
     let focused=0;row.focus=()=>focused++;
-    assert.equal(revealFolderEntry(f.folder,folderSearchEntries(tree)[0],f.expand),true);
+    assert.equal(revealFolderEntry(f.folder,folderSearchEntries(tree).find(entry=>entry.id==='3'),f.expand),true);
     assert.equal(focused,1);assert.deepEqual(f.expandCalls,['f','n']);
 });
 
@@ -55,7 +55,7 @@ test('a missing, ambiguous or reparented saved row cannot expand an unrelated fo
         if(change==='duplicate')row.after(row.cloneNode(true));
         if(change==='moved')f.folder.querySelector('.folder-content').append(row);
         if(change==='gone')row.remove();
-        assert.equal(revealFolderEntry(f.folder,folderSearchEntries(tree)[0],f.expand),false);
+        assert.equal(revealFolderEntry(f.folder,folderSearchEntries(tree).find(entry=>entry.id==='3'),f.expand),false);
         assert.deepEqual(f.expandCalls,[]);
     }
 });
@@ -125,7 +125,7 @@ test('asynchronous reveal cannot expand after the query changes or bookmark revi
         let resolve;
         const f=fixture(()=>new Promise(r=>{resolve=r;}));
         f.fire(f.folder.querySelector('.folder-toggle'),'keydown',{key:'ArrowDown',altKey:true});
-        f.panel.querySelector('button').click();
+        f.panel.querySelectorAll('button')[2].click();
         const row=f.folder.querySelector('[data-bookmark-id="3"]');
         const plan={row,folders:[f.folder,row.closest('.folder')],validate:()=>true,release:()=>{}};
         if(reason==='query'){const input=f.panel.querySelector('input');input.value='Old';f.fire(input,'input');}
@@ -210,4 +210,21 @@ test('a pointer collapse survives stationary header replacement and releases on 
         assert.equal(f.panel.hidden, false, departure);
         assert.deepEqual(f.expandCalls, []);
     }
+});
+
+test('retained or cleared native last-use metadata cannot change exact saved ordering',()=>{
+    const cleared=structuredClone(tree);
+    for(const node of [cleared.children[0],...cleared.children[1].children,cleared.children[2]]) {
+        delete node.dateLastUsed;
+    }
+    assert.deepEqual(folderSearchEntries(tree),folderSearchEntries(cleared));
+    const f=fixture();
+    f.fire(f.folder.querySelector('.folder-toggle'),'keydown',{key:'ArrowDown',altKey:true});
+    assert.equal(f.panel.querySelector('[role="status"]').textContent,'Saved order');
+    assert.deepEqual([...f.panel.querySelectorAll('button')].map(node=>node.querySelector('span').textContent),['Old','Twin','Twin','No visit']);
+    assert.deepEqual([...f.panel.querySelectorAll('button small')].map(node=>node.textContent),['','Nested','Nested','']);
+    const input=f.panel.querySelector('input');
+    input.value='Twin';f.fire(input,'input');
+    assert.equal(f.panel.querySelector('[role="status"]').textContent,'Saved order');
+    assert.equal(f.panel.querySelectorAll('button').length,2);
 });
