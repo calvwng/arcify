@@ -63,7 +63,7 @@ import { captureSidebarViewport, createActiveTabReveal } from './sidebar-viewpor
 import { EditSessionRegistry } from './edit-sessions.js';
 import { isProtectedFavorite } from './favorite-safety.js';
 import { existingSavedPin, observeLivePinFocus, observePinIntent, withSavedPinOpen } from './saved-pin-open.js';
-import { isVisibleSavedPin } from './saved-pin-visibility.js';
+import { isVisibleSavedPin, visibleNativePinSourceScope, detachNativePinMembership } from './saved-pin-visibility.js';
 import { getTabRowAction } from './tab-row-action.js';
 import { createTabMenuActions } from './tab-menu-ui.js';
 import { createUnresolvedSavedPinRow } from './unresolved-saved-pin-row.js';
@@ -3823,15 +3823,18 @@ function handleTabUpdate(tabId, changeInfo, tab) {
                     // tab from space membership. Keep its exact bookmark binding
                     // so another drop of the saved row reuses this native tab.
 
-                    // Remove tab from all spaces data when it becomes pinned
-                    spaces.forEach(space => {
-                        space.spaceBookmarks = space.spaceBookmarks.filter(id => id !== tabId);
-                        space.temporaryTabs = space.temporaryTabs.filter(id => id !== tabId);
-                    });
+                    // Observe the displayed source before normal membership
+                    // detachment, then prove its unique removed occurrence
+                    // using the existing filters (no extra membership scan).
+                    const sourceScope = visibleNativePinSourceScope(tabElement, tabId, tab, favoritesContext());
+                    const sourceNeedsProjection = detachNativePinMembership(spaces, tabId, sourceScope);
                     saveSpaces();
                     editorSessions.dispose('tab', tabId);
                     disposeEditorsInElement(tabElement);
+                    const sourceWasConnected = tabElement.isConnected;
                     tabElement.remove(); // Remove from space
+                    if (sourceNeedsProjection && sourceWasConnected && !tabElement.isConnected)
+                        refreshCoordinator.invalidateBookmarksPromptly();
                 } else {
                     // Native unpin/close membership belongs to SpaceStore. Chrome
                     // can emit pinned:false while removing a tab, so an optimistic

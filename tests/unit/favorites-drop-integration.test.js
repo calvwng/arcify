@@ -5,6 +5,7 @@ import { parseHTML } from 'linkedom';
 import { enqueueBookmarkOperation } from '../../bookmark-writer.js';
 import { SpaceStore, applySpacePatch, ownerOf } from '../../space-store.js';
 import { FavoriteStore } from '../../favorite-store.js';
+import { RefreshCoordinator } from '../../refresh-coordinator.js';
 import { attachPinPort } from '../fixtures/sidebar-pin-port.js';
 import { pngIcon } from '../fixtures/favorite-icons.js';
 
@@ -352,10 +353,18 @@ test('actual sidebar repeats and concurrent drops reuse one exact pin; same-URL 
     assert.deepEqual(writes, []);
 });
 
-test('actual native pin events retain binding and source bookmark, allowing later saved-row reuse', async () => {
+test('actual native pin events retain binding and source bookmark, allowing later saved-row reuse', async t => {
     await resetFavorites(); const before = structuredClone(tree);
+    const source = row('b'), promptSourceConnected = [];
+    const previousPrompt = RefreshCoordinator.prototype.invalidateBookmarksPromptly;
+    RefreshCoordinator.prototype.invalidateBookmarksPromptly = function (...args) {
+        promptSourceConnected.push(source.isConnected);
+        return previousPrompt.apply(this, args);
+    };
+    t.after(() => { RefreshCoordinator.prototype.invalidateBookmarksPromptly = previousPrompt; });
     const projection = captureFavoriteSourceProjection(['b']);
-    await drop(row('b'), target(), 25);
+    await drop(source, target(), 25);
+    assert.deepEqual(promptSourceConnected, [false], 'exact live source was removed before one prompt');
     await wait(80);
     assert.deepEqual(tree, before); assert.deepEqual(writes, []);
     assert.equal(local.pinnedTabStatesById[2].bookmarkId, 'b');
@@ -363,7 +372,9 @@ test('actual native pin events retain binding and source bookmark, allowing late
     assert(!storedSpaces[0].spaceBookmarks.includes(2));
     await projection.waitForCommit();
     assert(row('b').classList.contains('bookmark-only'));
+    assert.deepEqual(promptSourceConnected, [false], 'source restoration did not request another pin prompt');
     await drop(row('b'), favorites(), 25);
+    assert.deepEqual(promptSourceConnected, [false], 'already-native source reuse did not request another pin prompt');
     assert.equal(effects.filter(([kind]) => kind === 'create').length, 0);
     assert.equal(effects.filter(([kind]) => kind === 'update').length, 1);
     assert.equal(tabs.find(tab => tab.id === 2).active, true);

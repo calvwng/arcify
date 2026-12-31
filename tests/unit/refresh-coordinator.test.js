@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RefreshCoordinator } from '../../refresh-coordinator.js';
+import { visibleNativePinSourceScope, detachNativePinMembership } from '../../saved-pin-visibility.js';
+import { parseHTML } from 'linkedom';
 
 const immediate = callback => { queueMicrotask(callback); return callback; };
 const cancel = () => {};
@@ -362,4 +364,175 @@ test('a deferred repaint during an in-flight render is not swallowed by its comp
     await coordinator.drain();
     assert.equal(renders, 2);
     assert.equal(coordinator.hasWork(), false);
+});
+
+
+test('prompt invalidation after a visible saved source removal stays coalesced and rate limited', async () => {
+    let reads = 0, renders = 0;
+    const f = clockFixture({ readSpaces: async () => { reads++; return []; }, render: async () => { renders++; } });
+    f.coordinator.invalidateBookmarksPromptly();
+    assert.equal(f.due(), 0);
+    for (let i = 0; i < 10; i++) f.coordinator.invalidateBookmarks();
+    assert.equal(f.jobs.size, 1); assert.equal(f.due(), 0);
+    await f.next();
+    assert.deepEqual([reads, renders], [1, 1]); assert.equal(f.jobs.size, 0);
+    assert.equal(f.coordinator.handledBookmarkGeneration, 11);
+    f.setTime(10);
+    for (let i = 0; i < 10; i++) f.coordinator.invalidateBookmarksPromptly();
+    assert.equal(f.jobs.size, 1); assert.equal(f.due(), 100);
+    await f.next();
+    assert.deepEqual([reads, renders], [2, 2]); assert.equal(f.coordinator.handledBookmarkGeneration, 21);
+    assert.equal(f.coordinator.hasWork(), false);
+});
+
+test('saved source prompt defers all busy work and commits only the latest generation/Space', async () => {
+    const busy = new Set(['mutation', 'save', 'drag', 'editor']);
+    let view = 'a', reads = 0; const commits = [];
+    const f = clockFixture({
+        isBusy: () => busy.size > 0,
+        readSpaces: async () => { reads++; return view; },
+        adoptSpaces: async value => { view = value; return true; },
+        render: async ({ isCurrent }) => { assert(isCurrent()); commits.push(view); return true; }
+    });
+    f.coordinator.invalidateBookmarksPromptly(); await f.next();
+    assert.equal(reads, 0); assert(f.coordinator.promptPending);
+    view = 'b'; f.coordinator.invalidateActiveView();
+    for (const reason of ['mutation', 'save', 'drag']) {
+        busy.delete(reason); f.coordinator.schedule(); await f.next();
+        assert.equal(reads, 0, reason); assert(f.coordinator.promptPending);
+    }
+    view = 'c'; f.coordinator.invalidateActiveView(); f.coordinator.invalidateBookmarks();
+    busy.delete('editor'); f.coordinator.schedule(); await f.next();
+    assert.equal(reads, 1); assert.deepEqual(commits, ['c']);
+    assert.equal(f.coordinator.handledBookmarkGeneration, 2);
+    assert.equal(f.coordinator.handledActiveViewGeneration, 2);
+    assert.equal(f.coordinator.hasWork(), false);
+});
+
+test('a new saved-source prompt during failure backoff preserves retry wake, budget and latest generation', async () => {
+    let fail = true, reads = 0, latest = 'a'; const commits = [];
+    const f = clockFixture({ maxRetries: 2, readSpaces: async () => {
+        reads++; if (fail) throw Error('read failed'); return latest;
+    }, adoptSpaces: async value => { latest = value; return false; },
+    render: async ({ isCurrent }) => { assert(isCurrent()); commits.push(latest); } });
+    f.coordinator.invalidateBookmarksPromptly(); await f.next();
+    assert.equal(reads, 1); assert.equal(f.due(), 100); assert.equal(f.coordinator.retryCount, 1);
+    await f.next();
+    assert.equal(reads, 2); assert.equal(f.due(), 300); assert.equal(f.coordinator.retryCount, 2);
+    f.setTime(110); latest = 'b'; f.coordinator.invalidateBookmarksPromptly();
+    f.setTime(200); latest = 'c'; f.coordinator.invalidateBookmarksPromptly();
+    assert.equal(f.due(), 300); assert.equal(f.jobs.size, 1); assert.equal(f.coordinator.retryCount, 2);
+    assert.equal(f.coordinator.promptPending, false);
+    fail = false; await f.next();
+    assert.equal(reads, 3); assert.deepEqual(commits, ['c']);
+    assert.equal(f.coordinator.handledBookmarkGeneration, 3);
+    assert.equal(f.coordinator.retryCount, 0); assert.equal(f.coordinator.hasWork(), false);
+});
+
+test('a new saved-source prompt invalidates an in-flight retry without replaying its stale result', async () => {
+    let reads = 0, release, latest = 'a'; const commits = [];
+    const f = clockFixture({ maxRetries: 2, readSpaces: async () => {
+        reads++;
+        if (reads === 1) throw Error('initial failure');
+        if (reads === 2) return new Promise(resolve => { release = resolve; });
+        return latest;
+    }, adoptSpaces: async value => { commits.push(value); return false; } });
+    f.coordinator.invalidateBookmarksPromptly(); await f.next();
+    assert.equal(f.due(), 100); const running = f.next(); await Promise.resolve();
+    assert.equal(reads, 2); assert.equal(f.coordinator.retryCount, 1);
+    f.setTime(110); latest = 'b'; f.coordinator.invalidateBookmarksPromptly();
+    assert.equal(f.jobs.size, 0); assert.equal(f.coordinator.retryCount, 1);
+    release('a'); await running; assert.deepEqual(commits, []);
+    assert.equal(f.due(), 210);
+    await f.next(); assert.deepEqual(commits, ['b']);
+    assert.equal(f.coordinator.handledBookmarkGeneration, 2); assert.equal(f.coordinator.retryCount, 0);
+});
+
+test('exhausted saved-source recovery can resume normally on a genuine new event', async () => {
+    let fail = true, reads = 0;
+    const f = clockFixture({ maxRetries: 1, readSpaces: async () => {
+        reads++; if (fail) throw Error('read failed'); return [];
+    } });
+    f.coordinator.invalidateBookmarksPromptly(); await f.next(); await f.next();
+    assert.equal(reads, 2); assert.equal(f.jobs.size, 0); assert.equal(f.coordinator.retryCount, 1);
+    f.setTime(120); fail = false; f.coordinator.invalidateBookmarksPromptly();
+    assert.equal(f.due(), 220); assert.equal(f.coordinator.promptPending, false);
+    await f.next(); assert.equal(reads, 3); assert.equal(f.coordinator.handledBookmarkGeneration, 2);
+    assert.equal(f.coordinator.hasWork(), false);
+});
+
+test('only an exact displayed live saved source of the native pin event qualifies for a prompt', () => {
+    const { document } = parseHTML(`<html><body>
+        <div id="pinnedFavicons"><div class="saved-favorite" data-tab-id="7"></div></div>
+        <div id="spacesList">
+          <div class="space active" data-space-id="s">
+            <div data-tab-type="pinned"><div class="tab" data-tab-id="7" data-bookmark-id="b" data-pinned-url="https://same.test/"></div></div>
+            <div data-tab-type="temporary"><div class="tab" data-tab-id="8"></div></div>
+          </div>
+          <div class="space" data-space-id="other"><div data-tab-type="pinned"><div class="tab" data-tab-id="9" data-bookmark-id="b" data-pinned-url="https://same.test/"></div></div></div>
+        </div></body></html>`);
+    const source = document.querySelector('.space.active .tab[data-tab-id="7"]');
+    const owner = { id: 's', bookmarkFolderId: 'root', spaceBookmarks: [7], temporaryTabs: [8] };
+    const other = { id: 'other', bookmarkFolderId: 'other-root', spaceBookmarks: [9], temporaryTabs: [] };
+    const context = { activeSpaceId: 's', pendingActiveSpaceId: null, windowId: 10, spaces: [owner, other] };
+    const tab = { id: 7, windowId: 10, pinned: true };
+    const scope = (row = source, id = 7, native = tab, state = context) => visibleNativePinSourceScope(row, id, native, state);
+    const qualifies = (...args) => Boolean(scope(...args));
+    assert.equal(qualifies(), true);
+    assert.equal(qualifies(document.querySelector('.saved-favorite')), false);
+    assert.equal(qualifies(document.querySelector('.tab[data-tab-id="8"]'), 8, { ...tab, id: 8 }), false);
+    assert.equal(qualifies(document.querySelector('.tab[data-tab-id="9"]'), 9, { ...tab, id: 9 }), false);
+    assert.equal(qualifies(source, 7, { ...tab, id: 8 }), false);
+    assert.equal(qualifies(source, 7, { ...tab, windowId: 11 }), false);
+    assert.equal(qualifies(source, 7, { ...tab, pinned: false }), false);
+    assert.equal(qualifies(source, 7, tab, { ...context, pendingActiveSpaceId: 'other' }), false);
+    assert.equal(qualifies(source, 7, tab, { ...context, activeSpaceId: 'other' }), false);
+    assert.equal(qualifies(source, 7, { ...tab, incognito: true }), false);
+    assert.equal(qualifies(source, 7, { ...tab, splitViewId: 4 }), false);
+    assert.equal(qualifies(source, 7, { ...tab, splitViewId: -1 }), true);
+    const duplicate = source.cloneNode(true); source.after(duplicate);
+    assert.equal(qualifies(), false);
+    duplicate.dataset.tabId = '99'; assert.equal(qualifies(), false, 'same saved ID is ambiguous even with another native ID');
+    duplicate.remove();
+    other.bookmarkFolderId = owner.bookmarkFolderId; assert.equal(qualifies(), false); other.bookmarkFolderId = 'other-root';
+    source.classList.add('bookmark-only'); assert.equal(qualifies(), false); source.classList.remove('bookmark-only');
+    source.hidden = true; assert.equal(qualifies(), false); source.hidden = false;
+    assert.equal(qualifies(), true);
+    // Model the first exact pin event's existing detach/remove before requesting
+    // the coordinator; a replay of that notification cannot qualify again.
+    const captured = scope();
+    assert.equal(detachNativePinMembership(context.spaces, 7, captured), true);
+    assert.deepEqual(owner.spaceBookmarks, []); assert.deepEqual(owner.temporaryTabs, [8]);
+    source.remove(); assert.equal(qualifies(), false);
+    assert.equal(detachNativePinMembership(context.spaces, 7, captured), false);
+    assert.equal(qualifies(document.querySelector('.saved-favorite')), false);
+});
+
+test('exact source membership proof uses the existing removal filters, never a second scan or alternate owner', () => {
+    const scope = { spaceId: 's', bookmarkFolderId: 'root' };
+    for (const [saved, today, otherSaved, result] of [
+        [[7, 4], [8], [9], true],
+        [[7, 7, 4], [8], [9], false],
+        [[7, 4], [7, 8], [9], false],
+        [[7, 4], [8], [7, 9], false],
+        [[4], [8], [7, 9], false],
+        [[4], [7, 8], [9], false],
+        [[4], [8], [9], false]
+    ]) {
+        const spaces = [
+            { ...scope, id: 's', spaceBookmarks: saved, temporaryTabs: today },
+            { id: 'other', bookmarkFolderId: 'other-root', spaceBookmarks: otherSaved, temporaryTabs: [] }
+        ];
+        const expected = spaces.map(space => ({ ...space,
+            spaceBookmarks: space.spaceBookmarks.filter(id => id !== 7),
+            temporaryTabs: space.temporaryTabs.filter(id => id !== 7) }));
+        assert.equal(detachNativePinMembership(spaces, 7, scope), result);
+        assert.deepEqual(spaces, expected);
+    }
+    const moved = [{ id: 's', bookmarkFolderId: 'replacement', spaceBookmarks: [7], temporaryTabs: [] }];
+    assert.equal(detachNativePinMembership(moved, 7, scope), false);
+    assert.deepEqual(moved[0].spaceBookmarks, []);
+    const ordinary = [{ id: 's', bookmarkFolderId: 'root', spaceBookmarks: [4], temporaryTabs: [7, 8] }];
+    assert.equal(detachNativePinMembership(ordinary, 7, null), false);
+    assert.deepEqual(ordinary, [{ id: 's', bookmarkFolderId: 'root', spaceBookmarks: [4], temporaryTabs: [8] }]);
 });
