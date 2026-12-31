@@ -27,7 +27,7 @@ export function createBookmarkSelection({ document, getContext, onGesture = () =
         return { windowId: value.windowId, spaceId: space?.id, bookmarkFolderId: space?.bookmarkFolderId,
             inverted: element?.querySelector('[data-tab-type="pinned"]')?.dataset.savedOrderInverted === 'true' };
     }
-    function descriptor(element, current = context()) {
+    function descriptor(element, current, styleObjects) {
         if (!element?.isConnected || registered.get(element) !== element.dataset.bookmarkId ||
             !current.spaceId || !current.bookmarkFolderId || !Number.isInteger(current.windowId) ||
             !document.getElementById('spacesList').contains(element) ||
@@ -37,7 +37,10 @@ export function createBookmarkSelection({ document, getContext, onGesture = () =
         for (let node = element; node && node.id !== 'spacesList'; node = node.parentElement) {
             if (node.hidden || node.classList.contains('hidden') || node.matches('.folder-content.collapsed, .pinned-tabs.collapsed') ||
                 (node.matches('.folder-collapsed-tabs') && !node.parentElement.classList.contains('collapsed'))) return null;
-            const style = document.defaultView.getComputedStyle?.(node);
+            // Reuse only the live CSS declaration object within this scan.
+            // Read its properties afresh and recheck every structural ancestor.
+            if (!styleObjects.has(node)) styleObjects.set(node, document.defaultView.getComputedStyle?.(node));
+            const style = styleObjects.get(node);
             if (style?.display === 'none' || style?.visibility === 'hidden') return null;
         }
         const rawTabId = element.dataset.tabId;
@@ -48,7 +51,10 @@ export function createBookmarkSelection({ document, getContext, onGesture = () =
             tabId, url: element.dataset.url, pinnedUrl: element.dataset.pinnedUrl, title: element.dataset.bookmarkTitle };
     }
     function visible(current = context(), byId = new Map()) {
-        const entries = [...document.querySelectorAll(`#spacesList ${ROW}`)].map(row => descriptor(row, current)).filter(Boolean);
+        // This map dies with the synchronous scan. Never retain it in a
+        // snapshot or reuse it for paint, validation, or the next gesture.
+        const styleObjects = new Map();
+        const entries = [...document.querySelectorAll(`#spacesList ${ROW}`)].map(row => descriptor(row, current, styleObjects)).filter(Boolean);
         // Ambiguous duplicate DOM identities are never silently deduplicated.
         for (const entry of entries) {
             const id = entry.bookmarkId;
