@@ -1,4 +1,5 @@
 import { launchBrowserWithExtension, openOptionsPage, openSidebar } from './helpers/extension-helper.js';
+import { enterArchiveInterval } from './helpers/archive-interval-keyboard.js';
 
 // Both values are initialized only by restoreOptions. The next synchronous
 // continuation installs the save listeners; a placeholder option is not readiness.
@@ -70,8 +71,8 @@ test('a sidebar archive opt-out survives an unrelated edit in an already-open Op
         const archive = await sidebar.waitForSelector('.space.active .sidebar-button', { visible: true });
         await archive.click();
         const popup = '.archived-tabs-popup.visible';
-        const hours = sidebar.locator(popup + ' .archiving-time-input');
-        await hours.fill('24');
+        const interval = sidebar.locator(popup + ' .archiving-time-input');
+        await interval.fill('1440');
         await sidebar.keyboard.press('Tab');
         await config(sidebar, true, 1440);
         await alarmPeriod(sidebar, 720);
@@ -102,5 +103,57 @@ test('a sidebar archive opt-out survives an unrelated edit in an already-open Op
         await fresh.keyboard.press('Tab');
         await config(fresh, true, 2880);
         await alarmPeriod(fresh, 1440);
+    } finally { await browser.close(); }
+});
+
+test('sidebar Archive preserves a custom minute value and never shortens it on invalid keyboard entry', async () => {
+    const { browser, extensionId } = await launchBrowserWithExtension();
+    try {
+        const options = await openOptionsPage(browser, extensionId);
+        await readyOptions(options);
+        const stored = page => page.evaluate(async () => chrome.storage.sync.get({ autoArchiveEnabled: false, autoArchiveIdleMinutes: 360 }));
+        const expectStored = (page, enabled, minutes) => page.waitForFunction(async (enabled, minutes) => {
+            const value = await chrome.storage.sync.get({ autoArchiveEnabled: false, autoArchiveIdleMinutes: 360 });
+            return value.autoArchiveEnabled === enabled && value.autoArchiveIdleMinutes === minutes;
+        }, { polling: 50 }, enabled, minutes);
+        await options.click('label.toggle-label[for="autoArchiveEnabled"]');
+        await expectStored(options, true, 360);
+        await options.locator('#autoArchiveIdleMinutes').fill('7');
+        await options.keyboard.press('Tab');
+        await expectStored(options, true, 7);
+
+        const sidebar = await openSidebar(browser, extensionId);
+        await sidebar.bringToFront();
+        const button = await sidebar.waitForSelector('.space.active .sidebar-button', { visible: true });
+        await button.click();
+        const popup = '.space.active .archived-tabs-popup.visible';
+        const field = popup + ' .archiving-time-input';
+        const status = popup + ' .archive-interval-status';
+        await sidebar.waitForFunction(field => document.querySelector(field)?.value === '7', { polling: 50 }, field);
+        const metadata = await sidebar.$eval(field, input => ({
+            label: input.getAttribute('aria-label'), description: document.getElementById(input.getAttribute('aria-describedby'))?.className,
+            min: input.min, step: input.step, required: input.required
+        }));
+        expect(metadata).toEqual({ label: 'Auto-archive inactivity interval in minutes', description: 'archive-interval-status',
+            min: '1', step: '1', required: true });
+        for (const draft of ['', '1.5']) {
+            await enterArchiveInterval(sidebar, field, draft);
+            await sidebar.waitForFunction((field, status) => document.querySelector(field)?.getAttribute('aria-invalid') === 'true'
+                && /not saved/i.test(document.querySelector(status)?.textContent ?? ''), { polling: 50 }, field, status);
+            expect(await stored(sidebar)).toEqual({ autoArchiveEnabled: true, autoArchiveIdleMinutes: 7 });
+        }
+        await sidebar.click(popup + ' .archiving-toggle-label');
+        await expectStored(sidebar, false, 7);
+        await sidebar.click(popup + ' .archiving-toggle-label');
+        await expectStored(sidebar, true, 7);
+        expect(await sidebar.$eval(field, input => input.getAttribute('aria-invalid'))).toBe('true');
+        await enterArchiveInterval(sidebar, field, '61');
+        await expectStored(sidebar, true, 61);
+        expect(await sidebar.$eval(status, el => el.textContent)).toBe('');
+        await button.click(); await button.click();
+        await sidebar.waitForFunction(field => document.querySelector(field)?.value === '61', { polling: 50 }, field);
+        const fresh = await openOptionsPage(browser, extensionId);
+        await readyOptions(fresh);
+        expect(await fresh.$eval('#autoArchiveIdleMinutes', input => input.value)).toBe('61');
     } finally { await browser.close(); }
 });

@@ -77,9 +77,9 @@ test('mixed editors: sidebar opt-out survives a stale Options save; a newer expl
         t.mock.method(Utils, 'getArchiveView', async () => ({ entries: [] }));
         const { showArchivedTabsPopup } = await import('../../domManager.js');
         await showArchivedTabsPopup('s');
-        let hours = document.querySelector('.archiving-time-input');
+        let interval = document.querySelector('.archiving-time-input');
         const toggle = document.querySelector('.archiving-toggle input');
-        hours.value = '24'; change(hours); await tick();
+        interval.value = '1440'; change(interval); await tick();
         toggle.checked = false; change(toggle); await tick();
         assert.deepEqual(observed(), { enabled: false, minutes: 1440, custom: 'unchanged' });
         // This older Options document still has the original enabled / six-hour form.
@@ -93,11 +93,11 @@ test('mixed editors: sidebar opt-out survives a stale Options save; a newer expl
         await fresh.handlers.autoArchiveEnabled.change();
         assert.deepEqual(observed(), { enabled: true, minutes: 1440, custom: 'unchanged' });
         await showArchivedTabsPopup('s');
-        hours = document.querySelector('.archiving-time-input');
-        assert.equal(hours.disabled, false); assert.equal(hours.value, '24.00');
+        interval = document.querySelector('.archiving-time-input');
+        assert.equal(interval.disabled, false); assert.equal(interval.value, '1440');
         // Old sidebar setter blocks on a redundant read and can issue a late
         // write after the newer explicit Options commit has already completed.
-        holdReads = true; hours.value = '1'; change(hours);
+        holdReads = true; interval.value = '60'; change(interval);
         fresh.elements.autoArchiveIdleMinutes.value = '2880';
         await fresh.handlers.autoArchiveIdleMinutes.change();
         releaseReads(); await tick();

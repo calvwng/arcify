@@ -11,3 +11,9 @@ An unissued automatic close can be canceled after the archive write. The archive
 ## Alarm reconciliation
 
 Within the living background worker, settings events request reconciliation of only the named automatic-archive timer. Obsolete requests skip their reads or writes; a new request that arrives during an issued timer operation waits for its settlement and rereads actual settings. This does not serialize or delay the user's editor writes, nor change the per-tab idle/ownership guards. Timer reconciliation is not durable transaction ordering across worker restarts. Browser API operations must settle, and automatic sweeps continue to independently recheck current opt-in, interval and tab identity.
+
+## Changing the idle interval
+
+Both Settings and the sidebar Archive use positive whole minutes. The sidebar also offers common hour/day durations as suggestions. Editing text, clearing the field, or entering an invalid value does not authorize any storage write; a valid committed change updates only the interval key. The opt-in switch remains independent. An unconfirmed save asks you to reopen Archive and check the stored value rather than automatically repeating it. A new editor displays the stored value without rounding it to hours.
+
+This is a configuration-input guarantee, not a new scheduler or cross-device ordering guarantee.

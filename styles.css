@@ -1789,6 +1789,8 @@ h3 {
 
 .archiving-controls {
     display: flex;
+    flex-wrap: wrap;
+    row-gap: 6px;
     align-items: center;
     justify-content: space-between;
     margin-bottom: 12px;
@@ -1867,6 +1869,27 @@ h3 {
     color: var(--sidebar-text-color, #222);
     outline: none;
     transition: border 0.2s;
+}
+
+/* Feedback stays associated with its exact control in each Space popup. */
+.archive-interval-status {
+    flex: 0 0 100%;
+    font-size: 12px;
+    color: var(--sidebar-text-color, #222);
+}
+
+.archive-interval-status:empty {
+    /* Keep the empty live region available to assistive technology. */
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+}
+
+:root[data-theme] .archiving-time-input[aria-invalid="true"],
+.archiving-time-input[aria-invalid="true"] {
+    border-color: #c94343;
 }
 
 .archiving-time-input:disabled {
