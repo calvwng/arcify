@@ -324,27 +324,97 @@ test('background membership arriving before onRemoved retains the closed bookmar
 });
 
 for (const cause of ['foreign-tab-created', 'local-tab-url-updated', 'local-tab-group-updated']) test(`passive ${cause} refresh does not reveal the still-active offscreen tab`,async()=>{
-    await activate(1);
-    content().scrollTop=720;
-    const offset=row('b25').getBoundingClientRect().top;
-    scrollWrites.length=0;
-    if(cause==='foreign-tab-created'){
-        const remote={id:99,windowId:20,active:true,pinned:false,title:'Unrelated window',url:'https://remote.test/'};
-        tabs.push(remote);
-        try{await chrome.tabs.onCreated.emit(remote);await wait(240);}
-        finally{tabs.splice(tabs.indexOf(remote),1);beforeTree=null;}
-    }else{
-        const localTab=tabs.find(t=>t.id===1);
-        const change=cause==='local-tab-url-updated' ? {url:'https://updated-local.test/'} : {groupId:81};
-        const original={...localTab};
-        Object.assign(localTab,change);
-        try {await chrome.tabs.onUpdated.emit(localTab.id,change,localTab);await wait(240);}
-        finally {delete localTab.groupId;Object.assign(localTab,original);}
+    const diagnostic=cause==='foreign-tab-created';
+    const trace=[], checkpoints={}, callbackReceipts=[];
+    let phase='activation', reveal;
+    const started=performance.now();
+    const observe=(viewport,before,after)=>{
+        const target=viewport.querySelector('.tab[data-tab-id="1"]');
+        const stack=new Error().stack.split('\n').filter(line=>line.includes('sidebar-viewport.js:'));
+        trace.push({phase,at:performance.now()-started,before,after,
+            active:target?.classList.contains('active')===true,source:stack[0]?.trim()||'test/other'});
+    };
+    const snapshot=()=>({at:performance.now()-started,scrollTop:content().scrollTop,
+        active:live(1)?.classList.contains('active')===true,callbackCount:callbackReceipts.length,
+        callbackSettled:callbackReceipts.every(receipt=>receipt.settled),writes:trace.length});
+    try {
+        if(diagnostic){
+            // The previous sequential case leaves a different genuine active tab
+            // and the exact target offscreen. Do not manufacture a new baseline.
+            assert.notEqual(tabs.find(tab=>tab.windowId===10&&tab.active)?.id,1,'Expected a genuine tab change before the passive arm');
+            assert(live(1).getBoundingClientRect().bottom<content().getBoundingClientRect().top,'Expected tab 1 offscreen before genuine activation');
+            reveal=watchExactReveal('alpha',1);
+            scrollWriteObservers.add(observe);
+            // Chrome's callback API does not await an async listener. Observe the
+            // exact handler promise without returning/awaiting it in the mock.
+            const originalGetCurrent=chrome.windows.getCurrent;
+            chrome.windows.getCurrent=function(options,callback){
+                if(typeof callback!=='function'||!new Error().stack.includes('handleTabActivated'))
+                    return originalGetCurrent.call(this,options,callback);
+                return originalGetCurrent.call(this,options,(...args)=>{
+                    const outcome=callback(...args),receipt={settled:false};
+                    receipt.promise=Promise.resolve(outcome).then(
+                        ()=>{receipt.settled=true;receipt.ok=true;},
+                        error=>{receipt.settled=true;receipt.ok=false;receipt.error=String(error);});
+                    callbackReceipts.push(receipt);
+                    return outcome;
+                });
+            };
+            let dispatched;
+            try {dispatched=activate(1);}
+            finally {chrome.windows.getCurrent=originalGetCurrent;}
+            await dispatched; // Original activate helper's fixed 30ms checkpoint.
+            checkpoints.original30ms=snapshot();
+            assert.equal(callbackReceipts.length,1,'Expected the exact activation handler callback');
+            // Bound both independent receipts together; no new activation or
+            // manual scroll until the legitimate earlier reveal has finished.
+            const [,receipt]=await milestone(Promise.all([
+                callbackReceipts[0].promise,reveal.promise
+            ]),'exact activation callback and offscreen-to-visible reveal');
+            assert.equal(callbackReceipts[0].ok,true,callbackReceipts[0].error);
+            assert.deepEqual({spaceId:receipt.spaceId,tabId:receipt.tabId,after:receipt.after},{spaceId:'alpha',tabId:1,after:0});
+            assert(trace.some(write=>write.phase==='activation'&&write.before>0&&write.after===0&&
+                write.source.includes('sidebar-viewport.js:86:')),'Expected actual preceding navigation reveal source');
+            assert.equal(live(1).classList.contains('active'),true);
+            assert.equal(content().scrollTop,0);
+            checkpoints.genuineSettled=snapshot();
+        }else await activate(1);
+        phase='manual';
+        content().scrollTop=720;
+        const offset=row('b25').getBoundingClientRect().top;
+        scrollWrites.length=0;
+        phase='passive';
+        if(cause==='foreign-tab-created'){
+            const remote={id:99,windowId:20,active:true,pinned:false,title:'Unrelated window',url:'https://remote.test/'};
+            tabs.push(remote);
+            try{await chrome.tabs.onCreated.emit(remote);await wait(240);}
+            finally{tabs.splice(tabs.indexOf(remote),1);beforeTree=null;}
+        }else{
+            const localTab=tabs.find(t=>t.id===1);
+            const change=cause==='local-tab-url-updated' ? {url:'https://updated-local.test/'} : {groupId:81};
+            const original={...localTab};
+            Object.assign(localTab,change);
+            try {await chrome.tabs.onUpdated.emit(localTab.id,change,localTab);await wait(240);}
+            finally {delete localTab.groupId;Object.assign(localTab,original);}
+        }
+        if(diagnostic)checkpoints.originalPassive240ms=snapshot();
+        assert(scrollWrites.length > 0,'Ordinary anchored repaint must still happen');
+        assert.equal(live(1).classList.contains('active'),true);
+        assert.equal(content().scrollTop,720);
+        assert.equal(row('b25').getBoundingClientRect().top,offset);
+        if(diagnostic){
+            const passive=trace.filter(write=>write.phase==='passive');
+            assert(passive.some(write=>write.source.includes('sidebar-viewport.js:60:')),'Expected actual anchored passive repaint source');
+            assert(passive.every(write=>write.before===720&&write.after===720&&!write.source.includes('sidebar-viewport.js:86:')),
+                'Passive refresh must never transiently reveal the active tab');
+        }
+    }finally{
+        if(diagnostic){
+            scrollWriteObservers.delete(observe);
+            reveal?.stop();
+            console.log('[passive-scroll-readiness]',JSON.stringify({checkpoints,trace,callbacks:callbackReceipts.map(({settled,ok,error})=>({settled,ok,error}))}));
+        }
     }
-    assert(scrollWrites.length > 0,'Ordinary anchored repaint must still happen');
-    assert.equal(live(1).classList.contains('active'),true);
-    assert.equal(content().scrollTop,720);
-    assert.equal(row('b25').getBoundingClientRect().top,offset);
 });
 
 test('coalesced external A→unknown B→A does not turn unchanged visible Space into navigation',async()=>{
