@@ -361,6 +361,72 @@ export function createLayoutRestoreGuards(store,evidence,epoch,pinnedTabStatesBy
 }
 export { eligible as layoutEligible, windows as layoutWindows, root as layoutSpaceRoot, mappedTabs as layoutMappedTabs };
 
+// A narrow cold-layout reconciliation: a fully observed native pair can
+// participate in ordinary Today recovery only when every historical slot and
+// every current native member has the same unambiguous Space/root. This does
+// not identify a saved split or authorize any native operation.
+export function coldSplitLayoutOrigin(store,c,w) {
+    return Boolean(c.binding && c.binding.windowId!==w.id && Array.isArray(store.explicitTodayEpochs)
+        && !store.explicitTodayEpochs.some(epoch=>encode(epoch)===encode(c.binding.epoch)));
+}
+export function coherentSplitLayout(store,c,w,mapped,tabs) {
+    if(!mapped || !c.binding || c.explicitOnly || c.contextSubset || c.blockedBy?.length || c.overrides.length
+        || layoutRetired(store.durableLayout,c)
+        || store.pendingPinReplacements?.size || store.unconfirmedPinReplacements?.size
+        || c.signature.length!==mapped.length || mapped.length!==w.tabs.length
+        || c.placements.length!==mapped.length || !c.placements.length) return false;
+    const space=root(store,c.placements[0]);
+    if(!space || c.placements.some(p=>root(store,p)!==space)
+        || new Set(c.placements.map(p=>p.order)).size!==mapped.length) return false;
+    const urls=new Set(c.signature.map(slot=>slot.url));
+    if(store.durableLayout.cohorts.some(other=>other.id!==c.id&&(other.signature.some(slot=>urls.has(slot.url))
+        ||other.placements.some(p=>p.spaceId===space.id||p.bookmarkFolderId===space.bookmarkFolderId)))
+        || store.restoreQueue?.some(row=>urls.has(row.url)||row.spaceId===space.id)) return false;
+    const current=tabs.filter(t=>t.windowId===w.id), ids=new Set(mapped.map(t=>t.id)), currentIds=new Set(current.map(t=>t.id));
+    if(current.length!==mapped.length || currentIds.size!==mapped.length || ids.size!==mapped.length
+        || mapped.some(t=>!currentIds.has(t.id))
+        || tabs.some(t=>t.windowId!==w.id&&urls.has(t.url))
+        || [...space.temporaryTabs,...space.spaceBookmarks].some(id=>!ids.has(id))) return false;
+    const splits=new Map(), order=new Map(), ownersById=new Map();
+    const slotPositions=new Map(c.signature.map((slot,i)=>[slot.index,i]));
+    for(const s of store.spaces)for(const section of ['temporaryTabs','spaceBookmarks'])for(const id of s[section]){
+        if(!ids.has(id))continue;
+        if(!ownersById.has(id))ownersById.set(id,[]);
+        ownersById.get(id).push({s,section});
+    }
+    let already=0;
+    for(const p of c.placements) {
+        const tab=mapped[slotPositions.get(p.index)];
+        if(!tab || !eligible(store,tab) || tab.incognito!==false || tab.pinned!==false ||
+            !Number.isSafeInteger(tab.id)||tab.id<=0||!Number.isSafeInteger(tab.splitViewId)||tab.splitViewId<-1
+            || store.pendingCreations?.has(tab.id)||store.layoutObservedCreations?.has(tab.id)
+            || store.recoveryCandidates?.has(tab.id)||store.provisional?.has(tab.id)
+            || store.archiveStore?.pendingCreatedIds?.has(tab.id)
+            || store.favoriteStore?.recovery?.protects?.(tab)) return false;
+        const owners=ownersById.get(tab.id)||[];
+        // Release quarantine only after ordinary tracking has already placed
+        // the entire cohort in this same root, without changing its live order.
+        if(owners.length!==1||owners[0].s!==space||owners[0].section!=='temporaryTabs')return false;
+        const witness=store.explicitToday?.get(tab.id);
+        if(witness!==undefined){
+            if(!explicitTodayOwner(store,tab)||witness.windowId!==tab.windowId)return false;
+            already++;
+        }
+        order.set(tab.id,p.order);
+        if(tab.splitViewId>=0) {
+            if(tab.status!=='complete'||tab.discarded!==false||tab.pendingUrl!==undefined||tab.groupId!==-1)return false;
+            if(!splits.has(tab.splitViewId))splits.set(tab.splitViewId,[]);
+            splits.get(tab.splitViewId).push(tab);
+        }
+    }
+    // Do not mix already-proven and recovered ranks in this special plan.
+    if(already!==0&&already!==mapped.length)return false;
+    return splits.size>0&&[...splits.values()].every(pair=>{
+        if(pair.length!==2)return false;
+        const [a,b]=pair.sort((x,y)=>x.index-y.index);
+        return b.index===a.index+1&&Math.abs(order.get(a.id)-order.get(b.id))===1;
+    });
+}
 export async function restoreDurableLayout(store,tabs) {
     if(!store.durableLayout)return;
     const live=windows(store,tabs);
@@ -380,12 +446,14 @@ export async function restoreDurableLayout(store,tabs) {
         if(!overridesProven(c,w))continue;
         const mapped=mappedTabs(c,w);
         const placed=c.placements.map(p=>({p,tab:mapped[c.signature.findIndex(t=>t.index===p.index)]}));
+        const hasSplit=placed.some(({tab})=>Number.isInteger(tab?.splitViewId)&&tab.splitViewId>=0);
+        const coherent=hasSplit&&coldSplitLayoutOrigin(store,c,w)&&coherentSplitLayout(store,c,w,mapped,tabs);
         if(placed.some(({p,tab})=>terminalLayoutRefusal(store,tab)||!root(store,p)||!eligible(store,tab)||pinnedTabStatesById[tab.id]?.bookmarkId
-            || Number.isInteger(tab.splitViewId)&&tab.splitViewId>=0
+            || Number.isInteger(tab.splitViewId)&&tab.splitViewId>=0&&!coherent
             || store.spaces.some(s=>s.spaceBookmarks.includes(tab.id))))continue;
         const window=await chrome.windows.get(w.id);if(window?.type!=='normal'||window.incognito)continue;
         for(const {p} of placed)await getSpaceBookmarkFolder(root(store,p));
-        plans.push({c,w,placed,mapped});
+        plans.push({c,w,placed,mapped,coherent,coherentOrder:coherent?[...root(store,c.placements[0]).temporaryTabs]:null});
     }
     if(!plans.length)return;
     // A changed window context can make a cohort pending even though exact
@@ -414,7 +482,8 @@ export async function restoreDurableLayout(store,tabs) {
         }
         const metadata=await chrome.storage.local.get('pinnedTabStatesById');
         const currentEpoch=await explicitTodayEpoch(store);
-        const fresh=windows(store,await store.queryTabs({}));
+        const freshTabs=await store.queryTabs({});
+        const fresh=windows(store,freshTabs);
         const freshEvidence=layoutEvidence(store.durableLayout.cohorts,fresh,store.durableLayout.retirements);
         for(const plan of plans){
             const w=fresh.find(w=>w.id===plan.w.id);
@@ -422,6 +491,8 @@ export async function restoreDurableLayout(store,tabs) {
             if(!w||proof?.status!=='ready'||proof.matches[0].id!==w.id||!overridesProven(plan.c,w)
                 ||encode(mappedTabs(plan.c,w)?.map(t=>t.id))!==encode(plan.mapped.map(t=>t.id))
                 ||!precedenceAllows(plan.c,w,freshEvidence,currentEpoch,metadata.pinnedTabStatesById||{})||encode(w.signature)!==encode(plan.w.signature)||encode(w.tabs.map(t=>t.id))!==encode(plan.w.tabs.map(t=>t.id))
+                || plan.coherent&&(!coherentSplitLayout(store,plan.c,w,mappedTabs(plan.c,w),freshTabs)
+                    ||encode(root(store,plan.c.placements[0])?.temporaryTabs)!==encode(plan.coherentOrder))
                 || plan.placed.some(({p,tab})=>!root(store,p)||metadata.pinnedTabStatesById?.[tab.id]?.bookmarkId
                     || !eligible(store,w.tabs.find(t=>t.id===tab.id))||w.tabs.find(t=>t.id===tab.id)?.splitViewId!==tab.splitViewId))throw new Error('Native layout changed during restoration. Saved layout was retained.');
         }
@@ -433,14 +504,15 @@ export async function restoreDurableLayout(store,tabs) {
             ||independentOwners.get(tab.id)!==encode(store.explicitToday.get(tab.id))||!explicitTodayOwner(store,tab)))))throw Error('Terminal close intent prevents restoration.');
     };
     await validate();
+    const coherentIds=new Set(plans.filter(plan=>plan.coherent).flatMap(plan=>plan.placed.map(({tab})=>tab.id)));
     for(const {p,tab} of restoring){
-        for(const s of store.spaces)s.temporaryTabs=s.temporaryTabs.filter(id=>id!==tab.id);
+        if(!coherentIds.has(tab.id))for(const s of store.spaces)s.temporaryTabs=s.temporaryTabs.filter(id=>id!==tab.id);
         const witness=stage.bindings.get(tab.id);witness.spaceId=p.spaceId;witness.bookmarkFolderId=p.bookmarkFolderId;
         store.recoveryCandidates.delete(tab.id);store.provisional.delete(tab.id);store.layoutProvisional.delete(tab.id);
-        store.restoredRanks.set(tab.id,p.order);
+        store.restoredRanks.set(tab.id,coherentIds.has(tab.id)?root(store,p).temporaryTabs.indexOf(tab.id):p.order);
     }
     for(const s of store.spaces){
-        const ordered=restoring.filter(x=>x.p.spaceId===s.id).sort((a,b)=>a.p.order-b.p.order).map(x=>x.tab.id);
+        const ordered=restoring.filter(x=>x.p.spaceId===s.id&&!coherentIds.has(x.tab.id)).sort((a,b)=>a.p.order-b.p.order).map(x=>x.tab.id);
         s.temporaryTabs=store.todayOrderInverted?s.temporaryTabs.concat(ordered):ordered.concat(s.temporaryTabs);
     }
     const affected=new Set(plans.flatMap(plan=>plan.placed.flatMap(({p,tab})=>[p.spaceId,...store.spaces.filter(s=>s.temporaryTabs.includes(tab.id)).map(s=>s.id)])));

@@ -1,4 +1,4 @@
-import { DURABLE_LAYOUT_KEY,readDurableLayout,layoutEvidence,layoutWindows,layoutSpaceRoot,layoutMappedTabs,createLayoutRestoreGuards,layoutRetired } from './durable-today-layout.js';
+import { DURABLE_LAYOUT_KEY,readDurableLayout,layoutEvidence,layoutWindows,layoutSpaceRoot,layoutMappedTabs,createLayoutRestoreGuards,layoutRetired,coherentSplitLayout,coldSplitLayoutOrigin } from './durable-today-layout.js';
 import { LAYOUT_PRECEDENCE_COUNT_KEYS,layoutPrecedenceCounts } from './layout-precedence-diagnostics.js';
 export const LAYOUT_GUARD_COUNT_KEYS=['readyBlockedByAutomaticRestore','readyBlockedByNewerChoices','readyBlockedByUnprovenOverrides',
     'readyBlockedBySpaceRoot','readyBlockedByBookmarkRoot','readyBlockedBySavedPin','readyBlockedByNativeSplit',
@@ -43,6 +43,11 @@ function observedStore(snapshot,layout) {
     return {spaces:m.spaces,durableLayout:layout,layoutPending:new Set(m.layoutPending),
         explicitToday:new Map(m.explicitToday),explicitTodayEpoch:m.explicitTodayEpoch,
         explicitTodayEpochs:m.explicitTodayEpochs,provisional:new Set(m.provisional||[]),
+        pendingCreations:new Set(m.pendingCreations||[]),layoutObservedCreations:new Set(m.layoutObservedCreations||[]),
+        recoveryCandidates:new Set(m.recoveryCandidates||[]),restoreQueue:m.restoreQueue||[],
+        archiveStore:{pendingCreatedIds:new Set(m.archivePending||[])},
+        pendingPinReplacements:{size:m.pinReplacementPending===false?0:1},
+        favoriteStore:{recovery:{protects:tab=>tab?.favoriteRecoveryProtected!==false}},
         isGlobalTab:value=>typeof value==='object'?value?.knownGlobal:byId.get(value)?.knownGlobalId,
         isTransientTab:value=>typeof value==='object'?value?.effectiveTransient:byId.get(value)?.effectiveTransient};
 }
@@ -69,7 +74,11 @@ function refusalCounts(snapshot,store,evidence) {
             readyBlockedBySpaceRoot:placed.some(({p})=>!layoutSpaceRoot(store,p)),
             readyBlockedByBookmarkRoot:placed.some(({p})=>roots.get(p.bookmarkFolderId)!==true),
             readyBlockedBySavedPin:placed.some(({tab})=>states[tab.id]?.bookmarkId||store.spaces.some(s=>s.spaceBookmarks.includes(tab.id))),
-            readyBlockedByNativeSplit:placed.some(({tab})=>Number.isInteger(tab.splitViewId)&&tab.splitViewId>=0),
+            readyBlockedByNativeSplit:placed.some(({tab})=>Number.isInteger(tab.splitViewId)&&tab.splitViewId>=0)
+                &&!(coldSplitLayoutOrigin(store,c,w)&&Array.isArray(snapshot.memory.pendingCreations)
+                    &&Array.isArray(snapshot.memory.layoutObservedCreations)&&Array.isArray(snapshot.memory.recoveryCandidates)
+                    &&Array.isArray(snapshot.memory.restoreQueue)&&Array.isArray(snapshot.memory.archivePending)
+                    &&coherentSplitLayout(store,c,w,mapped,snapshot.tabs)),
             readyBlockedByWindow:!snapshot.windows.some(window=>window.id===w.id&&window.type==='normal'&&!window.incognito)
         };
         for(const [key,blocked] of Object.entries(reasons))if(blocked)counts[key]++;
