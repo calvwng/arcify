@@ -1,0 +1,258 @@
+{
+  "LICENSE": [
+    34569,
+    "181d334d59b134420817299f2ba695273e87cbaa6a8b17f77e402ca8c692efc6"
+  ],
+  "README.md": [
+    11294,
+    "b5bf6e9578cd6292c5732cdc9aa47f1feb26daaa15502c03af4415ca3cbee224"
+  ],
+  "assets/appearance-bootstrap.js": [
+    804,
+    "e533d55d70e216218d6946cb7d32e045ba2e70a04a703ba66ec911620ef89821"
+  ],
+  "assets/chrometutorial-fnglW45b.gif": [
+    822443,
+    "850afa64bb43e585d15aca6cf489639df402efe62d2d7f8faf3fb23b8719365d"
+  ],
+  "assets/chrometutorial.gif": [
+    822443,
+    "850afa64bb43e585d15aca6cf489639df402efe62d2d7f8faf3fb23b8719365d"
+  ],
+  "assets/default_icon.png": [
+    646,
+    "be31fb3533f76546a9e4aca990b70e8450fef86c553d0a087be13bbf1746cd6b"
+  ],
+  "assets/extension-ClSB2TEW.gif": [
+    10153195,
+    "bb8dba714e5c86d2e45615e79bc4c21b3f275e57087176b32b44a58570615ec4"
+  ],
+  "assets/extension.gif": [
+    10153195,
+    "bb8dba714e5c86d2e45615e79bc4c21b3f275e57087176b32b44a58570615ec4"
+  ],
+  "assets/favorite-restart-diagnostics-DxoBp4Zr.js": [
+    2539,
+    "ef10192c553bfa9f914fa5920251dac7d08a8db7191c751bcfbd9ab7933c6f51"
+  ],
+  "assets/icon-yKOdomcq.png": [
+    1260,
+    "01265b8f34e1a16ac4515fb76b78b19638d4bc3965449517d260b995d39e70c0"
+  ],
+  "assets/icon.png": [
+    1260,
+    "01265b8f34e1a16ac4515fb76b78b19638d4bc3965449517d260b995d39e70c0"
+  ],
+  "assets/intro-BosMHY8O.png": [
+    48632,
+    "63544a16b9dd31d76be53d2db622a0934c2f0407b449359f6010ada2967a5f9f"
+  ],
+  "assets/intro.png": [
+    48632,
+    "63544a16b9dd31d76be53d2db622a0934c2f0407b449359f6010ada2967a5f9f"
+  ],
+  "assets/left-Dd4nCHvs.png": [
+    156958,
+    "db2d1a4ac5105d911a1da43e6fc5c2872cfb569252e453e0de49d8d3cbe0be29"
+  ],
+  "assets/left.png": [
+    156958,
+    "db2d1a4ac5105d911a1da43e6fc5c2872cfb569252e453e0de49d8d3cbe0be29"
+  ],
+  "assets/left_old.png": [
+    147988,
+    "fd1d5b020c3354cb735555664a6a724e4deb63824395807b31de30a35418b85f"
+  ],
+  "assets/little-arc-dimming-preferences-CIRGo3JU.js": [
+    24131,
+    "3c977f0c5ac113dc6373ef2026dbfbff63e3cf2e8915b07f2e30ffe220e42cb2"
+  ],
+  "assets/localstorage-wUkH3wUl.js": [
+    36047,
+    "917d8789d8052cf86433e6178d77aa688bf1490f81a37456001a7333447f98ba"
+  ],
+  "assets/modulepreload-polyfill-B5Qt9EMX.js": [
+    711,
+    "d2a32840421496e872ade591618d2fa5c33797605d1aec04301717e5a90757d0"
+  ],
+  "assets/offscreen-5So0azGx.js": [
+    715,
+    "34cb6938e65fa695d8567cda7a0d48c3f2b086e86c3040d520077e3b061556e4"
+  ],
+  "assets/onboarding-bookmarks-DtW5GCHe.js": [
+    1460,
+    "d8724fe6de7dd4ea9a7119946e6ebf7e4f6b51b6ccc0c2b6fcaff64c7abf5cba"
+  ],
+  "assets/options-CT90K1lA.js": [
+    1711,
+    "f96bfa8bfe51ee2b4d778e2c3abbdfd2d9957ee4ed12002c410ed74612afdcde"
+  ],
+  "assets/pinned-return-url-DGPq74eB.js": [
+    189031,
+    "f31e92389c6e86bb67562c4ae89daec5f223fcf7487d15ecc43d92f9aa69c104"
+  ],
+  "assets/private-sidebar-C2pViiwT.js": [
+    3439,
+    "57587ad8d49ef74b9829dbb9ee45400db58cbc56bf4a5904e5053df404dea248"
+  ],
+  "assets/right-b00AJDbs.png": [
+    91487,
+    "8bdb61c85d5154704d8be8f73889eb21884b73ffe9512de50be657177bcd4501"
+  ],
+  "assets/right.png": [
+    91487,
+    "8bdb61c85d5154704d8be8f73889eb21884b73ffe9512de50be657177bcd4501"
+  ],
+  "assets/right_old.png": [
+    94123,
+    "789859868737262763cf071f3267947b37ea92ea27e7cd29670ac41f245d0a33"
+  ],
+  "assets/sidebar-appearance-BHYFoFem.js": [
+    2146,
+    "008a766d88355252951b81abb904df76d7379cb476f09526ce47ecf7aa54cc0b"
+  ],
+  "assets/sidebar-m4aMD_Lf.js": [
+    2121,
+    "ab0d2fff4a803681e159a52b260843fd9ba0008af47b087f2088b6eefc2e7e36"
+  ],
+  "assets/split-view.svg": [
+    220,
+    "e977107b967e288c23506430d5b79ceaea12c4b719810b7e6eabedd8077fc9d2"
+  ],
+  "assets/spotlight-bridge-protocol-BthtJ-Ik.js": [
+    14383,
+    "3548bc6dc806205e4813c15c94b89971a496ae9a54443147fd2cd37b0df8f6c3"
+  ],
+  "assets/spotlight.gif": [
+    2370875,
+    "b673e50d055d6ebec7f6e286aef4369678b868a57dcbf99b2081c003960123aa"
+  ],
+  "assets/startup-launcher-DLAA7fHn.js": [
+    1145,
+    "15bda3df89aed1a1572de2494e3044c9a46a3ab620e12ebb1b8e51b9141e13e3"
+  ],
+  "assets/startup-prompt-C9cb_5uv.js": [
+    3875,
+    "047a39ecdd33fbb99fda2f456717f5ec38fc244d86947ee2f7b7626a72a66eb5"
+  ],
+  "assets/startup-prompt-DDt2X16F.js": [
+    2507,
+    "410b49ce4e99edded7432d7b466d1ca47b9fc83bcbac623cfdfbe32442e528a6"
+  ],
+  "assets/tour-state-Dz8h5bFh.js": [
+    5665,
+    "d1adc49448e554c779b574668f526a14b53f083050d88425b871c38d2b06b748"
+  ],
+  "assets/transient-window-BLTDnUe6.js": [
+    16038,
+    "7ffb9d86788ef83d24dc0e38ed0356b661a97a60ab5e457eb3ef821df4e7e19d"
+  ],
+  "assets/tutorial-practice-D6JwicYi.js": [
+    919,
+    "d643e174cbfa1f87ea2845d0c6889f44a3c1af2c94fe12178ce85d4007fa223b"
+  ],
+  "assets/varela-round-Cg3rJ90Y.ttf": [
+    129520,
+    "c019bb59836fcb0293f8372468c2b574b9bfb35994d3d9f0eda33dcc390ff22e"
+  ],
+  "assets/varela-round-LICENSE.txt": [
+    4465,
+    "45446732635812510428bf1bad902a8b133f3c7348ad8593ecca90895595b278"
+  ],
+  "assets/varela-round.ttf": [
+    129520,
+    "c019bb59836fcb0293f8372468c2b574b9bfb35994d3d9f0eda33dcc390ff22e"
+  ],
+  "background.js": [
+    342145,
+    "b9870ec80d3629a7019356d25faff1cfa6362b932dbf4098cfb1a8fe2de0f6f4"
+  ],
+  "empty-space.html": [
+    426,
+    "a0ca2a3ce8f077674037ef477f98a25d477c2bc308f878b715cada7365b3cea6"
+  ],
+  "installation-onboarding.css": [
+    4892,
+    "8a1b38945d12119d7d4931bff2a0f6ad5f4cc4d30c6cb4c18865fb87e2a014a9"
+  ],
+  "installation-onboarding.html": [
+    8246,
+    "0442bb64b5d8fcc2d8f7e887459d9330bae0bb1241c5faa4ab40ddd7860f9ccc"
+  ],
+  "installation-onboarding.js": [
+    5646,
+    "ff8ece06610c0235baa07489d31ec72517090ad6d466639606c9290dd6caa90a"
+  ],
+  "manifest.json": [
+    2004,
+    "ae0fc7050695f69b3f8f7706f345b4bba628d72081e878804adbdf01b2833be5"
+  ],
+  "offscreen.html": [
+    302,
+    "aaeafff478c542430fb08a920260423b0f6ce7f70667f87db393cd043c81cc14"
+  ],
+  "onboarding.html": [
+    17377,
+    "6e8d31dea9712d5d4fa11bf60f35b0ff209d4f8cd7306efefce3e5e01e6db30d"
+  ],
+  "onboarding.js": [
+    375,
+    "9f31a35716ae5e78c7dda57bc58677f597c06ec4cbc530bfd0d75cf5f29771bc"
+  ],
+  "options.html": [
+    33028,
+    "9c120f0a8aebbed8d52d72cd99326ff1054a7de41f482b1f20dbebb9635d4abd"
+  ],
+  "options.js": [
+    31392,
+    "7918800fcb25d07b875da8160aabbf0fddd09dd3561f6d036690d4a9e4433fd6"
+  ],
+  "saved-split.html": [
+    320,
+    "21c4f087f09d32cb818e3fe5a84808a3dd11c5eb52bba927a1ccef7f2fd88ff8"
+  ],
+  "sidebar.css": [
+    5054,
+    "b102bf17e3d13ecc20a600b850993f10da8c5d23218576e81fd77ba8af6b2cb9"
+  ],
+  "sidebar.html": [
+    13348,
+    "87dee0453cd409d9dbb8d1eb599c790484fb2ee9c60f8d982dc1a6df26026999"
+  ],
+  "sidebar.js": [
+    293075,
+    "a26c5e4be4b6567770721bc1a705e4e5f64e921a5f708404e5f078967a2e6ee5"
+  ],
+  "startup-launcher.css": [
+    1016,
+    "f76f6035e8cfaf99d5a210081bb91c12ca162063fda40db463d414ca79017866"
+  ],
+  "startup-launcher.html": [
+    2701,
+    "fcad79aacfbe12f734a3f49ab6f4f8a2a1e35fd64fbb432bd29f5e6186e02843"
+  ],
+  "startup-prompt.css": [
+    562,
+    "1e5c43a37b48dcd6e8d9a825f6befd897939b557c568a62c03d85b1ced76a3e2"
+  ],
+  "startup-prompt.html": [
+    854,
+    "78eb8b55f697200d07213084b3fe92bfe0e5116cfb9aec9a49b13fa8a15a5747"
+  ],
+  "styles.css": [
+    79266,
+    "5927da08a166f69b54e560ab564309f413a51c76f5073cf0790536f40fcb30bd"
+  ],
+  "transient-window.css": [
+    2930,
+    "b7a580fc6c7f92aeb3dcaf290ed3bc0783fa32e74ba8bbb07b3cd1af8a4b8526"
+  ],
+  "transient-window.html": [
+    5868,
+    "97b910af223b89b04f10bcc7387e9378fee970188c9deea8d5fe5d365aebccd5"
+  ],
+  "tutorial-practice.html": [
+    2597,
+    "97f9afc5c7ebadc0edb5457bbba51cc0b6a964d5b2d309bb2ac4f128d967a322"
+  ]
+}

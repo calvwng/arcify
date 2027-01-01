@@ -50,7 +50,12 @@ export async function recreateFixtureHelpers({browser,apiPage,spotlightId,oldOpt
     const verified=(s,id,url)=>committedHelperWitness(s,{tabId:id,url,windowId,spaceId,root});
     const readProof=()=>readCommittedHelperState(apiPage);
     const evidence={scope:'Fixture setup only: replace exactly attested test helper documents before Favorite baseline. No product fix or ownership injection.',before,control,replacements:[]};
-    const paths=['options.html','installation-onboarding.html'];
+    // Same-version Spotlight reload no longer auto-creates a Setup Guide.
+    // Do not invent an onboarding helper or relax authority for the real Options.
+    const guideUrl=`chrome-extension://${spotlightId}/installation-onboarding.html`;
+    assert.equal(before.tabs.filter(t=>t.url===guideUrl||t.pendingUrl===guideUrl).length,0,'No automatic Spotlight Guide may remain after same-version reload');
+    evidence.spotlightGuideAbsent=true;
+    const paths=['options.html'];
     let optionsPage;
     for(const path of paths) {
         const url=`chrome-extension://${spotlightId}/${path}`;
@@ -85,7 +90,7 @@ export async function recreateFixtureHelpers({browser,apiPage,spotlightId,oldOpt
         await record(evidence);
     }
     const finalProof=await poll(readProof,s=>evidence.replacements.every(r=>verified(s,r.created.id,r.url)),
-        'both fresh helpers retain committed current authority after old endpoint closures',10000);
+        'fresh existing Options helper retains committed current authority after old endpoint closure',10000);
     evidence.finalProof=evidence.replacements.map(r=>verified(finalProof,r.created.id,r.url));
     const after=await apiPage.evaluate(readControlWindowState);evidence.after=after;
     const removed=new Set(evidence.replacements.map(r=>r.oldDocument.tab.id)),added=evidence.replacements.map(r=>r.created.id);
@@ -101,4 +106,49 @@ export async function recreateFixtureHelpers({browser,apiPage,spotlightId,oldOpt
         assert.deepEqual(order(after),order(before),'Unrelated native relative order must survive helper replacement');
     }
     await record(evidence);return optionsPage;
+}
+
+export function spotlightGuideTargetIds(events, extensionId) {
+    assert(Array.isArray(events), 'Browser lifecycle evidence is required');
+    assert.match(extensionId, /^[a-p]{32}$/);
+    const url = `chrome-extension://${extensionId}/installation-onboarding.html`;
+    return [...new Set(events.filter(event =>
+        ['browser', 'restarted-browser'].includes(event.source) &&
+        ['Target.targetCreated', 'Target.targetInfoChanged'].includes(event.event) &&
+        event.details?.targetInfo?.type === 'page' && event.details.targetInfo.url === url
+    ).map(event => {
+        const id = event.details.targetInfo.targetId;
+        assert(typeof id === 'string' && id.length > 0, 'Guide must have exact native target identity');
+        return id;
+    }))].sort();
+}
+
+export function assertSpotlightGuideTargets(events, extensionId, expectedIds) {
+    const ids = spotlightGuideTargetIds(events, extensionId);
+    assert.deepEqual(ids, [...expectedIds].sort(),
+        'No new Guide target after initial Spotlight installation during same-version reload');
+    return ids;
+}
+
+export async function observeInitialSpotlightGuide({browser, spotlightId, poll, readLifecycle}) {
+    const spotlightGuideUrl = `chrome-extension://${spotlightId}/installation-onboarding.html`;
+    const initialGuide = await poll(async () => {
+        const pages = (await browser.pages()).filter(page => page.url() === spotlightGuideUrl);
+        assert(pages.length <= 1, 'First install must not duplicate the Spotlight Guide');
+        return pages[0];
+    }, Boolean, 'real first-install Spotlight Guide');
+    await initialGuide.waitForFunction(() => document.readyState === 'complete', { polling: 50, timeout: 20_000 });
+    const initialDocument = await initialGuide.evaluate(async () => ({
+        extensionId: chrome.runtime.id, documentUrl: location.href, tab: await chrome.tabs.getCurrent()
+    }));
+    assert.equal(initialDocument.extensionId, spotlightId);
+    assert.equal(initialDocument.documentUrl, spotlightGuideUrl);
+    assert(initialDocument.tab, 'Initial Guide must be a real native tab');
+    assert.equal(initialDocument.tab.url, spotlightGuideUrl);
+    assert(Number.isSafeInteger(initialDocument.tab.id) && initialDocument.tab.id >= 0);
+    const initialTargetIds = await poll(() => spotlightGuideTargetIds(readLifecycle(), spotlightId), ids => {
+        assert(ids.length <= 1, 'First-install Spotlight Guide must have one exact native target');
+        return ids.length === 1;
+    }, 'first-install Guide browser target event');
+    return { initialDocument, initialTargetIds };
 }

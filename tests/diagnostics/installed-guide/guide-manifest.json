@@ -1,0 +1,405 @@
+{
+  "sourceTree": "b644024200fe69727f46575e5b12cbbd1a45eb91",
+  "files": {
+    "assets/chrometutorial.gif": [
+      822443,
+      "850afa64bb43e585d15aca6cf489639df402efe62d2d7f8faf3fb23b8719365d"
+    ],
+    "assets/extension.gif": [
+      10153195,
+      "bb8dba714e5c86d2e45615e79bc4c21b3f275e57087176b32b44a58570615ec4"
+    ],
+    "assets/icon.png": [
+      1624,
+      "e7910497a4da367657aea845ee559e983a20533d3689fbd56978ef9fa2afff1f"
+    ],
+    "assets/named-browser-pages-HA9XGjFE.js": [
+      43063,
+      "13bbd774dec59d8837086204eaeb23239c625d0fb46500e8ab58d08911aae340"
+    ],
+    "assets/spotlight.gif": [
+      2370875,
+      "b673e50d055d6ebec7f6e286aef4369678b868a57dcbf99b2081c003960123aa"
+    ],
+    "background.js": [
+      186329,
+      "09faf814017b0328fb94c7411d289c1f117119a1f7b5f50032d98fa9eb8fe213"
+    ],
+    "command-reference.html": [
+      1584,
+      "a6d575234e706ad0d7cde418408054f3563788d7ee68ca5a732aa75f1a687a0c"
+    ],
+    "command-reference.js": [
+      3428,
+      "b377f8fd22600cec0a7cd6c5d638672e7ddb263b5602dcc7280bb92bc824bb86"
+    ],
+    "installation-onboarding.css": [
+      10894,
+      "6461ba76396a7c8ecb86ccee754353c10ea0543cc6b7c47b420951eba602144a"
+    ],
+    "installation-onboarding.html": [
+      7591,
+      "b3b86de7c50bff811643442411bb1e7c7a628430f6d86e2f4403166292f83270"
+    ],
+    "installation-onboarding.js": [
+      5614,
+      "425c171687d252a40d08a221e1237b111fcc11d38b46ae5f803b8def584f05a9"
+    ],
+    "little-arc-header.html": [
+      2113,
+      "68dc5f566266986e0d44765f527b488e3bc2ac56d8f6df6fa23aafa7754a9808"
+    ],
+    "manifest.json": [
+      1782,
+      "2726a9bd3ede646fc1130fd4233587f607f0c9a018aa03a16fd3e1a53f599c3a"
+    ],
+    "newtab.css": [
+      620,
+      "0b18238342615dd5189a2839657e05e4e68c0b236eff643bef112559950576cd"
+    ],
+    "newtab.html": [
+      891,
+      "e0045c3883c1f35818bd3b247c4e55ceb622a5f3de416110b254d312a2388e14"
+    ],
+    "newtab.js": [
+      151407,
+      "00dc34212f30019768ad2fcddb125c6d6f15b3ce9de029bacd35cc1f46801db7"
+    ],
+    "options.css": [
+      7426,
+      "a2ecbcacd269a9899231ebfd6b6f01df608828747e412c09c80e1a32ce869c1c"
+    ],
+    "options.html": [
+      7828,
+      "b68c45393dbec61687f604cbeb18553bf947d904f731e92937d3668bca31d186"
+    ],
+    "options.js": [
+      8327,
+      "3feca018df16d0d4226d9e596a1a1bb92263c48e9ed936bf26ef321a108d0d61"
+    ],
+    "overlay.js": [
+      177809,
+      "6110f274fe1a10dd81034315466a3f5ded71288c1ae13e6f19133e6f4bc3e01a"
+    ],
+    "peek-preview-observer.js": [
+      1996,
+      "b6f929955f6abba86c5e7c7db560a62e10fbf877afb4666830de72f44dbd390c"
+    ],
+    "peek-wrapper.html": [
+      1045,
+      "0b527e803d4adda64e437fe345ae2a82198554dd2ff595955eda686d65d5de73"
+    ],
+    "shared/active-newtab-reuse.js": [
+      7305,
+      "e3d1ea70a1cd09ad68acc89aa5f730d5029dc2fbb42c03f6be6cc7e3d48874ba"
+    ],
+    "shared/archive-default-refresh.js": [
+      1691,
+      "d170e3811e96d1fcff731f766fdd69b341928a62269330a5447302d713549a1a"
+    ],
+    "shared/arcify-archive-actions-protocol.js": [
+      3745,
+      "0ada1d67a785b6cf7ec4b639770391176c5b9adc3659372f787a35c08efcf0cb"
+    ],
+    "shared/arcify-archive-actions-ui.js": [
+      10716,
+      "34f7e3dd7cc7b44cd3fbcfe483e1705d507b740942b4c3e589aea04515a24ec7"
+    ],
+    "shared/arcify-archive-actions.js": [
+      9980,
+      "d752df4f1fd0f393694f94fa6343002b8802ba1c094a92bfe8df3c7c3bf7151c"
+    ],
+    "shared/arcify-bridge-actions.js": [
+      9839,
+      "7b84a5b3e59c8d3215b0fd186d0cc3675df9d16eccd695496495842cbc9c3638"
+    ],
+    "shared/arcify-bridge-protocol.js": [
+      8584,
+      "0c2496e221df847ba1cbf6d65a7fa058b470deb4c83dc3389065d7946d96527d"
+    ],
+    "shared/arcify-bridge.js": [
+      18708,
+      "7957bbc6b015480efe0526034a4803ba57a1c751f3de5f9b59e9975c2677ccb2"
+    ],
+    "shared/arcify-folder-actions-protocol.js": [
+      2185,
+      "8e42f1ee2dd626e9e21aab7523d8df60717ee10504397510cab1b7bb9744536c"
+    ],
+    "shared/arcify-folder-actions.js": [
+      7122,
+      "d71fdd9613e8eb252392c54ed0015bc7b016c777049b582a86f2fc2c47ec4cfd"
+    ],
+    "shared/arcify-sidebar-command.js": [
+      8484,
+      "c3d8e4e37c88c81945a75460c8726890f09d7aab99297ecc52e25cda7aeaf161"
+    ],
+    "shared/arcify-space-actions-protocol.js": [
+      7744,
+      "51793b9e572f885d507fba0a7e6ccd9d83349f48f93c018ca2eff015d77b78e8"
+    ],
+    "shared/arcify-space-actions-ui.js": [
+      21219,
+      "a509aeba759a009bb7f2efde7bc1c5ebfdc0a63d5d5df9407fae8efbbf9d409c"
+    ],
+    "shared/arcify-space-actions.js": [
+      15310,
+      "66b2f8c5a9e25dc5d258dd359a6baaca49311174542786126318c2cbba90a0d4"
+    ],
+    "shared/arcify-split-actions-protocol.js": [
+      5608,
+      "481d673bd197ef6fcca09ca21b60e1cb953c9f89f26a0ca1f87b02699a75ac85"
+    ],
+    "shared/arcify-split-actions-ui.js": [
+      14479,
+      "5aa0deddbba9e8f0c9a3cf102f7d00e172d3f19adefd0b9ea309b460743ff069"
+    ],
+    "shared/arcify-split-actions.js": [
+      13330,
+      "b2fc7625db64139e2487d5a925609d8df6159bd84e29a6ece6c7f652f5b3e9f9"
+    ],
+    "shared/arcify-tab-actions-protocol.js": [
+      5855,
+      "339087d59aafaa018337c0b6c99defbb357273afb572c2943ca487567d7790e1"
+    ],
+    "shared/arcify-tab-actions-ui.js": [
+      14779,
+      "71e08793b84f796b9963e84679c4a68308cad8cf21a8cd651bc6320d853e1452"
+    ],
+    "shared/arcify-tab-actions.js": [
+      10166,
+      "e18a7c992760b8e6f3ea89f891e3f1fb4499e6ac3f405d31111cba9b1226aa08"
+    ],
+    "shared/arcify-transient-actions-protocol.js": [
+      2203,
+      "1ed9766c3718bf281aed52f84289a327bf91077c17986b7d10377bc134b71fb8"
+    ],
+    "shared/arcify-transient-actions-ui.js": [
+      6619,
+      "285b79f9adfe967a1547f01bcc2e09895b3ece3539ca943b349b6c1f0806b15a"
+    ],
+    "shared/arcify-transient-actions.js": [
+      11869,
+      "6c73ec89a399d9755c916cd029cdf889bf4070c2db72cedf86aa480b63041018"
+    ],
+    "shared/bridge-navigation-ui.js": [
+      489,
+      "0416fd41eef652d39cf898d548b4c6fc7fd84a1c914c403620e22f087df6d9b3"
+    ],
+    "shared/bridge-status-ui.js": [
+      4247,
+      "d7f4b1d696ab3b502c3cc09d2ab566930a5517f60e3efc22dc6197376bdd5a40"
+    ],
+    "shared/browser-page-url.js": [
+      1515,
+      "14fc3521936a3fba26f393eec4606b857f6c6482d2270fe86e9e5d09251cc38e"
+    ],
+    "shared/command-reference-data.js": [
+      4211,
+      "0c3f7c9fd11ed9ea0c840798ce3aa3c9ee8d5ccad063ac660922fa8bdc22754e"
+    ],
+    "shared/command-reference-navigation.js": [
+      1040,
+      "85925e369951940cd675935c18aef8d2b051cd7f3c30ca6b538700d3ba0c29c2"
+    ],
+    "shared/data-providers/arcify-bridge-provider.js": [
+      9022,
+      "b9f709572308ad74a7e994b0f5b570fe5160c355e8a28838520c7db807da0fd9"
+    ],
+    "shared/data-providers/arcify-provider.js": [
+      7630,
+      "a14ce5bcbcfe692d00cadded21f27086f50973b9df52c7df2bb218b0083f47a6"
+    ],
+    "shared/data-providers/autocomplete-provider.js": [
+      7249,
+      "5c1210c457917f826682a6d636159d7789d60d73da7a68b3b69671c33a939204"
+    ],
+    "shared/data-providers/background-data-provider.js": [
+      12717,
+      "7416c3678c688638da0035442f7af5e688f4fc01a830d440e2ddc34af048bd62"
+    ],
+    "shared/data-providers/base-data-provider.js": [
+      25319,
+      "efdedd97cb78326c92890d5e3a0a9fb6d9143d02a103f100061a6d42fe50192a"
+    ],
+    "shared/data-providers/saved-bookmark-provider.js": [
+      5707,
+      "3c29716a382d19d036414356e0b904d3d131f1b28ce8540199b389ce0bd4209a"
+    ],
+    "shared/favorite-witness-protocol.js": [
+      3721,
+      "8d2b43e0c928f3ad4a34492a1d9b0656d76572d8dc0789330cbe1440a47b6ab2"
+    ],
+    "shared/favorite-witness.js": [
+      4666,
+      "bc13d0c5082f21404c29a536b6bdeb5913ad4e53eecf7709469a41770de0f156"
+    ],
+    "shared/folder-actions-ui.js": [
+      14607,
+      "1ac8ea088c4328a64ec99d3869086987348f7668d50e6d773ac3585a700ec456"
+    ],
+    "shared/folder-search.js": [
+      4372,
+      "d09b050e1813bf2241af221cf94138057516f767b004c55f321f1a4617aecc51"
+    ],
+    "shared/fuse-search-service.js": [
+      2631,
+      "595961e34a0c4019db7c0b79851cd9bc2d6dd09ac37cd54fbf44f49cb92d4512"
+    ],
+    "shared/helper-source.js": [
+      4615,
+      "4534217254098431b4d43cf2680df45a4767d79b1fe9657ca5ad42fa092c1e78"
+    ],
+    "shared/little-arc-dimming-broker.js": [
+      8016,
+      "e7e76bd5fd4afb75168cae7ddb2918df29620b5c180c284a0d3b3cf3c7d0538b"
+    ],
+    "shared/little-arc-dimming-content.js": [
+      4290,
+      "5d97fb219fde2f0999af11ffd02bd9cdc3d86227baf73bcd53d1d8643b3b1cc8"
+    ],
+    "shared/little-arc-dimming-preferences.js": [
+      7498,
+      "37d37fc2c3beb670480e7193e8f70fa72f08b519bd01a1cea55ad4e6e02d5231"
+    ],
+    "shared/little-arc-dispatch-ledger.js": [
+      1518,
+      "ad21652d3f30b3b857661ffc96d2af76ba50e6db1c2013a928f182663239fefd"
+    ],
+    "shared/little-arc-header-broker.js": [
+      21746,
+      "865b5bd67cf52f1d754ababa930580b35be7c317097bc1f3497c3a3638f6fe99"
+    ],
+    "shared/little-arc-header-content.js": [
+      8811,
+      "a13cfbf283a27df6863a0e72edca84d633f0c6f4101bb04ae4b363c9d3a9899b"
+    ],
+    "shared/little-arc-header-frame.js": [
+      14702,
+      "c0bc43ff0cadcd25b8a39312f3963f8ad5817151bc2011518589e8e2011fb71a"
+    ],
+    "shared/little-arc-header-protocol.js": [
+      3795,
+      "53ec9ae62510be33a2e12d1baa103d498a5cf51b7d3d8ffb2c5c4cfcb2a3122c"
+    ],
+    "shared/little-arc-header.css": [
+      5182,
+      "55229d04103d9afe626b19ab50888b142ade44f365b72aca5751095ca6edac0e"
+    ],
+    "shared/live-tab-results.js": [
+      14967,
+      "b5a5c14c639061a15b2ca8e7b5957f9d521ab9f097173613bad7a964367c2835"
+    ],
+    "shared/message-client.js": [
+      8941,
+      "26c1ba035e54ee75b0f5d5428ea379fd1cfd694cd8f26b0b87c661236b79e54d"
+    ],
+    "shared/named-browser-pages.js": [
+      1277,
+      "24c1e6409cc630bdcb91bcc1e6efae976350a31b96e13c57175d23b8e562ad89"
+    ],
+    "shared/options-appearance.js": [
+      610,
+      "02bbc10ce02bb8b0c08e3ad36e08b3b97caa7f48d726c2186fe8390f8d54ba5c"
+    ],
+    "shared/overlay-receiver.js": [
+      4528,
+      "e645e43eb4c1ae5a44cbee41282ca48205a24c36666eb7e5e2633b7460ed4907"
+    ],
+    "shared/overlay-recovery.js": [
+      8038,
+      "3878e92d762e131a373f392edc091d4b28b8bb45b3ca9d6ecea7831b23d460a3"
+    ],
+    "shared/overlay-surface.js": [
+      5234,
+      "e22012cf70b4de24315bb76d07daaa0989f4fb694811b2990642b47be94b604e"
+    ],
+    "shared/peek-broker.js": [
+      13343,
+      "d19f3339cb570d4a14020c6166ff8a04f4d2bef76b1446cfc4a13d2902343f77"
+    ],
+    "shared/peek-content.js": [
+      23862,
+      "938a88fba624bc52e742729a86f0f29e400f7b6b50e1b8a1b17c2b14d5965cc7"
+    ],
+    "shared/peek-options.js": [
+      4014,
+      "a089e8555bb7cfc03fb71d6df13afe897bb4bf9af5e67d81eec659f5136cef54"
+    ],
+    "shared/peek-preview-broker.js": [
+      8789,
+      "0315cf7d79695da5f2762abeb08efed9ac4b34a9df02d44bfcc71d9012ff42f3"
+    ],
+    "shared/peek-preview-observer.js": [
+      3694,
+      "9cb38fc72f876499053b9310317d456e78792e0bf710f1bd2d12a2fd0db07a9e"
+    ],
+    "shared/peek-wrapper.js": [
+      3812,
+      "32de062c3e4d657c3d817615f72be0da43ea92818c8d3d5c2effc225b60b4bfb"
+    ],
+    "shared/popular-sites.js": [
+      7730,
+      "1728872edf976c06778d49aac3d736a5e1e85c7edd1e1cf9e28c387008a9c113"
+    ],
+    "shared/routed-open-source.js": [
+      5725,
+      "749e85daa7b8be7051c7ff3eacd86d1e67c38bff36f453da9858e3ddef24890a"
+    ],
+    "shared/scoring-constants.js": [
+      4782,
+      "cdc8ad193428e749d75ab9402b3c56e206d29b2edbfe1a9501c87e510f8793d0"
+    ],
+    "shared/search-engine.js": [
+      14056,
+      "8bb03a2089cb5e789d73d516c8efebdae7c09b7d4d504993cff0e7044bbc51ff"
+    ],
+    "shared/search-types.js": [
+      1976,
+      "aa97a63c44e08ef7c54a6679c68489fc7f1776780c081673c618eb68a621f99a"
+    ],
+    "shared/selection-manager.js": [
+      7181,
+      "8c676697c84de547693fe200a1bca7194c36866bb481f8f0289e1c82b67d5dc5"
+    ],
+    "shared/shared-component-logic.js": [
+      14284,
+      "e31ef4ad51763dc312ba6094c8bcc2d2bd0ee82d4d76a4efdfbb220dd35fe43c"
+    ],
+    "shared/space-focus-query.js": [
+      1388,
+      "241100ed2830f5149f9cf486fda25c77731badee628ca4aebdfe0ad78b80b604"
+    ],
+    "shared/space-theme-palette.js": [
+      2263,
+      "e14cfd31a488388199c56ef2edfa92d9ba280b7b8b3b12c3ed82a3c45f9a83a5"
+    ],
+    "shared/spotlight-settings-action.js": [
+      3539,
+      "bd1bd4e6f2ec689c19bc0215d6929c0d88a6c3d50bc642295360a6af7bce70cd"
+    ],
+    "shared/spotlight-styles.css": [
+      4764,
+      "812f914dcd9bfc9d99b7351805f50984d5f0ec8a552d87ceb74504ccc1eb0e64"
+    ],
+    "shared/startup-sidebar-suggestion.js": [
+      5797,
+      "d06a0a05fad741a037b449eb47daaab95ee2c25ee422a12964c1d63a52dc415b"
+    ],
+    "shared/styling.js": [
+      2062,
+      "9410e2ed3f1b6d730ae4a55d95148b7bc82141d652b70f258ef630d22f4de3e3"
+    ],
+    "shared/ui-utilities.js": [
+      21417,
+      "696e5f0553c9d38045751bfcc1236eb50d1ae2a3b6bd0da2affa5e64377525f4"
+    ],
+    "shared/website-name-extractor.js": [
+      3403,
+      "182dba92a8b4ffc5f49c8242271bde75c606b4b4bb3c44474cf820bf9c716269"
+    ]
+  },
+  "predecessorManifest": [
+    1782,
+    "62ae2c0d0e63c5567761339ef579ffb8fb0354cb1b416625df0da412fa03ad39"
+  ]
+}

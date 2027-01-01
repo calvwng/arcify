@@ -159,7 +159,7 @@ test('new job retains the exact existing runner, peer pin, readonly checkouts an
     assert.equal(selected, job('archive-reopen').replaceAll('archive-reopen', 'move-drag')
         .replace('Exercise Spotlight Archive exact entry reopening in an independent fresh profile',
             'Exercise tab menus, native Move and sticky New Tab drag in an independent fresh profile'));
-    assert.match(selected, /ref: c2df7ac0dabcf849c50ebc25b42e25d062fb6a7f/);
+    assert.match(selected, /ref: 2a4ac4bc9f23d0630b3ad164cb4f8f8329355fe4/);
     assert.match(selected, /ARCIFY_TEST_HEAD: \$\{\{ github.event.pull_request.head.sha \|\| github.sha \}\}/);
     assert.match(selected, /ref: \$\{\{ github.event.pull_request.head.sha \|\| github.sha \}\}/);
     assert.equal((selected.match(/persist-credentials: false/g) || []).length, 2);
