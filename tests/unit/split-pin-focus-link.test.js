@@ -4,7 +4,7 @@ import { Worker } from 'node:worker_threads';
 import { registerSplitPinMessages, runSplitPinAction, validSplitPinState, SPLIT_PINS_KEY, SPLIT_PIN_SESSION_KEY } from '../../split-pins.js';
 import { SpaceStore } from '../../space-store.js';
 import { registerSelectedRecoveryDiagnostics, SELECTED_RECOVERY_DIAGNOSTIC } from '../../selected-recovery-diagnostics.js';
-import { DURABLE_LAYOUT_KEY } from '../../durable-today-layout.js';
+import { DURABLE_LAYOUT_KEY, sealDurableLayout } from '../../durable-today-layout.js';
 import { LAYOUT_GUARD_COUNT_KEYS } from '../../durable-layout-diagnostics.js';
 import { FavoriteStore } from '../../favorite-store.js';
 import { createFavoriteContinuity } from '../../favorite-continuity.js';
@@ -1062,12 +1062,14 @@ function checkSplitUntouched(f) {
     f.effects.length = 0;
 }
 
-async function restartSavedSplit(active, { cold, lateSplit, deferred, automaticLayoutRestore } = {}) {
+async function restartSavedSplit(active, { cold, lateSplit, deferred, automaticLayoutRestore, twoPairs, coldTransform, syncGroups, threePairs, identicalTitles } = {}) {
     const old = restartBrowser();
     old.tabs.push({ ...old.tabs[0], id: 3, index: 2, splitViewId: -1, title: 'Neutral', url: 'https://neutral.test/' });
+    if (twoPairs) old.tabs.push(...old.tabs.slice(0,2).map((tab,i)=>({...tab,id:4+i,index:3+i,splitViewId:71,title:identicalTitles?tab.title:'Rival '+(i+1)})));
+    if(threePairs)old.tabs.push(...old.tabs.slice(0,2).map((tab,i)=>({...tab,id:6+i,index:5+i,splitViewId:72,url:'https://unrelated.test/'+i,title:tab.title})));
     for (const tab of old.tabs) Object.assign(tab, { active: tab.index === 0, status: 'complete', discarded: false });
     Object.assign(old.data, { spaceModelVersion: 2, tabGroupImportDismissed: true,
-        spaces: [{ ...old.store.spaces[0], name: 'Personal', color: 'blue', temporaryTabs: [1, 2, 3] }] });
+        spaces: [{ ...old.store.spaces[0], name: 'Personal', color: 'blue', temporaryTabs: old.tabs.map(t=>t.id) }] });
     Object.assign(old.session, { spaceSession: true, activeSpaces: { 10: 's' } });
     const first = installRestoreStores({ automaticLayoutRestore });
     const route = { type: 'splitPinAction', windowId: 10, spaceId: 's', bookmarkFolderId: 'root' };
@@ -1093,7 +1095,7 @@ async function restartSavedSplit(active, { cold, lateSplit, deferred, automaticL
         // The closing events must reach the old worker before the cold query.
         assert.equal(first.liveTabs.size, 0);
         assert.deepEqual(old.data.spaces[0].temporaryTabs, []);
-        assert.equal(old.data[DURABLE_LAYOUT_KEY].cohorts[0].placements.length, 3);
+        assert.equal(old.data[DURABLE_LAYOUT_KEY].cohorts[0].placements.length, strip.length);
         route.windowId = 20;
         for (const tab of strip) {
             tab.id += 100;
@@ -1101,6 +1103,7 @@ async function restartSavedSplit(active, { cold, lateSplit, deferred, automaticL
             if (lateSplit) tab.splitViewId = -1;
         }
         if (deferred) Object.assign(strip[1], { discarded: true, status: 'unloaded' });
+        await coldTransform?.(strip,old);
     }
 
     const f = restartBrowser();
@@ -1109,6 +1112,14 @@ async function restartSavedSplit(active, { cold, lateSplit, deferred, automaticL
     f.nodes.splice(0, f.nodes.length, ...structuredClone(old.nodes));
     Object.assign(f.data, structuredClone(old.data));
     if (!cold) Object.assign(f.session, structuredClone(old.session));
+    if(syncGroups){
+        await chrome.storage.sync.set({syncTabGroups:true});
+        // The real projector catches native errors. Record attempts rather
+        // than relying on unimplemented APIs or a swallowed failure.
+        for(const [obj,keys] of [[chrome.tabs,['group','ungroup','move']],[chrome.tabGroups,['update','move']]]){
+            for(const key of keys)obj[key]=async(...args)=>{f.effects.push(['native-'+key,args]);throw new Error('Unexpected native projection');};
+        }
+    }
     f.store = installRestoreStores({ automaticLayoutRestore });
     // Sidebar startup selects the Space with updateTab=false.
     await f.store.dispatch({ action: 'activate', windowId: route.windowId, spaceId: 's' });
@@ -1182,12 +1193,14 @@ for (const cold of [false, true]) for (const [active, label] of ['left', 'right'
         assert.deepEqual(splitPresentation.today.sort((a, b) => a.tabId - b.tabId),
             (cold ? ids : [3]).map(tabId => ({ tabId, active: tabId === ids[active] })));
         if (cold) {
-            // The ordinary layout checkpoint cannot restore native split members.
-            assert.ok(pair.every(id => f.store.layoutProvisional.has(id)));
+            // Ordinary same-Space layout proof can clear provisional Today
+            // placement, but can never identify the saved split automatically.
+            assert.ok(pair.every(id => !f.store.layoutProvisional.has(id)));
             const review = await f.action('activate', { deferFocusConfirmation: true });
             assert.equal(review.openReview, true);
-            assert.equal(review.unavailable, true);
-            assert.deepEqual(review.candidates, []);
+            assert.equal(review.unavailable, false);
+            assert.deepEqual(review.candidates.map(c=>c.entries.map(e=>e.tabId)), [pair]);
+            assert.deepEqual((await f.action('attachCandidates')).candidates.map(c=>c.entries.map(e=>e.tabId)), [pair]);
         }
         assert.deepEqual(f.tabs.filter(tab => tab.active).map(tab => tab.id), [ids[active]]);
         assert.deepEqual([f.tabs, f.nodes, f.data, f.session], before);
@@ -1211,15 +1224,24 @@ async function completeRestoredPane(f, afterChange) {
     assert.equal(observed.discarded, false);
 }
 
-test('a deferred restored pane completing does not settle disputed layout ownership', async () => {
+test('deferred restored pane must settle before complete same-Space recovery', async () => {
     const f = await restartSavedSplit(2, { cold: true, deferred: true });
+    assert.deepEqual((await f.action('attachCandidates')).candidates, []);
+    const originalOrder=[...f.store.spaces[0].temporaryTabs];
     await completeRestoredPane(f, async tab => {
         const review = await f.action('activate');
         assert.equal(review.openReview, true);
-        assert.equal(review.unavailable, true);
-        assert.deepEqual(review.candidates, []);
-        assert.equal(f.store.layoutProvisional.has(tab.id), true);
+        if(tab.status!=='complete') {
+            assert.equal(review.unavailable,true);
+            assert.deepEqual(review.candidates,[]);
+            assert.equal(f.store.layoutProvisional.has(tab.id),true);
+        }
     });
+    const review = await f.action('activate');
+    assert.equal(review.unavailable,false);
+    assert.deepEqual(review.candidates.map(c=>c.entries.map(e=>e.tabId)),[[101,102]]);
+    assert.deepEqual([...f.store.layoutProvisional],[]);
+    assert.deepEqual(f.store.spaces[0].temporaryTabs,originalOrder);
     assert.deepEqual(f.tabs.filter(t => t.active).map(t => t.id), [103]);
     checkSplitUntouched(f);
 });
@@ -1327,14 +1349,29 @@ for (const lateSplit of [false, true]) for (const disabled of [false, true]) {
         // Compare the same row in the same window after the deferred pane loads.
         await completeRestoredPane(f);
         checkSplitUntouched(f);
-        assert.deepEqual(f.store.layoutProvisional, provisional);
-        assert.deepEqual(await read(), result);
+        if(!disabled&&!lateSplit) {
+            assert.deepEqual(f.store.layoutProvisional,new Set());
+            const settled=await read();
+            assert.equal(settled.layoutReport.counts.pendingWindowLayouts,0);
+            assert.equal(settled.layoutReport.counts.pendingTodayPlacements,0);
+            assert.equal(settled.layoutReport.counts.readyBlockedByNativeSplit,0);
+        } else {
+            assert.deepEqual(f.store.layoutProvisional, provisional);
+            const expected=structuredClone(result);
+            // Settled coherent pairs would now pass the native-layout guard,
+            // but disabled automatic recovery must still leave the hold intact.
+            if(disabled)expected.layoutReport.counts.readyBlockedByNativeSplit=0;
+            assert.deepEqual(await read(),expected);
+            if(disabled)assert.deepEqual((await f.action('attachCandidates')).candidates,[]);
+        }
         assert.deepEqual(f.tabs.filter(tab => tab.active).map(tab => tab.id), [103]);
     });
 }
 
 test('selecting restored panes and returning to neutral cannot settle a disputed layout', async () => {
-    const f = await restartSavedSplit(2, { cold: true });
+    const f = await restartSavedSplit(2, { cold: true, coldTransform:strip=>{
+        strip.push(...strip.map(t=>({...t,id:t.id+1000,windowId:30,active:false})));
+    } });
     const original = structuredClone([f.tabs, f.nodes]);
     for (const selected of [101, 102, 103]) {
         for (const tab of f.tabs) tab.active = tab.id === selected;
@@ -1351,4 +1388,99 @@ test('selecting restored panes and returning to neutral cannot settle a disputed
         assert.deepEqual(f.effects, []);
     }
     assert.deepEqual([f.tabs, f.nodes], original);
+});
+
+test('cold full single-Space layout with identical-URL native rivals offers both explicit choices; no saved identity',async()=>{
+    const f=await restartSavedSplit(0,{cold:true,twoPairs:true});
+    const before=structuredClone([f.tabs,f.nodes,f.data,f.session]);
+    const view=await f.action('list');
+    for(const pin of view.pins){assert.deepEqual(pin.tabIds,[]);assert.equal(pin.focusLinkPresent,false);assert.equal(pin.releaseAllowed,false);}
+    assert.equal(view.linkedSplitIndicators,undefined);
+    assert.deepEqual([...f.store.layoutProvisional],[]);
+    assert.deepEqual((await f.action('attachCandidates')).candidates.map(c=>c.entries.map(e=>e.tabId)),[[101,102],[104,105]]);
+    const review=await f.action('activate');
+    assert.equal(review.openReview,true);assert.equal(review.unavailable,false);
+    assert.deepEqual(review.candidates.map(c=>c.entries.map(e=>e.tabId)),[[101,102],[104,105]]);
+    assert.deepEqual([f.tabs,f.nodes,f.data,f.session],before);assert.deepEqual(f.effects,[]);
+});
+for(const [label,mutate] of [
+    ['partial pair',strip=>{strip[1].splitViewId=-1;}],
+    ['grouped pair',strip=>{strip[0].groupId=3;strip[1].groupId=3;}],
+    ['unsettled member',strip=>{strip[1].status='loading';}],
+    ['pending navigation',strip=>{strip[1].pendingUrl='https://else.test/';}],
+    ['extra same-window tab',strip=>{strip.push({...strip[2],id:106,index:5,url:'https://unrelated.test/',active:false});}],
+    ['rival partial window',strip=>{strip.push({...strip[0],id:200,windowId:30,splitViewId:-1,active:false});}],
+    ['missing member',strip=>{strip.splice(1,1);}],
+])test('coherent cold split layout refuses '+label,async()=>{
+    const f=await restartSavedSplit(0,{cold:true,twoPairs:true,coldTransform:mutate});
+    const before=structuredClone([f.tabs,f.nodes,f.data,f.session]);
+    assert.ok(f.store.layoutPending.size);
+    assert.ok(f.store.layoutProvisional.has(101));
+    const view=await f.action('list');assert.ok(view.pins.every(p=>p.tabIds.length===0&&!p.focusLinkPresent&&!p.releaseAllowed));
+    assert.deepEqual((await f.action('attachCandidates')).candidates,[]);
+    assert.deepEqual([f.tabs,f.nodes,f.data,f.session],before);assert.deepEqual(f.effects,[]);
+});
+
+for(const [choice,ids] of [[0,[101,102]],[1,[104,105]]])test('coherent cold layout Focus existing uses only the explicitly selected native pair '+choice,async()=>{
+    const f=await restartSavedSplit(2,{cold:true,twoPairs:true});
+    const before=structuredClone([f.tabs,f.nodes,f.data,f.store.spaces,f.session[SPLIT_PIN_SESSION_KEY]]);
+    const review=await f.action('activate',{deferFocusConfirmation:true});
+    assert.equal(review.openReview,true);assert.equal(review.unavailable,false);
+    assert.deepEqual(review.candidates[choice].entries.map(e=>e.tabId),ids);
+    const update=chrome.tabs.update;
+    chrome.tabs.update=async(id,attrs)=>{
+        assert.deepEqual(attrs,{active:true});assert.equal(id,ids[0]);
+        for(const tab of f.tabs)tab.active=false;
+        return update(id,attrs);
+    };
+    const selected=await f.action('focusExisting',{deferFocusConfirmation:true,candidateToken:review.candidates[choice].candidateToken});
+    assert.equal(selected.focused,true);assert.deepEqual(selected.tabIds,ids);
+    assert.deepEqual(f.tabs.filter(t=>t.active).map(t=>t.id),[ids[0]]);
+    assert.deepEqual(f.tabs.map(t=>({...t,active:undefined})),before[0].map(t=>({...t,active:undefined})));
+    assert.deepEqual([f.nodes,f.data,f.store.spaces,f.session[SPLIT_PIN_SESSION_KEY]],before.slice(1));
+    const link=f.session[SPLIT_PIN_FOCUS_LINKS_KEY]['20:'+f.bookmarkId];
+    assert.equal(link.phase,'linked');assert.deepEqual(link.entries.map(e=>e.tabId),ids);
+    assert.deepEqual(f.effects.filter(([op])=>op!=='write'),[['update',ids[0],{active:true}]]);
+    assert.ok(f.effects.filter(([op])=>op==='write').every(([,keys])=>keys.length===1&&keys[0]===SPLIT_PIN_FOCUS_LINKS_KEY));
+    const view=await f.action('list');assert.deepEqual(view.pins.find(p=>p.bookmarkId===f.bookmarkId).tabIds,[]);
+    assert.deepEqual(view.pins.find(p=>p.bookmarkId==='another').tabIds,[]);
+});
+test('coherent recovery refuses mixed historical Space placement even when native twins look identical',async()=>{
+    const f=await restartSavedSplit(0,{cold:true,twoPairs:true,coldTransform:async(_strip,old)=>{
+        const ledger=old.data[DURABLE_LAYOUT_KEY],cohorts=structuredClone(ledger.cohorts);
+        old.data.spaces.push({id:'other',name:'Other',bookmarkFolderId:'other-root',color:'blue',temporaryTabs:[],spaceBookmarks:[]});
+        old.nodes.push({id:'other-root',title:'Other',parentId:'arc'});
+        Object.assign(cohorts[0].placements.at(-1),{spaceId:'other',bookmarkFolderId:'other-root'});
+        old.data[DURABLE_LAYOUT_KEY]=await sealDurableLayout(ledger.revision,cohorts,ledger.snapshotProof);
+    }});
+    assert.ok(f.store.layoutPending.size);assert.ok(f.store.layoutProvisional.has(101));
+    const before=structuredClone([f.tabs,f.nodes,f.data,f.session]);
+    assert.deepEqual((await f.action('attachCandidates')).candidates,[]);
+    assert.deepEqual([f.tabs,f.nodes,f.data,f.session],before);
+    assert.deepEqual(f.effects,[]);
+});
+
+test('coherent cold layout does not group or split native panes when group sync is enabled',async()=>{
+    const f=await restartSavedSplit(0,{cold:true,twoPairs:true,syncGroups:true});
+    assert.ok(f.tabs.every(t=>t.groupId===-1));
+    assert.deepEqual(f.session.spaceGroupSplitDeferrals,[{spaceId:'s',windowId:20,reason:'native-split'}]);
+    assert.deepEqual(f.tabs.filter(t=>t.splitViewId>=0).map(t=>[t.id,t.splitViewId]),[[101,70],[102,70],[104,71],[105,71]]);
+    assert.deepEqual((await f.action('attachCandidates')).candidates.map(c=>c.entries.map(e=>e.tabId)),[[101,102],[104,105]]);
+    assert.deepEqual(f.effects,[]);
+});
+
+test('coherent cold same-title same-address rivals remain undecided; manual Attach is not recipe-filtered',async()=>{
+    const f=await restartSavedSplit(2,{cold:true,twoPairs:true,threePairs:true,identicalTitles:true});
+    const before=structuredClone([f.tabs,f.nodes,f.data,f.session,f.store.spaces]);
+    const attach=await f.action('attachCandidates');
+    assert.deepEqual(attach.candidates.map(c=>c.entries.map(e=>e.tabId)),[[101,102],[104,105],[106,107]]);
+    assert.deepEqual(attach.candidates[0].entries.map(e=>[e.title,e.url]),attach.candidates[1].entries.map(e=>[e.title,e.url]));
+    const review=await f.action('activate');
+    assert.equal(review.openReview,true);assert.equal(review.unavailable,false);
+    assert.deepEqual(review.candidates.map(c=>c.entries.map(e=>e.tabId)),[[101,102],[104,105]]);
+    assert.equal(new Set(review.candidates.map(c=>c.candidateToken)).size,2);
+    // Cancel/no chosen token: neither review path may mutate native tabs or
+    // ownership, write a strong/advisory link, or choose a twin by itself.
+    assert.deepEqual([f.tabs,f.nodes,f.data,f.session,f.store.spaces],before);
+    assert.deepEqual(f.effects,[]);
 });

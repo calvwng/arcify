@@ -31,6 +31,8 @@ export function createRecoveryObserver(store, api = chrome, { now = Date.now, mo
             pendingCreations: [...(store.pendingCreations || [])], archivePending: [...(store.archiveStore?.pendingCreatedIds || [])],
             durableLayout: store.durableLayout || null, layoutPending: [...(store.layoutPending || [])],
             ...(layoutDetails ? { automaticLayoutRestore: store.automaticLayoutRestore !== false,
+                layoutObservedCreations: [...(store.layoutObservedCreations?.keys() || [])],
+                pinReplacementPending: Boolean(store.pendingPinReplacements?.size || store.unconfirmedPinReplacements?.size),
                 explicitToday: [...(store.explicitToday || [])], explicitTodayEpoch: store.explicitTodayEpoch || null,
                 explicitTodayEpochs: store.explicitTodayEpochs || null,
                 favoriteRecovery: { active: store.favoriteStore?.recovery?.active === true,
@@ -60,7 +62,8 @@ export function createRecoveryObserver(store, api = chrome, { now = Date.now, mo
             api.storage.sync?.get ? api.storage.sync.get('syncTabGroups') : Promise.resolve(null)
         ]);
         const decorate = tab => ({ ...tab, knownTransient: store.transientWindows?.isKnownExcluded?.(tab) === true,
-            ...(layoutDetails ? {knownGlobal: Boolean(store.isGlobalTab?.(tab)), knownGlobalId: Boolean(store.isGlobalTab?.(tab.id)), effectiveTransient: Boolean(store.isTransientTab?.(tab))} : {}) });
+            ...(layoutDetails ? {knownGlobal: Boolean(store.isGlobalTab?.(tab)), knownGlobalId: Boolean(store.isGlobalTab?.(tab.id)), effectiveTransient: Boolean(store.isTransientTab?.(tab)),
+            favoriteRecoveryProtected: Boolean(store.favoriteStore?.recovery?.protects?.(tab))} : {}) });
         const layoutChecks = layoutDetails ? { currentEpochs: await explicitTodayEpochs(store, api), bookmarkRoots: await bookmarkRoots(),
             tabs: array(tabs).filter(tab=>tab.incognito===false).map(decorate),
             windows: array(windows).filter(w=>w.incognito===false).map(({id,type,incognito})=>({id,type,incognito})) } : null;
