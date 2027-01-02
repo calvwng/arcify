@@ -2593,6 +2593,49 @@ select:focus-visible,
 .split-pin-recovery-dialog p, .split-pin-recovery-dialog button { overflow-wrap: anywhere; }
 .split-pin-recovery-dialog button { display: block; margin: 8px 0; max-width: 100%; }
 
+/* The explicit open-pair chooser uses bounded cards, not a concatenated string.
+   Its exact tab/position witnesses remain visible even at narrow sidebar widths. */
+.split-pin-attach-dialog {
+    box-sizing: border-box;
+    width: min(440px, calc(100vw - 16px));
+    max-width: none;
+    max-height: calc(100vh - 16px);
+    margin: auto;
+    padding: 12px;
+    border: 1px solid var(--sidebar-border-color, #777);
+    background: var(--theme-panel-bg, #f6f7fb);
+    color: var(--theme-panel-text, #24262d);
+    font: inherit;
+}
+.split-pin-attach-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.split-pin-attach-dialog h2 { font-size: 16px; margin: 0 0 8px; overflow-wrap: anywhere; }
+.split-pin-attach-dialog > p { font-size: 12px; line-height: 1.4; margin: 0 0 8px; }
+.split-pin-attach-dialog > [role="status"]:empty { margin: 0; }
+.split-pin-attach-dialog .split-pin-choice-list { min-width: 0; border: 0; padding: 0; margin: 10px 0; }
+.split-pin-choice-list legend { font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+.split-pin-choice-card { border: 1px solid var(--sidebar-border-color, #777); border-radius: 8px; padding: 8px; margin: 0 0 6px; }
+.split-pin-choice-option { display: flex; align-items: start; gap: 8px; min-width: 0; }
+label.split-pin-choice-option { cursor: pointer; }
+.split-pin-choice-option > input { flex: none; margin-top: 3px; }
+.split-pin-choice-summary { flex: 1; min-width: 0; display: grid; gap: 6px; }
+.split-pin-choice-summary > strong { font-size: 12px; }
+.split-pin-choice-pane { display: grid; min-width: 0; gap: 1px; line-height: 1.3; }
+.split-pin-choice-identity { color: inherit; font-size: 11px; overflow-wrap: anywhere; }
+.split-pin-choice-title { font-size: 12px; font-weight: 600; }
+.split-pin-choice-url { font-size: 11px; }
+.split-pin-choice-title, .split-pin-choice-url { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.split-pin-choice-details { margin-top: 6px; font-size: 11px; }
+.split-pin-choice-details > summary { cursor: pointer; width: fit-content; max-width: 100%; overflow-wrap: anywhere; }
+.split-pin-choice-details p { display: grid; gap: 2px; margin-top: 6px; line-height: 1.3; overflow-wrap: anywhere; user-select: text; }
+.split-pin-choice-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.split-pin-attach-dialog .split-pin-choice-actions button {
+    margin: 0; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--theme-panel-muted, #555);
+    background: var(--theme-input-bg, #fff); color: inherit; font: inherit; cursor: pointer;
+}
+.split-pin-attach-dialog .split-pin-choice-actions button:disabled { opacity: .55; cursor: default; }
+.split-pin-attach-dialog :focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+
+
 /* Bottom Space switcher: every chip owns its tint; the strip and + keep theirs. */
 :root[data-theme] #spaceSwitcher.space-switcher button[data-space-id] {
     background: var(--space-chip-bg, var(--sidebar-secondary-bg));

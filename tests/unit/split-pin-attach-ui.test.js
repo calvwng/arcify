@@ -139,3 +139,32 @@ for (const phase of ['request', 'refresh']) {
     });
   }
 }
+
+test('compact chooser keeps same-address pair witnesses visible and full text available without selecting a radio',async()=>{
+ const f=fixture(),route={...f.context,bookmarkId:'pin'};
+ const title='<img src=x onerror=alert(1)> '+ 'Long title '.repeat(30);
+ const url='https://same.test/'+ 'very-long-address'.repeat(30);
+ const entries=[{tabId:1987654321,index:2,title,url},{tabId:1987654322,index:3,title:'',url}];
+ const candidates=[{candidateToken:'a',entries},{candidateToken:'b',entries:entries.map(e=>({...e,tabId:e.tabId+4,index:e.index+2}))}];
+ await f.ui.open('pin',{route,result:{candidates,openNewToken:'new'},current:()=>true,done:()=>{}});
+ const cards=[...f.document.querySelectorAll('.split-pin-choice-card')];
+ const radios=[...f.document.querySelectorAll('input[type=radio]')];
+ const confirm=f.button('Focus existing');
+ assert.equal(cards.length,2);assert.ok(radios.every(r=>!r.checked));assert.equal(confirm.disabled,true);
+ assert.deepEqual(cards.map(c=>[...c.querySelectorAll('.split-pin-choice-identity')].map(n=>n.textContent)),
+  [['Tab 1987654321 · position 3','Tab 1987654322 · position 4'],['Tab 1987654325 · position 5','Tab 1987654326 · position 6']]);
+ for(const [index,card] of cards.entries()){
+  const details=card.querySelector('details');
+  assert.equal(details.parentElement,card);assert.equal(details.hasAttribute('open'),false);
+  assert.equal(details.querySelector('summary').getAttribute('aria-label'),'Full titles and URLs for pair '+(index+1));
+  assert.equal(card.querySelector('.split-pin-choice-title').textContent,title);
+  assert.equal(card.querySelector('.split-pin-choice-url').textContent,url);
+  assert.equal(card.querySelectorAll('.split-pin-choice-url').length,1,'URL fallback is not duplicated');
+  assert.equal(details.querySelectorAll('p').length,2);
+  assert.ok(details.textContent.includes(title));assert.ok(details.textContent.includes(url));
+  assert.equal(card.querySelector('img'),null,'untrusted text stays literal');
+  details.querySelector('summary').click();assert.equal(confirm.disabled,true);assert.ok(radios.every(r=>!r.checked));assert.equal(f.calls.length,0);
+ }
+ radios[1].dispatchEvent(new f.window.Event('change'));confirm.click();confirm.click();await settle();
+ assert.deepEqual(f.calls,[{type:'splitPinAction',action:'focusExisting',...route,candidateToken:'b',deferFocusConfirmation:true}]);
+});

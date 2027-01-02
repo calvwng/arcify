@@ -21,7 +21,7 @@ export function createSplitPinAttachUI({document,sendRequest,context,refresh,sho
         try {
             const result = review ? review.result : await request('attachCandidates');
             if (!isCurrent()) return;
-            dialog = document.createElement('dialog'); dialog.className = 'split-pin-recovery-dialog';
+            dialog = document.createElement('dialog'); dialog.className = 'split-pin-recovery-dialog split-pin-attach-dialog';
             const title = document.createElement('h2'); title.textContent = review ? 'Open saved Split View' : 'Attach open Split View'; title.id = 'splitPinAttachTitle'; dialog.setAttribute('aria-labelledby',title.id); dialog.append(title);
             const help = document.createElement('p'); help.textContent = review ? 'A similar Split View may already be open. Focus an existing pair without moving its tabs from Today, or open two new tabs from the saved pin.' : 'Choose the exact current pair for focus only. This does not prove restored identity. Both panes stay in Today; saved reopening URLs stay unchanged. No tabs will open or move.'; help.id = 'splitPinAttachHelp'; dialog.setAttribute('aria-describedby',help.id); dialog.append(help);
             const status = document.createElement('p'); status.setAttribute('role','status'); dialog.append(status);
@@ -74,29 +74,64 @@ export function createSplitPinAttachUI({document,sendRequest,context,refresh,sho
                         : message + ' The sidebar could not refresh. Reopen it to check the result. Nothing was retried.');
                 } finally { busy = false; }
             };
-            const direct = review && result.candidates?.length === 1;
-            for (const candidate of result.candidates || []) {
-                if (direct) {
-                    const text = document.createElement('p'); text.id = 'splitFocusPairDescription';
-                    text.textContent = candidate.entries.map(t => `Tab ${t.tabId} · ${t.title || t.url} · ${t.url} · position ${t.index + 1}`).join(' + ');
-                    dialog.append(text); confirm.setAttribute('aria-describedby',text.id); selected = candidate.candidateToken; confirm.disabled = false;
-                    continue;
-                }
-                const label = document.createElement('label'), radio = document.createElement('input'); radio.type = 'radio'; radio.name = 'splitFocusPair'; radio.value = candidate.candidateToken;
-                radio.addEventListener('change',() => { selected = candidate.candidateToken; confirm.disabled = false; }); controls.push(radio);
-                label.append(radio,document.createTextNode(candidate.entries.map(t => `Tab ${t.tabId} · ${t.title || t.url} · ${t.url} · position ${t.index + 1}`).join(' + '))); dialog.append(label);
+            const candidates = result.candidates || [];
+            const direct = review && candidates.length === 1;
+            // Keep every exact ID and position visible. Long title/address text can
+            // fit one line in the compact card, with a separate keyboard-operable
+            // disclosure for the complete values. Disclosure never selects a pair.
+            const list = document.createElement(direct ? 'div' : 'fieldset');
+            list.className = 'split-pin-choice-list';
+            if (!direct && candidates.length) {
+                const legend = document.createElement('legend'); legend.textContent = 'Choose an open pair'; list.append(legend);
             }
-            confirm.addEventListener('click',() => { if (selected) void submit(review ? 'focusExisting' : 'attach',selected); }); dialog.append(confirm);
+            if (candidates.length) dialog.append(list);
+            for (const [index,candidate] of candidates.entries()) {
+                const card = document.createElement('div'); card.className = 'split-pin-choice-card';
+                const label = document.createElement(direct ? 'div' : 'label'); label.className = 'split-pin-choice-option';
+                const summary = document.createElement('span'); summary.className = 'split-pin-choice-summary';
+                const heading = document.createElement('strong'); heading.textContent = `Pair ${index + 1}`; summary.append(heading);
+                const details = document.createElement('details'); details.className = 'split-pin-choice-details';
+                const disclosure = document.createElement('summary'); disclosure.textContent = 'Full titles and URLs'; disclosure.setAttribute('aria-label', `Full titles and URLs for pair ${index + 1}`); details.append(disclosure);
+                for (const t of candidate.entries) {
+                    const row = document.createElement('span'); row.className = 'split-pin-choice-pane';
+                    const identity = document.createElement('small'); identity.className = 'split-pin-choice-identity'; identity.textContent = `Tab ${t.tabId} · position ${t.index + 1}`;
+                    const title = document.createElement('span'); title.className = 'split-pin-choice-title'; title.textContent = t.title || t.url; title.title = title.textContent;
+                    row.append(identity,title);
+                    if (t.title && t.title !== t.url) {
+                        const url = document.createElement('small'); url.className = 'split-pin-choice-url'; url.textContent = t.url; url.title = t.url; row.append(url);
+                    }
+                    summary.append(row);
+                    const full = document.createElement('p');
+                    const fullIdentity = document.createElement('strong'); fullIdentity.textContent = identity.textContent;
+                    const fullTitle = document.createElement('span'); fullTitle.textContent = title.textContent;
+                    full.append(fullIdentity,fullTitle);
+                    if (t.title && t.title !== t.url) {
+                        const fullUrl = document.createElement('span'); fullUrl.textContent = t.url; full.append(fullUrl);
+                    }
+                    details.append(full);
+                }
+                if (direct) {
+                    summary.id = 'splitFocusPairDescription';
+                    confirm.setAttribute('aria-describedby',summary.id); selected = candidate.candidateToken; confirm.disabled = false;
+                } else {
+                    const radio = document.createElement('input'); radio.type = 'radio'; radio.name = 'splitFocusPair'; radio.value = candidate.candidateToken;
+                    radio.addEventListener('change',() => { selected = candidate.candidateToken; confirm.disabled = false; }); controls.push(radio);
+                    label.append(radio);
+                }
+                label.append(summary); card.append(label,details); list.append(card);
+            }
+            const actions = document.createElement('div'); actions.className = 'split-pin-choice-actions';
+            confirm.addEventListener('click',() => { if (selected) void submit(review ? 'focusExisting' : 'attach',selected); }); actions.append(confirm);
             if (review) {
                 const fresh = document.createElement('button'); fresh.type = 'button'; fresh.dataset.action = 'openNewSplit'; fresh.textContent = 'Open new'; controls.push(fresh);
-                fresh.addEventListener('click',() => void submit('openNew',result.openNewToken)); dialog.append(fresh);
+                fresh.addEventListener('click',() => void submit('openNew',result.openNewToken)); actions.append(fresh);
             }
             if (result.unlinkToken) {
                 const note = document.createElement('p'); note.textContent = 'Removing the link keeps existing panes. The next pin click will check for an existing pair before opening new tabs.'; dialog.append(note);
                 const unlink = document.createElement('button'); unlink.type = 'button'; unlink.textContent = 'Remove link; keep panes'; controls.push(unlink);
-                unlink.addEventListener('click',() => void submit('unlinkFocus',result.unlinkToken)); dialog.append(unlink);
+                unlink.addEventListener('click',() => void submit('unlinkFocus',result.unlinkToken)); actions.append(unlink);
             }
-            const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = 'Cancel'; if (review) cancel.autofocus = true; cancel.addEventListener('click',close); dialog.append(cancel);
+            const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = 'Cancel'; if (review) cancel.autofocus = true; cancel.addEventListener('click',close); actions.append(cancel); dialog.append(actions);
             dialog.addEventListener('cancel',e => { e.preventDefault(); close(); }); document.body.append(dialog); dialog.showModal();
         } catch (error) { if (ownsFeedback(openingScope)) showStatus(error.message); }
         finally { busy = false; }
