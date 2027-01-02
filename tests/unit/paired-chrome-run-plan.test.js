@@ -523,7 +523,23 @@ function originalNativeMenuWatchBytes(text) {
     return text;
 }
 
+function originalCoherentRecoveryWatchBytes(workflow) {
+    const anchor = "      - 'tests/unit/today-*.test.js'\n";
+    const paths = ['durable-today-layout.js', 'durable-layout-diagnostics.js',
+        'recovery-observation.js', 'tests/unit/coherent-split-layout-recovery.test.js',
+        'tests/unit/split-pin-focus-link.test.js'];
+    const lines = paths.map(path => "      - '" + path + "'\n");
+    for (const line of lines) {
+        assert.equal(workflow.split(line).length - 1, 1, 'Exactly one reviewed coherent recovery watch path');
+        assert(workflow.indexOf(line) < workflow.indexOf('jobs:'), 'Recovery watch paths belong only to the trigger header');
+    }
+    const block = anchor + lines.join('');
+    assert(workflow.includes(block), 'Coherent recovery watch paths retain their exact reviewed position');
+    return workflow.replace(block, anchor);
+}
+
 function assertOriginalWorkflowReceipts(workflow) {
+    workflow = originalCoherentRecoveryWatchBytes(workflow);
     workflow = workflow.replace('    branches: [main, integration/four-priority-workstreams]\n', '    branches: [main]\n');
     const jobs = [...workflow.matchAll(/^  ([a-z-]+):\n(?=    runs-on:)([\s\S]*?)(?=^  (?:[a-z-]+:|#)|$(?![\s\S]))/gm)];
     const receipts = [
@@ -758,4 +774,21 @@ test('the reviewed saved-Split watch block is required exactly once and in its o
     const movedWithinHeader = workflow.replace(block, '').replace("      - 'native-split-safety.js'\n", block + "      - 'native-split-safety.js'\n");
     assert.throws(() => originalSavedSplitWatchBytes(movedWithinHeader), /order and insertion point/);
     assert.throws(() => assertOriginalWorkflowReceipts(workflow.replace(block, block + "      - 'unreviewed.js'\n")), /Expected values/);
+});
+
+test('coherent recovery watch paths cannot be omitted, duplicated, reordered or moved', () => {
+    const paths = ['durable-today-layout.js', 'durable-layout-diagnostics.js',
+        'recovery-observation.js', 'tests/unit/coherent-split-layout-recovery.test.js',
+        'tests/unit/split-pin-focus-link.test.js'];
+    const lines = paths.map(path => "      - '" + path + "'\n");
+    const block = lines.join('');
+    assert(workflow.includes(block));
+    for (const changed of [
+        workflow.replace(lines[0], ''),
+        workflow.replace(lines[1], lines[1] + lines[1]),
+        workflow.replace(block, lines.slice().reverse().join('')),
+        workflow.replace(block, '').replace('jobs:\n', 'jobs:\n' + block),
+        workflow.replace(block, '').replace("      - 'native-split-safety.js'\n", block + "      - 'native-split-safety.js'\n")
+    ]) assert.throws(() => originalCoherentRecoveryWatchBytes(changed));
+    assert.throws(() => assertOriginalWorkflowReceipts(workflow.replace(block, block + "      - 'unreviewed.js'\n")));
 });

@@ -14,6 +14,7 @@ import {CHROME_EXECUTABLE,inspectInstalledChromeRuntime,inspectChromeProcessRunt
 import {waitForExactRestartRegistry} from './packaged-layout-exhaustion-registry.mjs';
 import {reloadPackagedExtensionForPersistence,assertPersistentSetupBeforeScenario} from './packaged-layout-exhaustion-registration.mjs';
 import {snapshotChromeLaunchOptions,restartObservedBrowser} from './paired-chrome-browser-restart.mjs';
+import {writeObservedSyntheticSeed,readSyntheticSeedObservation} from './packaged-layout-seed-observation.mjs';
 assert.equal(process.env.GITHUB_ACTIONS,'true','Only an owned GitHub-hosted disposable runner may execute this fixture');
 assert.equal(process.env.CI,'true');assert.notEqual(process.getuid?.(),0,'Do not disable sandbox for root');
 validateNamespaceLaunchEnvironment(process.env,process.getuid());
@@ -111,10 +112,18 @@ try{
  // terminal evidence is injected; production Move and onRemoved must author them.
  const historyId='synthetic-pending-history',history={id:historyId,signature:[...selected.map(t=>({index:t.index,url:t.url,pinned:false})),{index:Math.max(...selected.map(t=>t.index))+1,url:base+'/missing-historical-anchor',pinned:false}],placements:selected.map((t,i)=>({index:t.index,spaceId:setup.sourceId,bookmarkFolderId:observed.spaces.find(s=>s.id===setup.sourceId).bookmarkFolderId,order:i})),binding:null,overrides:[]};
  const seed=await sealDurableLayout(1,[history]);assert(await readDurableLayout(seed));
- await control.evaluate(seed=>chrome.storage.local.set({spaceDurableTodayLayout:seed}),seed);
- const workerTarget=await browser.waitForTarget(t=>t.type()==='service_worker'&&t.url()===`chrome-extension://${extensionId}/background.js`);const worker=await workerTarget.worker();await worker.close();
- await poll(async()=>browser.targets().includes(workerTarget),present=>!present,'old synthetic worker exit');
- const seeded=await observe();assert(await readDurableLayout(seeded.ledger));const seededHistory=seeded.ledger.cohorts.find(c=>c.id===historyId);assert(seededHistory,'Synthetic pending input was lost before Move');assert.deepEqual({...seededHistory,overrides:[]},history,'Synthetic historical input must retain signature, placements and unbound identity before Move');receipt.seedObserved=seededHistory;receipt.checks.push('seeded pending historical precondition observed after real worker restart');await move(setup.ids,target.id);
+ const seedBoundaries={beforeWrite:Date.now()};let seeded,seededHistory;
+ try{
+  await control.evaluate(writeObservedSyntheticSeed,{seed,historyId});seedBoundaries.writeReturned=Date.now();
+  const workerTarget=await browser.waitForTarget(t=>t.type()==='service_worker'&&t.url()===`chrome-extension://${extensionId}/background.js`);const worker=await workerTarget.worker();seedBoundaries.beforeClose=Date.now();await worker.close();seedBoundaries.closeReturned=Date.now();
+  await poll(async()=>browser.targets().includes(workerTarget),present=>!present,'old synthetic worker exit');seedBoundaries.oldExited=Date.now();
+  seedBoundaries.beforeObserve=Date.now();seeded=await observe();seedBoundaries.observeReturned=Date.now();assert(await readDurableLayout(seeded.ledger));seededHistory=seeded.ledger.cohorts.find(c=>c.id===historyId);assert(seededHistory,'Synthetic pending input was lost before Move');assert.deepEqual({...seededHistory,overrides:[]},history,'Synthetic historical input must retain signature, placements and unbound identity before Move');
+ }catch(error){
+  receipt.seedFailure={boundaries:seedBoundaries,observed:seeded?.ledger?{version:seeded.ledger.version,revision:seeded.ledger.revision,fingerprint:seeded.ledger.fingerprint,cohortCount:Array.isArray(seeded.ledger.cohorts)?seeded.ledger.cohorts.length:null,hasSeed:Array.isArray(seeded.ledger.cohorts)&&seeded.ledger.cohorts.some(c=>c?.id===historyId)}:null};
+  try{receipt.seedFailure.observation=await control.evaluate(readSyntheticSeedObservation);}catch(readError){receipt.seedFailure.observationError=readError.name;}
+  throw error;
+ }
+ receipt.seedObserved=seededHistory;receipt.checks.push('seeded pending historical precondition observed after real worker restart');await move(setup.ids,target.id);
  observed=await poll(observe,o=>o.ledger?.cohorts.some(c=>c.contextSubset&&c.placements.length===1&&c.binding?.tabIds.length===1&&c.binding.tabIds.every(id=>setup.ids.includes(id))),'production chosen subset');
  const chosen=observed.ledger.cohorts.find(c=>c.contextSubset&&c.binding?.tabIds.length===1&&c.binding.tabIds.every(id=>setup.ids.includes(id))),before=observed.ledger,beforeSnapshot=observed.snapshot,beforeClose=observed;
  assert.equal(observed.spaces.find(s=>s.id===target.id).temporaryTabs.filter(id=>setup.ids.includes(id)).length,1);receipt.checks.push('real Move produced exact one-slot subset');
