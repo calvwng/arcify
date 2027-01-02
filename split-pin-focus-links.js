@@ -121,9 +121,28 @@ export function conflictsWithFocusLink(links, tabIds, key) {
     return Object.entries(links).some(([otherKey, other]) => otherKey === key || !valid(other,otherKey) ||
         other.entries.some(entry => tabIds.includes(entry.tabId)));
 }
+// The old same-key strong receipt can remain after both native panes close.
+// It is harmless for display ONLY when its exact versioned target is unchanged,
+// both IDs are absent throughout a complete current native census, and the
+// window observation agrees with that census. Never delete or adopt a receipt.
+function absentSameKeyDisplayWitness({request,target,witness,witnesses,key,observedTabs,globalTabs}) {
+    if (witness.version !== 2 || !same(Object.keys(witness).sort(),
+        ['bookmarkId','spaceId','splitViewId','tabIds','target','version','windowId']) ||
+        witness.windowId !== request.windowId || witness.spaceId !== request.spaceId || witness.bookmarkId !== request.bookmarkId ||
+        !same(witness.target,{pin:target.pin,recipe:target.recipe,bookmarkFolderId:target.space.bookmarkFolderId}) ||
+        !witness.tabIds.every(id=>Number.isSafeInteger(id)&&id>0) ||
+        !Array.isArray(observedTabs) || !Array.isArray(globalTabs) || !globalTabs.length ||
+        !globalTabs.every(tab=>object(tab)&&Number.isSafeInteger(tab.id)&&tab.id>0&&Number.isSafeInteger(tab.windowId)&&tab.windowId>0) ||
+        new Set(globalTabs.map(t=>t.id)).size!==globalTabs.length) return false;
+    const current = globalTabs.filter(t=>t.windowId===request.windowId).sort((a,b)=>a.index-b.index);
+    if (!same(current,[...observedTabs].sort((a,b)=>a.index-b.index)) ||
+        witness.tabIds.some(id=>globalTabs.some(t=>t.id===id))) return false;
+    return !Object.entries(witnesses).some(([otherKey,other])=>otherKey!==key&&
+        (!Array.isArray(other?.tabIds)||other.tabIds.some(id=>witness.tabIds.includes(id))));
+}
 // Display only. The list's native and receipt observation is never an action
 // witness. If another record might claim either pane, omit the indicator.
-export function linkedSplitIndicatorFromSnapshot({request, target, links, witnesses, exactPair, isTransient}) {
+export function linkedSplitIndicatorFromSnapshot({request, target, links, witnesses, exactPair, isTransient, observedTabs, globalTabs}) {
     const key = keyOf(request), record = links[key];
     if (!valid(record,key) || record.phase !== 'linked' || record.spaceId !== request.spaceId ||
         !object(witnesses)) return null;
@@ -135,12 +154,13 @@ export function linkedSplitIndicatorFromSnapshot({request, target, links, witnes
         if (Object.entries(links).some(([otherKey, other]) =>
             otherKey !== key && (!valid(other,otherKey) || other.entries.some(entry => ids.has(entry.tabId))))) return null;
         if (Object.entries(witnesses).some(([otherKey,witness]) => !object(witness) ||
-            otherKey !== keyOf(witness) || otherKey === key ||
+            otherKey !== keyOf(witness) ||
             !Number.isSafeInteger(witness.windowId) || witness.windowId <= 0 ||
             !Number.isSafeInteger(witness.splitViewId) || witness.splitViewId < 0 ||
             !Array.isArray(witness.tabIds) || witness.tabIds.length !== 2 ||
             !witness.tabIds.every(Number.isSafeInteger) || new Set(witness.tabIds).size !== 2 ||
-            witness.tabIds.some(id => ids.has(id)))) return null;
+            witness.tabIds.some(id => ids.has(id)) || otherKey === key &&
+            !absentSameKeyDisplayWitness({request,target,witness,witnesses,key,observedTabs,globalTabs}))) return null;
         return { bookmarkId:request.bookmarkId, paneIds:[...ids] };
     } catch { return null; }
 }

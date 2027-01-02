@@ -560,6 +560,7 @@ async function runQueuedAction(store, request, currentIntent, checkSpace, close)
             const otherInstances = Object.values(observation.session).filter(item => item?.windowId !== request.windowId && visibleMarkers.has(item?.bookmarkId));
             const allTabs = otherInstances.length ? await chrome.tabs.query({}) : [];
             const blockedRelease = new Set(otherInstances.filter(item => item.tabIds?.some(id => allTabs.some(tab => tab.id === id))).map(item => item.bookmarkId));
+            let displayGlobalTabs, displayCensusAttempted = false;
             for (const pin of state?.pins || []) {
                 if (pin.phase !== 'committed') continue;
                 const recipe = recipes.find(r => r.id === pin.recipeId), bookmark = bookmarks.get(pin.bookmarkId);
@@ -569,9 +570,19 @@ async function runQueuedAction(store, request, currentIntent, checkSpace, close)
                 if (live?.version === 2 && !conflictsWithFocusLink(focusLinks, live.tabIds, `${request.windowId}:${pin.bookmarkId}`)) {
                     linkedSplitIndicators.push({ bookmarkId: pin.bookmarkId, paneIds: live.tabIds, live: true });
                 } else if (!live) {
+                    const key = `${request.windowId}:${pin.bookmarkId}`, staleReceipt = observation.session[key];
+                    // Only the rare closed strong receipt + actual advisory link
+                    // requires the complete read-only global native inventory.
+                    if (!displayCensusAttempted && focusLinks[key]?.phase === 'linked' && staleReceipt?.version === 2 &&
+                        Array.isArray(staleReceipt.tabIds) && staleReceipt.tabIds.length === 2 &&
+                        staleReceipt.tabIds.every(id=>!observation.tabs.some(t=>t.id===id))) {
+                        displayCensusAttempted = true;
+                        try { displayGlobalTabs = await chrome.tabs.query({}); } catch { /* omit uncertain display only */ }
+                    }
                     const indicator = linkedSplitIndicatorFromSnapshot({
                         request:{...request,bookmarkId:pin.bookmarkId}, target:{pin,recipe,bookmark,space},
                         links:focusLinks, witnesses:observation.session,
+                        observedTabs:observation.tabs, globalTabs:displayGlobalTabs,
                         exactPair: entries => exactPairFromObservation(store,space,entries,observation.bindings,observation.tabs,true),
                         isTransient: tabId => store.transientWindows?.isTransientTab?.(tabId)
                     });

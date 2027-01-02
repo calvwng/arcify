@@ -1484,3 +1484,68 @@ test('coherent cold same-title same-address rivals remain undecided; manual Atta
     assert.deepEqual([f.tabs,f.nodes,f.data,f.session,f.store.spaces],before);
     assert.deepEqual(f.effects,[]);
 });
+
+// A saved split was genuinely pinned, closed natively, then a distinct pair
+// explicitly focused. The old strong session receipt can remain even though
+// neither of its exact pane IDs is in the browser anymore.
+async function closedStrongReceiptWithExplicitLink() {
+    const f=fixture(),{bookmarkId}=await f.run();
+    f.bookmarkId=bookmarkId; f.action=(action,extra={})=>f.run({action,bookmarkId,...extra});
+    const saved=structuredClone(f.session[SPLIT_PIN_SESSION_KEY]);
+    const old=structuredClone(f.tabs);
+    f.tabs.splice(0,f.tabs.length,
+        ...old.map((t,i)=>({...t,id:101+i,index:i,splitViewId:90,status:'complete',discarded:false,active:false})),
+        ...old.map((t,i)=>({...t,id:111+i,index:2+i,splitViewId:91,status:'complete',discarded:false,active:i===0})));
+    f.store.spaces[0].temporaryTabs=f.tabs.map(t=>t.id);
+    const update=chrome.tabs.update;
+    chrome.tabs.update=async(id,attrs)=>{if(attrs.active)for(const t of f.tabs)t.active=false;return update(id,attrs)};
+    const review=await f.action('activate');assert.equal(review.openReview,true);
+    assert.deepEqual(review.candidates.map(c=>c.entries.map(e=>e.tabId)),[[101,102],[111,112]]);
+    const result=await f.action('focusExisting',{candidateToken:review.candidates[0].candidateToken});
+    assert.equal(result.focused,true);assert.deepEqual(result.tabIds,[101,102]);
+    assert.deepEqual(f.session[SPLIT_PIN_SESSION_KEY],saved);
+    return {f,old,key:`10:${bookmarkId}`};
+}
+test('native closed receipt + explicit linked pair: exact global absence permits advisory display only',async()=>{
+ const {f}=await closedStrongReceiptWithExplicitLink();
+ const before=structuredClone([f.tabs,f.nodes,f.data,f.session,f.store.spaces]);
+ const result=await f.action('list');
+ assert.deepEqual(result.linkedSplitIndicators,[{bookmarkId:f.bookmarkId,paneIds:[101,102]}]);assert.equal(result.activePaneId,101);assert.equal(result.pins[0].focusLinkPresent,true);
+ assert.deepEqual(result.pins[0].tabIds,[]);assert.equal(result.pins[0].releaseAllowed,false);
+ assert.deepEqual([f.tabs,f.nodes,f.data,f.session,f.store.spaces],before);noCreates(f);
+});
+for(const mode of ['one old in other window','both old in other window','one old in current window','legacy','wrong target','wrong Space','wrong key fields','repeated old IDs','nonpositive old ID','other receipt shares old ID','malformed other receipt','old ID in advisory pair','duplicate global ID','missing current tab in global census','global changed current active','global query rejects','global query malformed','unknown global ID'])test('closed receipt indicator refuses '+mode,async()=>{
+ const {f,old,key}=await closedStrongReceiptWithExplicitLink();const receipt=f.session[SPLIT_PIN_SESSION_KEY][key];
+ if(mode==='one old in other window')f.tabs.push({...old[0],windowId:99});
+ if(mode==='both old in other window')f.tabs.push(...old.map(t=>({...t,windowId:99})));
+ if(mode==='one old in current window')f.tabs.push({...old[0],index:4});
+ if(mode==='legacy'){delete receipt.version;delete receipt.target}
+ if(mode==='wrong target')receipt.target={...receipt.target,bookmarkFolderId:'other'};
+ if(mode==='wrong Space')receipt.spaceId='other';
+ if(mode==='wrong key fields')receipt.bookmarkId='other';
+ if(mode==='repeated old IDs')receipt.tabIds=[1,1];
+ if(mode==='nonpositive old ID')receipt.tabIds=[-1,2];
+ if(mode==='other receipt shares old ID')f.session[SPLIT_PIN_SESSION_KEY]['99:other']={...structuredClone(receipt),bookmarkId:'other',windowId:99};
+ if(mode==='malformed other receipt')f.session[SPLIT_PIN_SESSION_KEY]['99:other']={windowId:99};
+ if(mode==='old ID in advisory pair')receipt.tabIds=[101,2];
+ const query=chrome.tabs.query;chrome.tabs.query=async options=>{
+   const r=await query(options);if(options?.windowId!==undefined)return r;
+   if(mode==='duplicate global ID')return [...r,{...r[0],windowId:99}];
+   if(mode==='missing current tab in global census')return r.slice(1);
+   if(mode==='global changed current active')return r.map(t=>({...t,active:t.id===111}));
+   if(mode==='global query rejects')throw Error('unavailable native inventory');
+   if(mode==='global query malformed')return null;
+   if(mode==='unknown global ID')return [...r,{windowId:99}];return r;
+ };
+ const before=structuredClone([f.tabs,f.nodes,f.data,f.session,f.store.spaces]);
+ const result=await f.action('list');assert.equal(result.linkedSplitIndicators,undefined);assert.equal(result.pins[0].releaseAllowed,false);
+ assert.deepEqual([f.tabs,f.nodes,f.data,f.session,f.store.spaces],before);noCreates(f);
+});
+test('closed same-key display proof tolerates unrelated globally visible tab and never adds action authority',async()=>{
+ const {f}=await closedStrongReceiptWithExplicitLink();f.tabs.push({...f.tabs[0],id:999,windowId:99,active:true});
+ const before=structuredClone([f.tabs,f.nodes,f.data,f.session,f.store.spaces]);
+ let count=0;const query=chrome.tabs.query;chrome.tabs.query=async options=>{if(options?.windowId===undefined)count++;return query(options)};
+ const view=await f.action('list');assert.equal(count,1);assert.deepEqual(view.linkedSplitIndicators,[{bookmarkId:f.bookmarkId,paneIds:[101,102]}]);
+ assert.deepEqual(view.pins[0].tabIds,[]);assert.equal(view.pins[0].releaseAllowed,false);assert.equal(view.activePaneId,101);
+ await assert.rejects(f.action('close'));assert.deepEqual([f.tabs,f.nodes,f.data,f.session,f.store.spaces],before);noCreates(f);
+});
